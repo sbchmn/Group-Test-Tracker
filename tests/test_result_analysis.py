@@ -7,12 +7,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PIL import Image
+from openpyxl import load_workbook
 from pypdf import PdfWriter
 
 from app import create_app, db
 from app.models import (
-    GroupTest, NotificationConfig, PublicResult, ResultAnalysisRun, Tag, User,
+    GroupTest, NotificationConfig, Participation, PublicResult, ResultAnalysisRun, Tag, User,
 )
+from app.result_attachments import active_attachments, add_attachment, purge_removed_attachments, remove_attachment
 from app.result_analysis.service import AnalysisConflict, apply_analysis_run, enqueue_analysis, persist_extraction
 from app.result_analysis.jobs import process_next_run, process_run
 from app.result_analysis.diagnostics import append_provider_diagnostic, read_provider_diagnostics
@@ -98,6 +100,143 @@ class ResultAnalysisTests(unittest.TestCase):
         db.session.add(test)
         db.session.commit()
         return test
+
+    def test_batch_certificates_keep_separate_reviewed_findings_and_order(self):
+        result = PublicResult(title='Two certificates', item_results=[], created_by=self.user.id)
+        other = PublicResult(title='Other result', item_results=[], created_by=self.user.id)
+        db.session.add_all([result, other, NotificationConfig(key='result_analysis_enabled', value='true')])
+        db.session.commit()
+        client = self.app.test_client()
+        client.post('/login', data={'username': self.user.username, 'password': 'secret-pass'})
+        url = f'/admin/results/public-result/{result.id}/certificates'
+        with patch('app.result_attachments.upload_result_image', side_effect=['reports/one.pdf', 'reports/two.pdf']):
+            response = client.post(url, data={
+                'action': 'add', 'certificates': [(io.BytesIO(b'report one'), 'HPLC.pdf'),
+                                                 (io.BytesIO(b'report two'), 'Endotoxin.pdf')],
+            })
+        self.assertEqual(response.status_code, 302)
+        hplc, endo = active_attachments(result)
+        for attachment, name, value in ((hplc, 'Purity', '99.4%'), (endo, 'Endotoxin', '0.2 EU/mL')):
+            run = ResultAnalysisRun.query.filter_by(attachment_id=attachment.id).one()
+            self.assertEqual(run.source_reference, attachment.storage_key)
+            run.status = 'analyzing'
+            persist_extraction(run, AnalysisExtraction(extraction_payload([finding(name, name, value)]), 'test-model'))
+            db.session.commit()
+            apply_analysis_run(run, {run.findings[0].id: {'accepted': True}}, self.user.id)
+        self.assertEqual(client.post(f'/admin/results/public-result/{other.id}/certificates', data={
+            'action': 'remove', 'attachment_id': hplc.id,
+        }).status_code, 404)
+        self.assertEqual(client.post(url, data={
+            'action': 'update', 'attachment_id': hplc.id, 'label': 'HPLC identity and purity', 'position': 3,
+        }).status_code, 302)
+        detail = client.get(f'/public-results/{result.id}').get_data(as_text=True)
+        cards = re.findall(r'<article.*?</article>', detail, flags=re.DOTALL)
+        self.assertEqual(len(cards), 2)
+        self.assertIn('Endotoxin.pdf', cards[0])
+        self.assertIn('0.2 EU/mL', cards[0])
+        self.assertNotIn('99.4%', cards[0])
+        self.assertIn('HPLC identity and purity', cards[1])
+        self.assertIn('99.4%', cards[1])
+        self.assertNotIn('0.2 EU/mL', cards[1])
+        self.assertIn('Endotoxin.pdf', client.get('/my-results').get_data(as_text=True))
+        with patch('app.routes.generate_result_image_presigned_url', return_value='https://files.example/report') as sign:
+            response = client.get(f'/result-attachments/{hplc.id}?download=1')
+        self.assertEqual(response.location, 'https://files.example/report')
+        sign.assert_called_once_with('reports/one.pdf', download_name='HPLC.pdf')
+        client.post(url, data={'action': 'remove', 'attachment_id': hplc.id})
+        self.assertEqual(result.results_image_key, 'reports/two.pdf')
+        self.assertEqual(client.get(f'/result-attachments/{hplc.id}').status_code, 404)
+        self.assertEqual([item.id for item in active_attachments(result)], [endo.id])
+
+    def test_batch_rejects_duplicate_and_rolls_back_partial_storage_failure(self):
+        from app.storage import StorageUploadError
+        result = PublicResult(title='Batch errors', item_results=[], created_by=self.user.id)
+        db.session.add(result)
+        db.session.commit()
+        client = self.app.test_client()
+        client.post('/login', data={'username': self.user.username, 'password': 'secret-pass'})
+        url = f'/admin/results/public-result/{result.id}/certificates'
+        with patch('app.result_attachments.upload_result_image') as upload:
+            response = client.post(url, data={'action': 'add', 'certificates': [
+                (io.BytesIO(b'same report'), 'a.pdf'), (io.BytesIO(b'same report'), 'b.pdf'),
+            ]}, follow_redirects=True)
+        self.assertIn('already included', response.get_data(as_text=True))
+        upload.assert_not_called()
+        with patch('app.result_attachments.upload_result_image', side_effect=['first.pdf', StorageUploadError('Storage rejected the second file')]), \
+                patch('app.result_attachments.delete_result_image', return_value=True) as delete:
+            response = client.post(url, data={'action': 'add', 'certificates': [
+                (io.BytesIO(b'a'), 'a.pdf'), (io.BytesIO(b'b'), 'b.pdf'),
+            ]}, follow_redirects=True)
+        self.assertIn('Storage rejected the second file', response.get_data(as_text=True))
+        delete.assert_called_once_with('first.pdf')
+        self.assertEqual(active_attachments(result), [])
+        self.assertIsNone(result.results_image_key)
+
+    def test_batch_enforces_count_and_combined_size_before_upload(self):
+        from app.result_attachments import add_attachment_batch
+        from app.storage import StorageUploadError
+        from werkzeug.datastructures import FileStorage
+
+        group = self._group_test()
+        files = [FileStorage(io.BytesIO(f'report {i}'.encode()), filename=f'{i}.pdf') for i in range(8)]
+        with patch('app.result_attachments.upload_result_image') as upload:
+            with self.assertRaisesRegex(StorageUploadError, 'at most 8'):
+                add_attachment_batch(group, files, self.user.id)
+            with patch('app.result_attachments.MAX_BATCH_BYTES', 12):
+                with self.assertRaisesRegex(StorageUploadError, 'combined upload limit'):
+                    add_attachment_batch(group, files[:2], self.user.id)
+            upload.assert_not_called()
+        self.assertEqual(active_attachments(group), [])
+
+    def test_removed_source_survives_active_job_but_cannot_apply(self):
+        group = self._group_test()
+        primary = add_attachment(group, group.results_image_key, 'Primary.pdf', self.user.id)
+        extra = add_attachment(group, 'other.pdf', 'Other.pdf', self.user.id)
+        db.session.commit()
+        run = enqueue_analysis(group, 'upload', requested_by_id=self.user.id)
+        self.assertEqual(run.attachment_id, primary.id)
+        remove_attachment(primary)
+        remove_attachment(extra)
+        db.session.commit()
+        with patch('app.result_attachments.delete_result_image', return_value=True) as delete:
+            purge_removed_attachments()
+            delete.assert_called_once_with('other.pdf')
+            self.assertIsNone(primary.purged_at)
+            run.status = 'needs_review'
+            db.session.commit()
+            with self.assertRaisesRegex(AnalysisConflict, 'certificate .* removed'):
+                apply_analysis_run(run, {}, self.user.id)
+            purge_removed_attachments()
+            self.assertIsNotNone(primary.purged_at)
+
+    def test_private_certificate_and_export_require_paid_member(self):
+        group = self._group_test()
+        attachment = add_attachment(group, group.results_image_key, '=PRIVATE REPORT', self.user.id)
+        member = User(username='certificate-member', email='certificate@example.com')
+        member.set_password('secret-pass')
+        db.session.add(member)
+        db.session.flush()
+        member_part = Participation(group_test_id=group.id, user_id=member.id, approved=True, paid_lab=False)
+        db.session.add(member_part)
+        db.session.commit()
+        client = self.app.test_client()
+        client.post('/login', data={'username': member.username, 'password': 'secret-pass'})
+        file_url = f'/result-attachments/{attachment.id}'
+        self.assertEqual(client.get(file_url).status_code, 403)
+        self.assertNotIn('=PRIVATE REPORT', client.get('/my-results').get_data(as_text=True))
+        export_url = f'/test/{group.id}/export'
+        response = client.get(export_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('Certificates', load_workbook(io.BytesIO(response.data)).sheetnames)
+        member_part.paid_lab = True
+        db.session.commit()
+        with patch('app.routes.generate_result_image_presigned_url', return_value='https://files.example/report'):
+            self.assertEqual(client.get(file_url).status_code, 302)
+        self.assertIn('=PRIVATE REPORT', client.get('/my-results').get_data(as_text=True))
+        report_sheet = load_workbook(io.BytesIO(client.get(export_url).data))['Certificates']
+        self.assertEqual(report_sheet['A2'].value, '=PRIVATE REPORT')
+        self.assertEqual(report_sheet['A2'].data_type, 's')
+        self.assertTrue(report_sheet['B2'].hyperlink.target.endswith(file_url))
 
     def test_taxonomy_recognizes_composite_rows_and_aliases(self):
         self.assertEqual(canonicalize_label('LAL endotoxin'), 'Endotoxin')
@@ -368,13 +507,12 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(result.review_state_json['tag_ids'], [first_tag_id])
 
-    @patch('app.telegram_result_review.delete_result_image', return_value=True)
     @patch('app.telegram_result_review.upload_result_image', return_value='result-images/public-results/added.pdf')
     @patch('app.telegram_result_review.download_telegram_photo')
     @patch('app.telegram_result_review.edit_telegram_message', return_value=True)
     @patch('app.telegram_result_review.send_telegram_interactive_message')
-    def test_telegram_review_can_add_complementary_link_and_file(
-            self, send_message, edit_message, download_photo, upload_image, delete_image):
+    def test_telegram_review_can_replace_cover_without_discarding_other_certificates(
+            self, send_message, edit_message, download_photo, upload_image):
         result = PublicResult(
             title='Pending COA review', results_link='https://example.com/original.pdf', item_results=[],
             created_by=self.user.id, publication_status='needs_review', submission_platform='telegram',
@@ -383,6 +521,8 @@ class ResultAnalysisTests(unittest.TestCase):
         )
         db.session.add(result)
         db.session.flush()
+        original = add_attachment(result, 'original.pdf', 'Original certificate', self.user.id)
+        additional = add_attachment(result, 'other.pdf', 'Additional certificate', self.user.id)
         run = ResultAnalysisRun(
             public_result_id=result.id, source_kind='link', source_reference=result.results_link,
             provider='openai', provider_model='test-model', status='needs_review', max_attempts=3,
@@ -420,6 +560,9 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(result.results_link, 'https://example.com/new-report.pdf')
         self.assertEqual(result.results_image_key, 'result-images/public-results/added.pdf')
+        self.assertEqual([attachment.label for attachment in active_attachments(result)],
+                         [additional.label, 'added.pdf'])
+        self.assertIsNotNone(original.removed_at)
         self.assertEqual(result.publication_status, 'published')
 
     @patch('app.result_analysis.sources.socket.getaddrinfo')

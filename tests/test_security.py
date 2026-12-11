@@ -2664,21 +2664,28 @@ class SecurityTests(unittest.TestCase):
             test_id = test.id
 
         self.client.post("/login", data={"username": "defer-admin", "password": "secret"})
-        with patch("app.routes.delete_result_image", side_effect=RuntimeError("storage delete exploded")):
-            with self.assertRaises(RuntimeError):
-                self.client.post(
-                    f"/admin/edit-test/{test_id}",
-                    data={
-                        "title": "Renamed despite delete failure",
-                        "status": "closed",
-                        "results_link": "https://example.test/coa",
-                        "clear_results_image": "1",
-                    },
-                )
+        with patch("app.result_attachments.delete_result_image", return_value=False) as delete:
+            response = self.client.post(
+                f"/admin/edit-test/{test_id}",
+                data={
+                    "title": "Renamed before storage cleanup",
+                    "status": "closed",
+                    "results_link": "https://example.test/coa",
+                    "clear_results_image": "1",
+                },
+            )
+            self.assertEqual(response.status_code, 302)
+            delete.assert_not_called()
+            with self.app.app_context():
+                from app.result_attachments import purge_removed_attachments
+                purge_removed_attachments()
+            delete.assert_called_once_with("group-tests/old.pdf")
         with self.app.app_context():
             refreshed = db.session.get(GroupTest, test_id)
-            self.assertEqual(refreshed.title, "Renamed despite delete failure")
+            self.assertEqual(refreshed.title, "Renamed before storage cleanup")
             self.assertIsNone(refreshed.results_image_key)
+            self.assertIsNotNone(refreshed.result_attachments[0].removed_at)
+            self.assertIsNone(refreshed.result_attachments[0].purged_at)
 
     def test_edit_test_status_notification_failure_keeps_committed_edit(self):
         with self.app.app_context():
@@ -2802,9 +2809,19 @@ class SecurityTests(unittest.TestCase):
             result_id = result.id
 
         self.client.post("/login", data={"username": "pr-admin", "password": "secret"})
-        with patch("app.routes.delete_result_image", side_effect=RuntimeError("storage delete exploded")):
-            with self.assertRaises(RuntimeError):
-                self.client.post(f"/admin/public-results/{result_id}/delete")
+        with patch("app.result_attachments.delete_result_image", side_effect=[False, True]) as delete:
+            response = self.client.post(f"/admin/public-results/{result_id}/delete")
+            self.assertEqual(response.status_code, 302)
+            delete.assert_not_called()
+            with self.app.app_context():
+                from app.models import ResultFileDeletion
+                from app.result_attachments import purge_removed_attachments
+                self.assertIsNone(db.session.get(PublicResult, result_id))
+                purge_removed_attachments()
+                self.assertIsNotNone(ResultFileDeletion.query.filter_by(storage_key="public-results/x.pdf").first())
+                purge_removed_attachments()
+                self.assertIsNone(ResultFileDeletion.query.filter_by(storage_key="public-results/x.pdf").first())
+            self.assertEqual([call.args for call in delete.call_args_list], [("public-results/x.pdf",)] * 2)
         with self.app.app_context():
             self.assertIsNone(db.session.get(PublicResult, result_id))
 

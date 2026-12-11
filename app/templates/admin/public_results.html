@@ -170,6 +170,11 @@ window.addEventListener('DOMContentLoaded', function() {
                         <a href="{{ url_for('main.manage_public_results') }}" class="btn btn-secondary ms-2">Cancel Edit</a>
                     {% endif %}
                 </form>
+                {% if editing_result %}
+                    {% set analysis_target = editing_result %}
+                    {% set analysis_target_type = 'public-result' %}
+                    {% include 'admin/_certificate_files.html' %}
+                {% endif %}
             </div>
         </div>
         {% if editing_result %}

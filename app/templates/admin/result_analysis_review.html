@@ -5,6 +5,7 @@
     <div>
         <h3 class="mb-1">Review Result Analysis</h3>
         <p class="text-muted mb-0">Run {{ run.id }} · {{ run.provider }} / {{ run.provider_model }} · {{ run.status|replace('_', ' ')|title }}</p>
+        {% if run.attachment %}<p class="text-muted mb-0">Certificate: {{ run.attachment.label }}{% if run.attachment.removed_at %} (removed){% endif %}</p>{% endif %}
     </div>
     {% if run.group_test_id %}<a class="btn btn-outline-secondary" href="{{ url_for('main.edit_test', test_id=run.group_test_id) }}">Back</a>{% else %}<a class="btn btn-outline-secondary" href="{{ url_for('main.edit_public_result', result_id=run.public_result_id) }}">Back</a>{% endif %}
 </div>

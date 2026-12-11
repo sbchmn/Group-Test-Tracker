@@ -210,17 +210,12 @@ def create_asset(upload):
 def asset_url(asset_id, icon=False, external=False):
     if not asset_id:
         return ''
-    path = f'/branding/assets/{asset_id}/{"icon" if icon else "image"}.png'
     if not external:
         return url_for('branding.asset', asset_id=asset_id, variant='icon' if icon else 'image')
     if has_request_context() and getattr(g, 'branding_preview', False):
         return url_for('branding.asset', asset_id=asset_id, variant='icon' if icon else 'image', _external=True)
-    from .saas import managed_public_url
-    from .links import safe_http_url
-    from .models import NotificationConfig
-    config = NotificationConfig.query.filter_by(key='service_base_url').first()
-    base = managed_public_url() or (config.value if config else '')
-    return base.rstrip('/') + path if base and safe_http_url(base) else ''
+    from .service_urls import public_url
+    return public_url('branding.asset', asset_id=asset_id, variant='icon' if icon else 'image', fallback=False)
 
 
 def email_parts(body, settings=None):

@@ -112,8 +112,11 @@ API file downloads are limited to 20 MiB or the lower workflow limit.
    verify that both processes see and can write the same volume. Deployments
    must not independently reuse a bot against separate databases.
 3. Start the existing web and result-analysis worker processes using their
-   unchanged `Procfile` commands. Set the HTTPS Service Base URL before using
-   account reset links. Managed deployments may use their configured public URL.
+   unchanged `Procfile` commands. Configure the HTTPS Service Base URL for all
+   notification links, including account resets and worker-generated messages.
+   A managed public URL takes precedence. Without either configured base,
+   interactive workflows that allow a fallback use the current request host;
+   account reset links require a configured HTTPS base.
 4. Set a webhook secret and register the webhook from Telegram Config. Only
    `message`, `channel_post`, `edited_message`, `edited_channel_post`, and
    `callback_query` are subscribed. Keep the WSGI origin behind the trusted

@@ -17,7 +17,7 @@ from . import db
 from .models import NotificationConfig, NotificationTemplate, RootOutbox, User, UserDigestEvent
 from .bot_dispatch import post_json
 from .root_bridge import bridge_status_channel_id
-from .saas import managed_public_url
+from .service_urls import public_url
 from .telegram_client import TelegramFailure, call_telegram, download_telegram_file
 from .telegram_limits import MESSAGE_CREATION_METHODS, record_telegram_failure, reserve_telegram_call
 
@@ -982,17 +982,11 @@ def send_password_reset(user, link, *, channel):
 
 
 def send_group_test_notification(test, user, template, amount_owed=None):
-    base_url = managed_public_url() or str(_get_config("service_base_url") or "").strip()
-    if not base_url:
-        base_url = current_app.config.get("SERVER_NAME") or "http://localhost"
-    if not base_url.startswith(("http://", "https://")):
-        base_url = f"https://{base_url}"
-
     context = {
         "username": user.username,
         "amount_owed": f"{amount_owed:.2f}" if amount_owed is not None else "",
         "test_title": test.title,
-        "test_link": f"{base_url}/test/{test.id}",
+        "test_link": public_url('main.test_detail', test_id=test.id),
         "test_id": str(test.id),
     }
     email_subject = render_notification_template(template.email_subject or "", context)

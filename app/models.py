@@ -223,12 +223,54 @@ class PublicResult(db.Model):
         return f'<PublicResult {self.title}>'
 
 
+class ResultAttachment(db.Model):
+    __tablename__ = 'result_attachments'
+
+    id = db.Column(db.Integer, primary_key=True)
+    group_test_id = db.Column(db.Integer, db.ForeignKey('group_tests.id', ondelete='CASCADE'), index=True)
+    public_result_id = db.Column(db.Integer, db.ForeignKey('public_results.id', ondelete='CASCADE'), index=True)
+    storage_key = db.Column(db.String(500), nullable=False)
+    label = db.Column(db.String(200), nullable=False)
+    original_filename = db.Column(db.String(200))
+    size_bytes = db.Column(db.Integer)
+    sha256 = db.Column(db.String(64))
+    position = db.Column(db.Integer, nullable=False, default=0)
+    uploaded_by_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    removed_at = db.Column(db.DateTime)
+    purged_at = db.Column(db.DateTime)
+
+    group_test = db.relationship('GroupTest', backref=db.backref('result_attachments', passive_deletes=True, cascade='all, delete-orphan'))
+    public_result = db.relationship('PublicResult', backref=db.backref('result_attachments', passive_deletes=True, cascade='all, delete-orphan'))
+
+    __table_args__ = (
+        db.CheckConstraint(
+            '(group_test_id IS NOT NULL AND public_result_id IS NULL) OR '
+            '(group_test_id IS NULL AND public_result_id IS NOT NULL)',
+            name='ck_result_attachment_exactly_one_target',
+        ),
+    )
+
+    @property
+    def target(self):
+        return self.group_test if self.group_test_id is not None else self.public_result
+
+
+class ResultFileDeletion(db.Model):
+    __tablename__ = 'result_file_deletions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    storage_key = db.Column(db.String(500), nullable=False, index=True)
+    attempted_at = db.Column(db.DateTime)
+
+
 class ResultAnalysisRun(db.Model):
     __tablename__ = 'result_analysis_runs'
 
     id = db.Column(db.Integer, primary_key=True)
     group_test_id = db.Column(db.Integer, db.ForeignKey('group_tests.id', ondelete='CASCADE'), nullable=True, index=True)
     public_result_id = db.Column(db.Integer, db.ForeignKey('public_results.id', ondelete='CASCADE'), nullable=True, index=True)
+    attachment_id = db.Column(db.Integer, db.ForeignKey('result_attachments.id', ondelete='SET NULL'), index=True)
     source_kind = db.Column(db.String(20), nullable=False)
     source_reference = db.Column(db.String(500), nullable=False)
     source_sha256 = db.Column(db.String(64), nullable=True, index=True)
@@ -265,6 +307,7 @@ class ResultAnalysisRun(db.Model):
     )
     group_test = db.relationship('GroupTest', backref=db.backref('analysis_runs', lazy='dynamic', cascade='all, delete-orphan'))
     public_result = db.relationship('PublicResult', backref=db.backref('analysis_runs', lazy='dynamic', cascade='all, delete-orphan'))
+    attachment = db.relationship('ResultAttachment')
     requested_by = db.relationship('User', foreign_keys=[requested_by_id])
     reviewed_by = db.relationship('User', foreign_keys=[reviewed_by_id])
 

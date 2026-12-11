@@ -313,11 +313,14 @@ def create_app(config_overrides=None):
         """Process durable laboratory result-analysis jobs."""
         import time
         from threading import Event, Thread
+        from sqlalchemy.exc import SQLAlchemyError
         from .result_analysis.jobs import process_next_run
         from .telegram_interactions import cleanup_due_interactions
         from .bst_moderation import maintain_messages
         from .bst_service import deliver_notices
         from .telegram_worker import poll_deliveries, poll_inbox, run_queue
+        from .result_attachments import purge_removed_attachments
+        from .storage import StorageConfigurationError
 
         stopped = Event()
         threads = []
@@ -349,6 +352,11 @@ def create_app(config_overrides=None):
                             except Exception:
                                 db.session.rollback()
                                 app.logger.exception('BST maintenance failed; retrying on the next analysis poll')
+                        try:
+                            purge_removed_attachments()
+                        except (SQLAlchemyError, StorageConfigurationError):
+                            db.session.rollback()
+                            app.logger.exception('Certificate cleanup failed; retrying on the next analysis poll')
                         run = process_next_run()
                         if run:
                             click.echo(f'Result analysis run {run.id}: {run.status}')

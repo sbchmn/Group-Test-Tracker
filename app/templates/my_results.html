@@ -183,7 +183,7 @@ window.addEventListener('DOMContentLoaded', function() {
                                                             </li>
                                                         {% endfor %}
                                                     </ul>
-                                                    {% if result.results_image_url %}
+                                                    {% if result.results_image_url and not result.certificates %}
                                                         <div class="flex-shrink-0 result-items-image">
                                                             <button type="button"
                                                                     class="btn btn-link p-0 border-0"
@@ -206,9 +206,16 @@ window.addEventListener('DOMContentLoaded', function() {
                                                 </div>
                                             </div>
                                         {% endif %}
-                                        <a href="{{ (result.results_link | http_link) if result.results_link else result.detail_url }}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">Open Results</a>
+                                        {% if result.certificates %}
+                                            <ul class="list-unstyled d-flex flex-wrap gap-2 mb-2">
+                                                {% for file in result.certificates %}
+                                                <li class="mw-100"><a class="btn btn-sm btn-outline-secondary text-break" href="{{ url_for('main.serve_result_attachment', attachment_id=file.id) }}" target="_blank" rel="noopener">{{ file.label }}</a></li>
+                                                {% endfor %}
+                                            </ul>
+                                        {% endif %}
+                                        <a href="{{ (result.results_link | http_link) if result.results_link and not result.certificates else result.detail_url }}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">Open Results</a>
                                     </div>
-                                    {% if result.results_image_url and not result.lab_item_results %}
+                                    {% if result.results_image_url and not result.lab_item_results and not result.certificates %}
                                         <div class="flex-shrink-0 result-main-image">
                                             <button type="button"
                                                     class="btn btn-link p-0 border-0"

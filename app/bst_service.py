@@ -20,7 +20,7 @@ from .notifications import (
     _telegram_api_post, _get_config, append_notification_log,
     send_telegram_chat_message, send_notification_message, send_mailjet_message,
 )
-from .saas import managed_public_url
+from .service_urls import public_url
 
 FIELDS = {
     'vendor_name': 'Vendor name', 'email': 'Email', 'guarantees': 'Vendor guarantees',
@@ -210,8 +210,11 @@ def save_answer(vendor, field, value, version):
 def notices(item, vendor, admins=False, text=''):
     subject = f'BST: {vendor.draft.get("vendor_name") or vendor.telegram_user_id}'[:160]
     if admins:
-        base = managed_public_url() or str(_get_config('service_base_url') or '').strip().rstrip('/')
-        body = f'{text}\nTopic: {vendor.topic.name}\nReview in GTM: {base}/admin/bst/vendors/{vendor.id}\nOr open /bstadmin in Telegram.'
+        link = public_url('bst.vendor_detail', vendor_id=vendor.id)
+        body = f'{text}\nTopic: {vendor.topic.name}'
+        if link:
+            body += f'\nReview in GTM: {link}'
+        body += '\nOpen /bstadmin in Telegram.'
         # Group admins who have linked a regular GTM profile can use their
         # configured notification channel too; no GTM admin promotion is needed.
         ok, response = _telegram_api_post('getChatAdministrators', {'chat_id': vendor.topic.chat_id})

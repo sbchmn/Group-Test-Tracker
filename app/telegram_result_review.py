@@ -6,7 +6,8 @@ from flask import current_app
 
 from . import db
 from .models import NotificationConfig, PublicResult, ResultAnalysisRun, Tag
-from .saas import managed_public_url
+from .result_attachments import add_attachment, queue_file_deletions, remove_primary_attachment
+from .service_urls import public_url
 from .notifications import (
     delete_telegram_message,
     download_telegram_photo,
@@ -20,7 +21,6 @@ from .result_analysis.service import AnalysisConflict, apply_analysis_run
 from .storage import (
     StorageConfigurationError,
     StorageUploadError,
-    delete_result_image,
     get_storage_settings,
     upload_result_image,
 )
@@ -29,10 +29,6 @@ from .storage import (
 def _config(key, default=''):
     row = NotificationConfig.query.filter_by(key=key).first()
     return row.value if row is not None else default
-
-
-def _base_url():
-    return managed_public_url() or str(_config('service_base_url')).strip().rstrip('/')
 
 
 def _state(result):
@@ -62,8 +58,7 @@ def _review_location(result):
 
 
 def _result_url(result):
-    base = _base_url()
-    return f'{base}/public-results/{result.id}' if base else f'/public-results/{result.id}'
+    return public_url('main.public_result_detail', result_id=result.id)
 
 
 def _keyboard(run, result):
@@ -129,7 +124,8 @@ def _source_keyboard(run, state):
 def _discard_draft_file(result, state):
     draft_key = state.get('draft_results_image_key')
     if draft_key and draft_key != result.results_image_key:
-        delete_result_image(draft_key)
+        queue_file_deletions([draft_key])
+    state.pop('draft_certificate_name', None)
 
 
 def _body(run, result):
@@ -361,19 +357,16 @@ def handle_review_callback(user, chat_id, thread_id, data):
         draft_image_key = state.get('draft_results_image_key')
         if action == 'a':
             result.results_link = state.get('draft_results_link')
-            result.results_image_key = draft_image_key
+            if old_image_key != draft_image_key:
+                remove_primary_attachment(result)
+                if draft_image_key:
+                    add_attachment(result, draft_image_key, state.get('draft_certificate_name'), user.id)
+                    result.results_image_key = draft_image_key
+        else:
+            _discard_draft_file(result, state)
         result.publication_status = 'published' if action == 'a' else 'rejected'
         result.posted_at = datetime.utcnow()
         db.session.commit()
-        try:
-            if action == 'a' and old_image_key and old_image_key != result.results_image_key:
-                delete_result_image(old_image_key)
-            if action == 'r' and draft_image_key and draft_image_key != old_image_key:
-                delete_result_image(draft_image_key)
-        except Exception:
-            # The decision is already committed. Storage cleanup must not stop
-            # the shared Telegram cleanup or leave the review looking active.
-            current_app.logger.exception('COA review file cleanup failed result=%s', result.id)
         _complete_review(result, run, user, published=action == 'a')
         return True, 'Review complete.'
     return False, 'Invalid review action.'
@@ -421,6 +414,7 @@ def handle_review_reply(user, chat_id, thread_id, message):
                 return False
             _discard_draft_file(result, state)
             state['draft_results_image_key'] = new_key
+            state['draft_certificate_name'] = upload.filename
             state.pop('pending_source_file_prompt', None)
             is_source_reply = True
         elif reply_id in {prompt_id, review_id} and prompt_id:

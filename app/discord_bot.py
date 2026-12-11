@@ -13,7 +13,8 @@ from discord.ext import commands
 from sqlalchemy.exc import IntegrityError
 
 from . import create_app, db
-from .saas import entitlement_enabled, managed_public_url
+from .saas import entitlement_enabled
+from .service_urls import public_url
 from .models import (
     DiscordCommandInvocation,
     GroupTest,
@@ -215,10 +216,8 @@ def _discord_public_result_url(result, service_base_url=''):
     if direct_url:
         return direct_url
 
-    base_url = safe_http_url(managed_public_url() or service_base_url)
-    if not base_url:
-        return None
-    return f"{base_url.rstrip('/')}/public-results/{result.id}"
+    return public_url('main.public_result_detail', config={'service_base_url': service_base_url},
+                      result_id=result.id) or None
 
 
 def _run_discord_public_results(user_id, channel_id, guild_id):

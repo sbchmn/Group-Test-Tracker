@@ -190,6 +190,38 @@ class SchemaMigrationTests(unittest.TestCase):
             template_columns = {item['name'] for item in inspector.get_columns('notification_templates')}
             self.assertIn('is_default_payment_review', template_columns)
 
+    def test_certificate_backfill_retains_shared_keys_and_matches_analysis_owner(self):
+        from app.models import GroupTest, PublicResult, ResultAttachment
+        migration_dir = str(Path(__file__).resolve().parent.parent / 'migrations')
+        with self.app.app_context():
+            upgrade(directory=migration_dir, revision='57b51ec9bd31')
+            admin = User(username='certificate-admin', email='certificate-admin@example.com',
+                         password_hash='unused', is_admin=True)
+            db.session.add(admin)
+            db.session.flush()
+            test = GroupTest(title='Private test', created_by=admin.id, results_image_key='shared.pdf')
+            result = PublicResult(title='Public report', created_by=admin.id, results_image_key='shared.pdf')
+            db.session.add_all([test, result])
+            db.session.flush()
+            test_id, result_id = test.id, result.id
+            db.session.execute(text(
+                "INSERT INTO result_analysis_runs (group_test_id, source_kind, source_reference, provider,"
+                " provider_model, schema_version, bypass_duplicate_check, status, attempt_count, max_attempts,"
+                " queued_at, created_at) VALUES (:id, 'upload', 'shared.pdf', 'openai', 'test', '1', 0,"
+                " 'needs_review', 1, 3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+            ), {'id': test_id})
+            db.session.commit()
+            upgrade(directory=migration_dir, revision='1f0a3b6d892e')
+            private_file = ResultAttachment.query.filter_by(group_test_id=test_id).one()
+            public_file = ResultAttachment.query.filter_by(public_result_id=result_id).one()
+            self.assertEqual(private_file.storage_key, public_file.storage_key)
+            self.assertEqual(db.session.scalar(text('SELECT attachment_id FROM result_analysis_runs')), private_file.id)
+            db.session.remove()
+            downgrade(directory=migration_dir, revision='57b51ec9bd31')
+            self.assertNotIn('result_attachments', inspect(db.engine).get_table_names())
+            self.assertEqual(db.session.get(GroupTest, test_id).results_image_key, 'shared.pdf')
+            self.assertEqual(db.session.get(PublicResult, result_id).results_image_key, 'shared.pdf')
+
     def test_alembic_upgrade_merges_link_tokens_without_losing_rows(self):
         """Rows in both per-provider tables must survive the merge with their provider tagged."""
         migration_dir = Path(__file__).resolve().parent.parent / 'migrations'

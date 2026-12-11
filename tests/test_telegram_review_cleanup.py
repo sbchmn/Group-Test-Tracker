@@ -124,17 +124,18 @@ class TelegramReviewCleanupTests(unittest.TestCase):
         self.assertTrue(edit.called)
         self.assertEqual(TelegramInteraction.query.filter_by(kind='coa_cleanup').one().bot_message_id, '1')
 
-    def test_storage_cleanup_failure_does_not_skip_rejected_message_cleanup(self):
+    def test_rejection_queues_file_deletion_and_still_cleans_messages(self):
+        from app.models import ResultFileDeletion
         result, run, chat, thread = self.review()
         result.results_image_key = 'original.pdf'
         result.review_state_json = dict(result.review_state_json, draft_results_image_key='replacement.pdf')
         db.session.commit()
-        with patch('app.telegram_result_review.delete_result_image', side_effect=RuntimeError('Storage unavailable')), \
-                patch('app.telegram_result_review.delete_telegram_message', return_value=True) as delete, \
+        with patch('app.telegram_result_review.delete_telegram_message', return_value=True) as delete, \
                 patch('app.telegram_result_review.edit_telegram_message', return_value=True):
             self.assertTrue(handle_review_callback(self.admin, chat, thread, f'ra:r:{run.id}')[0])
         self.assertTrue(any(call.args == (chat, '30') for call in delete.call_args_list))
         self.assertEqual(result.publication_status, 'rejected')
+        self.assertEqual(ResultFileDeletion.query.one().storage_key, 'replacement.pdf')
 
     def test_review_cleanup_retries_are_deduplicated_and_bounded(self):
         queue_coa_cleanup('-10042', '10')

@@ -23,6 +23,7 @@ from datetime import datetime, date
 from datetime import timedelta, timezone
 from functools import wraps
 from itertools import zip_longest
+from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -68,6 +69,7 @@ from .notification_setup import clear_setup, resolve_setup
 from . import account_merge
 from .system_accounts import is_reserved_identity
 from .links import safe_http_url, validate_http_link
+from .service_urls import public_url, public_base_url
 from .password_reset import RESET_BOUND_FIELDS, read_reset_token, reset_link, reset_token_matches
 from .telegram_client import TelegramFailure
 from .telegram_dispatcher import HANDLED_UPDATES
@@ -144,6 +146,11 @@ from .result_analysis.providers import build_provider
 from .result_analysis.providers.base import ProviderError
 from .result_analysis.diagnostics import append_provider_diagnostic, read_provider_diagnostics
 from .result_analysis.service import AnalysisConflict, apply_analysis_run, enqueue_analysis, latest_run_for_target
+from .result_attachments import (
+    MAX_ATTACHMENTS, active_attachments, add_attachment, add_attachment_batch, certificate_report_context,
+    discard_failed_uploads, queue_target_file_deletions, remove_attachment, remove_primary_attachment,
+)
+from .models import ResultAttachment
 from .result_analysis.settings import ENV_KEYS, PROVIDERS, get_analysis_settings, provider_config
 
 main_bp = Blueprint('main', __name__)
@@ -779,33 +786,19 @@ def _build_telegram_deep_link(token_value):
 def _resolve_telegram_webhook_url(config_map):
     managed_url = managed_public_url()
     if managed_url:
-        return f"{managed_url}{url_for('main.telegram_webhook')}"
+        return public_url('main.telegram_webhook', config=config_map)
     explicit_url = str(config_map.get('telegram_webhook_url') or '').strip()
     if explicit_url:
         if explicit_url.endswith('/telegram/webhook'):
             return explicit_url
         return f"{explicit_url.rstrip('/')}{url_for('main.telegram_webhook')}"
 
-    service_base = str(config_map.get('service_base_url') or '').strip()
-    if service_base:
-        return f"{service_base.rstrip('/')}{url_for('main.telegram_webhook')}"
-    return f"{request.host_url.rstrip('/')}{url_for('main.telegram_webhook')}"
-
-
-def _resolve_service_base_url(config_map):
-    managed_url = managed_public_url()
-    if managed_url:
-        return managed_url
-    service_base = str(config_map.get('service_base_url') or '').strip()
-    if service_base:
-        return service_base.rstrip('/')
-    return request.host_url.rstrip('/')
+    return public_url('main.telegram_webhook', config=config_map)
 
 
 def _telegram_testing_message(config_map):
-    base_url = _resolve_service_base_url(config_map)
-    register_url = f"{base_url}{url_for('main.register')}"
-    login_url = f"{base_url}{url_for('main.login')}"
+    register_url = public_url('main.register', config=config_map)
+    login_url = public_url('main.login', config=config_map)
     return (
         f"To join and view group testing, sign up or log in at {brand_text('Group Test Manager')}.\n"
         f"Sign up: {register_url}\n"
@@ -894,7 +887,8 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
             return True
         upload.filename = str(document.get('file_name') or upload.filename or 'telegram-coa')
         try:
-            result.results_image_key = upload_result_image(upload, 'public-results')
+            key = upload_result_image(upload, 'public-results')
+            add_attachment(result, key, upload.filename, user.id)
         except (StorageConfigurationError, StorageUploadError) as exc:
             db.session.rollback()
             send_telegram_chat_message(chat_id, str(exc), message_thread_id=thread_id)
@@ -1153,21 +1147,20 @@ def _render_telegram_status_template(config_map, key, default_text, context):
 
 
 def _status_channel_action_buttons(events, config_map):
-    base_url = str(config_map.get('service_base_url') or '').strip().rstrip('/')
-    if not safe_http_url(base_url, max_length=500):
-        return []
     buttons = []
     seen = set()
     for event in events:
         status = str(event.new_status or '').strip().lower()
-        test_path = f'/test/{event.test_id}'
         if status == 'ready_for_payment':
             label = 'View Payment Options'
-            target = f'{base_url}{test_path}#payment-options'
+            anchor = 'payment-options'
         elif status == 'closed':
             label = 'View Test'
-            target = f'{base_url}{test_path}'
+            anchor = None
         else:
+            continue
+        target = public_url('main.test_detail', config=config_map, fallback=False, anchor=anchor, test_id=event.test_id)
+        if not target:
             continue
         key = (label, target)
         if key not in seen:
@@ -1423,17 +1416,17 @@ def parse_item_results(names, results):
     return items
 
 
-def _queue_uploaded_result_analysis(target, requested_by_id):
+def _queue_uploaded_result_analysis(target, requested_by_id, attachment=None):
     """Best-effort post-commit queueing; a queue failure never rolls back the saved result."""
-    if not getattr(target, 'results_image_key', None):
+    if attachment is None and not target.results_image_key:
         return None
     try:
-        return enqueue_analysis(target, 'upload', requested_by_id=requested_by_id, automatic=True)
-    except Exception as exc:
-        current_app.logger.warning(
-            'Unable to queue result analysis for %s %s: %s',
-            target.__class__.__name__, target.id, exc.__class__.__name__,
-        )
+        if attachment is None:
+            return enqueue_analysis(target, 'upload', requested_by_id=requested_by_id, automatic=True)
+        return enqueue_analysis(target, 'upload', requested_by_id=requested_by_id, automatic=True, attachment=attachment)
+    except (ValueError, RuntimeError, PermissionError, SQLAlchemyError):
+        db.session.rollback()
+        current_app.logger.exception('Unable to queue result analysis for %s %s', type(target).__name__, target.id)
         return None
 
 
@@ -1445,6 +1438,9 @@ def _analysis_template_context(target):
     return {
         'analysis_run': latest_run_for_target(target),
         'analysis_settings': settings,
+        'certificate_files': active_attachments(target),
+        'analysis_runs': target.analysis_runs.filter(ResultAnalysisRun.attachment_id.isnot(None))
+        .order_by(ResultAnalysisRun.id.desc()).limit(50).all(),
     }
 
 
@@ -1512,14 +1508,7 @@ def register():
             flash('An account already uses one of those usernames or that email. Please review your details.', 'warning')
             return render_template('register.html', form=form)
 
-        base_url = str(
-            NotificationConfig.query.filter_by(key='service_base_url').first().value if NotificationConfig.query.filter_by(key='service_base_url').first() else ''
-        ).strip()
-        if not base_url:
-            base_url = current_app.config.get('SERVER_NAME') or 'http://localhost'
-        if not base_url.startswith(('http://', 'https://')):
-            base_url = f'https://{base_url}'
-        login_url = f"{base_url.rstrip('/')}/login"
+        login_url = public_url('main.login')
         template = NotificationTemplate.query.filter_by(is_default_registration_welcome=True, is_active=True).first()
         subject = template.email_subject or 'Your account was created successfully' if template else 'Your account was created successfully'
         body = (
@@ -1618,7 +1607,7 @@ def _send_account_reset_link(user, channel):
             or (channel == 'discord' and not user.discord_user_id)):
         return False
     config = _config_values_map()
-    link = reset_link(user, managed_public_url() or config.get('service_base_url'))
+    link = reset_link(user, public_base_url(config, fallback=False))
     if not link:
         current_app.logger.warning('Password reset delivery requires a configured HTTPS service base URL')
         return False
@@ -2059,7 +2048,7 @@ def request_participation_quick(test_id):
             f"A new participation request was submitted by {current_user.username} for the test \"{test.title}\".\n"
             f"Email: {current_user.email}\n"
             f"Telegram: {current_user.tg_username or 'Not provided'}\n"
-            f"Review the request here: {request.host_url.rstrip('/')}{url_for('main.test_detail', test_id=test.id)}\n"
+            f"Review the request here: {public_url('main.test_detail', test_id=test.id)}\n"
         )
         for admin_user in admin_users:
             send_notification_message(admin_user, admin_user.notification_channel or 'email', subject, body)
@@ -2424,26 +2413,14 @@ def _public_results_telegram_tag_keyboard(tags, page, total_pages):
 def _public_results_telegram_result_keyboard(results, tag_id, page, total_pages):
     rows = []
     config_map = _config_values_map()
-    configured_base = str(config_map.get('service_base_url') or '').strip().rstrip('/')
-    if configured_base.lower().startswith('http://'):
-        configured_base = 'https://' + configured_base[7:]
     for result in results:
-        result_url = str(result.results_link or '').strip()
-        if result_url.lower() in {'', '#', 'none', 'null', 'about:blank'}:
-            result_url = ''
+        raw_url = str(result.results_link or '').strip()
+        result_url = safe_http_url(raw_url)
+        if raw_url.lower() in {'', '#', 'none', 'null', 'about:blank'}:
+            result_url = public_url('main.public_result_detail', config=config_map, fallback_scheme='https', result_id=result.id)
         if not result_url:
-            if configured_base:
-                result_url = f"{configured_base}{url_for('main.public_result_detail', result_id=result.id)}"
-            else:
-                result_url = url_for(
-                    'main.public_result_detail',
-                    result_id=result.id,
-                    _external=True,
-                    _scheme='https',
-                )
-        if not str(result_url).lower().startswith(('https://', 'http://')):
             append_notification_log(
-                f'telegram: publicresults invalid result URL tag={tag_id} result={result.id} scheme={str(result_url).split(":", 1)[0] if ":" in str(result_url) else "missing"}',
+                f'telegram: publicresults invalid or missing result URL tag={tag_id} result={result.id}',
             )
             rows.append([{'text': f'COA: {result.title}'[:64], 'callback_data': f'pr:view:{result.id}'}])
         else:
@@ -2854,7 +2831,7 @@ def telegram_webhook():
         typed_update = TelegramUpdate.model_validate(payload)
     except PydanticValidationError:
         return jsonify({'ok': False}), 400
-    origin = safe_http_url(request.host_url, max_length=500)
+    origin = safe_http_url(request.url_root, max_length=500)
     if not origin or urlsplit(origin).username is not None:
         return jsonify({'ok': False}), 400
     try:
@@ -3300,6 +3277,25 @@ def serve_public_result_image(result_id):
     return redirect(secure_url)
 
 
+@main_bp.route('/result-attachments/<int:attachment_id>')
+@login_required
+def serve_result_attachment(attachment_id):
+    attachment = ResultAttachment.query.filter_by(id=attachment_id, removed_at=None).first_or_404()
+    target = attachment.target
+    if isinstance(target, GroupTest):
+        if not _can_user_view_group_test_results(target, current_user):
+            abort(403)
+    elif target.publication_status != 'published' and not current_user.is_admin:
+        abort(404)
+    try:
+        if request.args.get('download') == '1':
+            filename = attachment.original_filename or f'certificate{PurePosixPath(attachment.storage_key).suffix}'
+            return redirect(generate_result_image_presigned_url(attachment.storage_key, download_name=filename))
+        return redirect(generate_result_image_presigned_url(attachment.storage_key))
+    except (StorageConfigurationError, StorageUploadError):
+        abort(503)
+
+
 @main_bp.route('/public-results/<int:result_id>')
 @login_required
 def public_result_detail(result_id):
@@ -3309,6 +3305,7 @@ def public_result_detail(result_id):
     return render_template(
         'result_detail.html',
         result=result,
+        **certificate_report_context(result),
         result_file_kind=_result_file_kind(result.results_image_key),
         result_file_url=url_for('main.serve_public_result_image', result_id=result.id) if result.results_image_key else None,
     )
@@ -3320,7 +3317,7 @@ def group_test_result_detail(test_id):
     test = GroupTest.query.get_or_404(test_id)
     if not test.can_user_see(current_user) or not _can_user_view_group_test_results(test, current_user):
         abort(403)
-    if test.status != 'closed' or not (test.results_link or test.results_image_key):
+    if test.status != 'closed' or not (test.results_link or test.results_image_key or active_attachments(test)):
         abort(404)
     return render_template(
         'result_detail.html',
@@ -3331,6 +3328,7 @@ def group_test_result_detail(test_id):
             'results_link': test.results_link,
         },
         result_file_kind=_result_file_kind(test.results_image_key),
+        **certificate_report_context(test),
         result_file_url=url_for('main.serve_group_test_result_image', test_id=test.id) if test.results_image_key else None,
     )
 
@@ -3397,6 +3395,7 @@ def test_detail(test_id):
         ),
         test_results_file_kind=_result_file_kind(test.results_image_key) if test.results_image_key else None,
         can_view_results=can_view_results,
+        **(certificate_report_context(test) if can_view_results else {}),
         costs=costs,
         participations=parts,
         my_part=my_part,
@@ -3410,6 +3409,11 @@ def test_detail(test_id):
     )
 
 
+def _listed_certificates(target):
+    return sorted((file for file in target.result_attachments if file.removed_at is None),
+                  key=lambda file: (file.position, file.id))
+
+
 @main_bp.route('/my-results')
 @login_required
 def my_results():
@@ -3419,18 +3423,24 @@ def my_results():
     query = (request.args.get('q') or '').strip().lower()
 
     group_results = []
+    has_results = db.or_(
+        GroupTest.results_link.isnot(None), GroupTest.results_image_key.isnot(None),
+        GroupTest.result_attachments.any(ResultAttachment.removed_at.is_(None)),
+    )
     if current_user.is_admin:
         member_tests = (
             GroupTest.query
+            .options(selectinload(GroupTest.result_attachments))
             .filter(
                 GroupTest.status == 'closed',
-                db.or_(GroupTest.results_link.isnot(None), GroupTest.results_image_key.isnot(None)),
+                has_results,
             )
             .all()
         )
     else:
         member_tests = (
             GroupTest.query
+            .options(selectinload(GroupTest.result_attachments))
             .join(Participation)
             .filter(
                 Participation.user_id == current_user.id,
@@ -3438,7 +3448,7 @@ def my_results():
                 Participation.denied == False,
                 Participation.paid_lab == True,
                 GroupTest.status == 'closed',
-                db.or_(GroupTest.results_link.isnot(None), GroupTest.results_image_key.isnot(None)),
+                has_results,
             )
             .all()
         )
@@ -3458,6 +3468,7 @@ def my_results():
                 else None
             ),
             'results_file_kind': _result_file_kind(test.results_image_key) if test.results_image_key else None,
+            'certificates': _listed_certificates(test),
             'posted_at': test.results_posted_at or test.updated_at or test.created_at,
             'source_label': 'Group Test',
             'lab_item_results': [
@@ -3478,7 +3489,8 @@ def my_results():
             ]),
         })
 
-    public_results = PublicResult.query.filter_by(publication_status='published').order_by(PublicResult.posted_at.desc()).all()
+    public_results = (PublicResult.query.options(selectinload(PublicResult.result_attachments))
+                      .filter_by(publication_status='published').order_by(PublicResult.posted_at.desc()).all())
     for result in public_results:
         group_results.append({
             'kind': 'public_result',
@@ -3488,6 +3500,7 @@ def my_results():
             'results_link': result.results_link,
             'results_image_url': url_for('main.serve_public_result_image', result_id=result.id) if result.results_image_key else None,
             'results_file_kind': _result_file_kind(result.results_image_key) if result.results_image_key else None,
+            'certificates': _listed_certificates(result),
             'posted_at': result.posted_at,
             'source_label': 'Public Result',
             'lab_item_results': [
@@ -3565,12 +3578,11 @@ def my_results():
 def _notify_payment_claim(test, part):
     """Alert active administrators that a participant reported a lab-fee payment."""
     template = NotificationTemplate.query.filter_by(is_default_payment_review=True, is_active=True).first()
-    base_url = _resolve_service_base_url(_config_values_map())
     context = {
         'username': (part.user.username if part.user else None) or part.name or 'participant',
         'test_title': test.title or '',
         'test_id': str(test.id),
-        'test_link': f"{base_url}/test/{test.id}",
+        'test_link': public_url('main.test_detail', test_id=test.id),
         'amount_paid': f"{(part.amount_paid or 0):.2f}",
         'amount_owed': f"{(part.amount_owed or 0):.2f}",
     }
@@ -3665,7 +3677,7 @@ def request_participation(test_id):
                 f"A new participation request was submitted by {current_user.username} for the test \"{test.title}\".\n"
                 f"Email: {current_user.email}\n"
                 f"Telegram: {current_user.tg_username or 'Not provided'}\n"
-                f"Review the request here: {request.host_url.rstrip('/')}{url_for('main.test_detail', test_id=test.id)}\n"
+                f"Review the request here: {public_url('main.test_detail', test_id=test.id)}\n"
             )
             for admin_user in admin_users:
                 send_notification_message(admin_user, admin_user.notification_channel or 'email', subject, body)
@@ -3712,7 +3724,7 @@ def reapply_participation(test_id):
             f"{current_user.username} has re-applied for the test \"{test.title}\".\n"
             f"Email: {current_user.email}\n"
             f"Telegram: {current_user.tg_username or 'Not provided'}\n"
-            f"Review the request here: {request.host_url.rstrip('/')}{url_for('main.test_detail', test_id=test.id)}\n"
+            f"Review the request here: {public_url('main.test_detail', test_id=test.id)}\n"
         )
         for admin_user in admin_users:
             send_notification_message(admin_user, admin_user.notification_channel or 'email', subject, body)
@@ -3799,10 +3811,12 @@ def create_test():
             test.payment_options = PaymentOption.query.filter(PaymentOption.id.in_(selected_payment_ids)).all()
         db.session.add(test)
         db.session.flush()
+        if uploaded_image_key:
+            add_attachment(test, uploaded_image_key, upload_file.filename, current_user.id)
         apply_tags_to_record(test, form.tag_text.data)
         if test.status != 'recruiting':
             cost_policy.freeze(test, current_user.id)
-        test_url = f"{_resolve_service_base_url(_config_values_map())}{url_for('main.test_detail', test_id=test.id)}"
+        test_url = public_url('main.test_detail', test_id=test.id)
         _queue_new_test_announcement(test, test_url)
         db.session.commit()
         if uploaded_image_key:
@@ -3869,12 +3883,14 @@ def edit_test(test_id):
         test.donor_shipping_reimbursement = form.donor_shipping_reimbursement.data or 'credit'
         test.donor_shipping_reimbursed_by_id = form.donor_shipping_reimbursed_by_id.data or None
 
-        obsolete_image_keys = []
         clear_existing_image = (request.form.get('clear_results_image') or '').lower() in {'1', 'true', 'on', 'yes'}
         upload_file = request.files.get('results_image')
         has_new_upload = bool(upload_file and upload_file.filename)
         test.results_link = (form.results_link.data or '').strip() or None
         if has_new_upload:
+            if not test.results_image_key and len(active_attachments(test)) >= MAX_ATTACHMENTS:
+                flash(f'A result can have at most {MAX_ATTACHMENTS} certificates.', 'danger')
+                return redirect(url_for('main.edit_test', test_id=test.id))
             try:
                 new_key = upload_result_image(upload_file, 'group-tests')
             except (StorageConfigurationError, StorageUploadError) as exc:
@@ -3889,13 +3905,11 @@ def edit_test(test_id):
                     **_analysis_template_context(test),
                 )
 
-            old_key = test.results_image_key
+            remove_primary_attachment(test)
+            add_attachment(test, new_key, upload_file.filename, current_user.id)
             test.results_image_key = new_key
-            if old_key and old_key != new_key:
-                obsolete_image_keys.append(old_key)
         elif clear_existing_image and test.results_image_key:
-            obsolete_image_keys.append(test.results_image_key)
-            test.results_image_key = None
+            remove_primary_attachment(test)
 
         apply_tags_to_record(test, form.tag_text.data)
         selected_payment_ids = form.payment_option_ids.data or []
@@ -3905,12 +3919,18 @@ def edit_test(test_id):
             test.payment_options = []
         if test.status != 'closed':
             test.results_link = None  # Clear if not closed
-            if test.results_image_key:
-                obsolete_image_keys.append(test.results_image_key)
+            if test.results_image_key and not any(
+                item.storage_key == test.results_image_key for item in active_attachments(test)
+            ):
+                remove_primary_attachment(test)
             test.results_image_key = None
             test.results_posted_at = None
-        elif (test.results_link or test.results_image_key) and not test.results_posted_at:
-            test.results_posted_at = datetime.utcnow()
+        else:
+            if not test.results_image_key:
+                files = active_attachments(test)
+                test.results_image_key = files[0].storage_key if files else None
+            if (test.results_link or test.results_image_key) and not test.results_posted_at:
+                test.results_posted_at = datetime.utcnow()
 
         if was_unlocked and test.status != 'recruiting':
             cost_policy.freeze(test, current_user.id)
@@ -3918,9 +3938,6 @@ def edit_test(test_id):
             _recalculate_approved_amounts_for_test(test)
         _queue_status_update(test, previous_status)
         db.session.commit()
-
-        for obsolete_key in obsolete_image_keys:
-            delete_result_image(obsolete_key)
 
         if has_new_upload and test.results_image_key:
             _queue_uploaded_result_analysis(test, current_user.id)
@@ -3946,11 +3963,65 @@ def _analysis_target(target_type, target_id):
     abort(404)
 
 
+@main_bp.post('/admin/results/<target_type>/<int:target_id>/certificates')
+@login_required
+@admin_required
+def update_result_attachments(target_type, target_id):
+    target = _analysis_target(target_type, target_id)
+    target = db.session.execute(select(type(target)).where(
+        type(target).id == target_id,
+    ).with_for_update().execution_options(populate_existing=True)).scalar_one()
+    endpoint = 'main.edit_test' if isinstance(target, GroupTest) else 'main.edit_public_result'
+    id_arg = 'test_id' if isinstance(target, GroupTest) else 'result_id'
+    action = request.form.get('action')
+    uploaded = []
+    try:
+        if action == 'add':
+            uploaded = add_attachment_batch(target, request.files.getlist('certificates'), current_user.id)
+            if isinstance(target, GroupTest) and target.status == 'closed' and not target.results_posted_at:
+                target.results_posted_at = datetime.utcnow()
+        elif action in {'remove', 'update'}:
+            attachment = next((item for item in active_attachments(target)
+                               if str(item.id) == request.form.get('attachment_id')), None)
+            if attachment is None:
+                abort(404)
+            if action == 'remove':
+                remove_attachment(attachment)
+            else:
+                label = (request.form.get('label') or '').strip()
+                position = request.form.get('position', type=int)
+                if not 0 < len(label) <= 200 or position is None or not 1 <= position <= 100:
+                    raise ValueError('Enter a certificate name and an order between 1 and 100.')
+                attachment.label = label
+                attachment.position = position - 1
+        else:
+            abort(400)
+        db.session.commit()
+    except (ValueError, StorageConfigurationError, StorageUploadError) as exc:
+        db.session.rollback()
+        flash(str(exc), 'danger')
+    except SQLAlchemyError:
+        keys = [item.storage_key for item in uploaded]
+        db.session.rollback()
+        discard_failed_uploads(keys)
+        raise
+    else:
+        queued = sum(bool(_queue_uploaded_result_analysis(target, current_user.id, attachment)) for attachment in uploaded)
+        flash(f'Certificates saved. {queued} analyses queued.' if uploaded else 'Certificate updated.', 'success')
+    return redirect(url_for(endpoint, **{id_arg: target_id}))
+
+
 @main_bp.route('/admin/result-analysis/<target_type>/<int:target_id>/queue/<source_kind>', methods=['POST'])
 @login_required
 @admin_required
 def queue_result_analysis(target_type, target_id, source_kind):
     target = _analysis_target(target_type, target_id)
+    attachment = None
+    if 'attachment_id' in request.form:
+        attachment = next((item for item in active_attachments(target)
+                           if str(item.id) == request.form.get('attachment_id')), None)
+        if attachment is None:
+            abort(404)
     provider = (request.form.get('provider') or get_analysis_settings()['provider']).strip().lower()
     try:
         run = enqueue_analysis(
@@ -3959,9 +4030,10 @@ def queue_result_analysis(target_type, target_id, source_kind):
             requested_by_id=current_user.id,
             provider=provider,
             bypass_duplicate_check=True,
+            attachment=attachment,
         )
         flash(f'Result analysis run {run.id} queued with {provider}.', 'success')
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, PermissionError) as exc:
         flash(str(exc), 'danger')
     if isinstance(target, GroupTest):
         return redirect(url_for('main.edit_test', test_id=target.id))
@@ -6290,7 +6362,10 @@ def set_results_link(test_id):
     test.results_link = link if link else None
     if test.status != 'closed':
         test.status = 'closed'
-    if test.results_link and not test.results_posted_at:
+    if not test.results_image_key:
+        files = active_attachments(test)
+        test.results_image_key = files[0].storage_key if files else None
+    if (test.results_link or test.results_image_key) and not test.results_posted_at:
         test.results_posted_at = datetime.utcnow()
 
     if was_unlocked:
@@ -6307,6 +6382,7 @@ def set_results_link(test_id):
 def delete_test(test_id):
     test = GroupTest.query.get_or_404(test_id)
     title = test.title
+    queue_target_file_deletions(test)
     db.session.delete(test)
     db.session.commit()
     flash(f'Group test "{title}" was deleted.', 'warning')
@@ -6360,6 +6436,8 @@ def manage_public_results():
         )
         db.session.add(result)
         db.session.flush()
+        if uploaded_image_key:
+            add_attachment(result, uploaded_image_key, upload_file.filename, current_user.id)
         apply_tags_to_record(result, form.tag_text.data)
         db.session.commit()
         if uploaded_image_key:
@@ -6417,14 +6495,11 @@ def edit_public_result(result_id):
                     **_analysis_template_context(result),
                 )
 
-            old_key = result.results_image_key
+            remove_primary_attachment(result)
+            add_attachment(result, new_key, upload_file.filename, current_user.id)
             result.results_image_key = new_key
-            if old_key and old_key != new_key:
-                delete_result_image(old_key)
         elif clear_existing_image and result.results_image_key:
-            old_key = result.results_image_key
-            result.results_image_key = None
-            delete_result_image(old_key)
+            remove_primary_attachment(result)
 
         apply_tags_to_record(result, form.tag_text.data)
         db.session.commit()
@@ -6452,11 +6527,9 @@ def edit_public_result(result_id):
 def delete_public_result(result_id):
     result = PublicResult.query.get_or_404(result_id)
     title = result.title
-    obsolete_key = result.results_image_key
+    queue_target_file_deletions(result)
     db.session.delete(result)
     db.session.commit()
-    if obsolete_key:
-        delete_result_image(obsolete_key)
     flash(f'Public result "{title}" was deleted.', 'warning')
     return redirect(url_for('main.manage_public_results'))
 
@@ -6486,7 +6559,12 @@ def export_test(test_id):
     if not (current_user.is_admin or (test.status == 'closed' and is_member)):
         abort(403)
 
-    output = generate_test_export(test)
+    can_view_results = _can_user_view_group_test_results(test, current_user)
+    certificates = [
+        (file.label, public_url('main.serve_result_attachment', attachment_id=file.id))
+        for file in active_attachments(test)
+    ] if can_view_results else []
+    output = generate_test_export(test, can_view_results=can_view_results, certificates=certificates)
     filename = f"group_test_{test.id}_{test.compound or 'backup'}_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx"
     return send_file(
         output,

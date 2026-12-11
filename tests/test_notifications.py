@@ -1040,13 +1040,34 @@ class NotificationTests(unittest.TestCase):
             from app import discord_bot
 
         result = Mock(id=42, results_link='#')
-        self.assertEqual(
-            discord_bot._discord_public_result_url(result, 'https://tracker.example'),
-            'https://tracker.example/public-results/42',
-        )
-        self.assertIsNone(discord_bot._discord_public_result_url(result, ''))
-        result.results_link = 'javascript:alert(1)'
-        self.assertIsNone(discord_bot._discord_public_result_url(result, 'not-a-url'))
+        with self.app.app_context():
+            self.assertEqual(
+                discord_bot._discord_public_result_url(result, 'https://tracker.example'),
+                'https://tracker.example/public-results/42',
+            )
+            self.assertIsNone(discord_bot._discord_public_result_url(result, ''))
+            result.results_link = 'javascript:alert(1)'
+            self.assertIsNone(discord_bot._discord_public_result_url(result, 'not-a-url'))
+
+    def test_notice_links_share_public_base_across_request_and_worker(self):
+        from app.routes import _status_channel_action_buttons, _telegram_testing_message
+        from app.service_urls import public_url
+
+        config = {'service_base_url': 'https://tracker.example/members/'}
+        event = Mock(test_id=42, new_status='ready_for_payment')
+        with patch.dict(os.environ, {'GTT_DEPLOYMENT_MODE': 'standalone'}):
+            with self.app.test_request_context(base_url='http://admin.example/admin-mount/'):
+                self.assertIn('https://tracker.example/members/login', _telegram_testing_message(config))
+                self.assertEqual(public_url('main.login', config={}), 'http://admin.example/admin-mount/login')
+            with self.app.app_context():
+                self.assertEqual(_status_channel_action_buttons([event], config), [{
+                    'label': 'View Payment Options',
+                    'url': 'https://tracker.example/members/test/42#payment-options',
+                }])
+                self.assertEqual(public_url('main.login', config={'service_base_url': 'https://test:secret@tracker.example'}), '')
+        with patch.dict(os.environ, {'GTT_DEPLOYMENT_MODE': 'managed', 'GTT_PUBLIC_URL': 'https://managed.example/live'}):
+            with self.app.test_request_context(base_url='http://admin.example/admin-mount/'):
+                self.assertEqual(public_url('main.login', config=config), 'https://managed.example/live/login')
 
     def test_discord_public_results_tag_callback_defers_and_handles_missing_links(self):
         with patch.dict(os.environ, {'SECRET_KEY': 'test-secret-key'}):

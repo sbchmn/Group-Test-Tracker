@@ -1,5 +1,6 @@
 import io
 from datetime import datetime
+from urllib.parse import quote
 from uuid import uuid4
 
 from flask import current_app
@@ -285,7 +286,7 @@ def upload_telegram_animation(file_storage, category):
     return object_key
 
 
-def generate_result_image_presigned_url(object_key, expires_in=None):
+def generate_result_image_presigned_url(object_key, expires_in=None, *, download_name=None):
     if not object_key:
         raise StorageConfigurationError("No result image is available.")
 
@@ -295,11 +296,14 @@ def generate_result_image_presigned_url(object_key, expires_in=None):
 
     ttl_seconds = expires_in or settings.get("signed_ttl_seconds") or 60
     ttl_seconds = min(max(int(ttl_seconds), 15), 900)
+    params = {"Bucket": settings["bucket"], "Key": object_key}
+    if download_name:
+        params["ResponseContentDisposition"] = "attachment; filename*=UTF-8''" + quote(download_name, safe='')
 
     try:
         return client.generate_presigned_url(
             ClientMethod="get_object",
-            Params={"Bucket": settings["bucket"], "Key": object_key},
+            Params=params,
             ExpiresIn=ttl_seconds,
         )
     except Exception as exc:

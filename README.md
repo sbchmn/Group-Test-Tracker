@@ -460,10 +460,28 @@ If the user was previously denied for that test, the record is reactivated and a
 
 1. Open Admin -> Public Results.
 2. Create a result with title, summary, tags, link, and itemized lab rows.
-3. Optionally upload a result image.
+3. Optionally upload a result image or PDF.
 4. Save.
-5. Use Edit to update values/image.
+5. Use Edit to update values or manage certificates.
 6. Use Delete to remove entries.
+
+On the Group Test and Public Result edit pages, use **Certificates** to add,
+rename, reorder, or remove individual reports. A result can have up to eight
+certificates. Upload batches are limited by the app's request limit (at most
+20 MiB), and each file must meet the configured storage limit. The older
+single-file field updates only the cover certificate.
+
+Members can open individual reports from My Results. A result's detail page
+shows each certificate beside the findings reviewed and applied from that file.
+Private Group Test certificates and their workbook links are available to
+administrators and approved, paid participants of closed tests. Removing a
+certificate hides it immediately; the result-analysis worker deletes the
+underlying file after queued or running analyses no longer need it.
+
+Upgrade the database before deploying this workflow. The migration registers
+existing covers as certificates without copying stored files. Back up the
+database and report objects before a downgrade: older versions can read only
+the cover and do not retain the additional certificate records.
 
 ### Configure and Review Automated Result Analysis
 
@@ -481,9 +499,9 @@ Initial setup:
 
 Workflow:
 
-- A newly uploaded eligible Group Test or Public Result file is queued after the record commits when automatic analysis is enabled.
+- Automatic analysis queues each eligible new Group Test or Public Result certificate separately after the upload commits.
 - Saving or changing a result link does not queue it automatically.
-- On an edit page, use Analyze Uploaded File or Analyze Linked Result to force a run. A manual run can explicitly use any enabled provider.
+- On an edit page, choose a certificate and use Analyze Uploaded File, or use Analyze Linked Result for an external link. A manual run can explicitly use any enabled provider.
 - Open Review Findings when processing completes. Accept or reject individual suggestions, edit accepted values if necessary, and optionally append report metadata to the description/summary.
 - Group Test analysis fills only blank existing lab-test rows. It never creates a Group Test row or overwrites a non-empty result.
 - Public Result analysis proposes canonical rows and does not replace an existing canonical result.

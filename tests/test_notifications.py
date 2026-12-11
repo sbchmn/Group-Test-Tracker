@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.error import HTTPError
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendMessage
 from flask import current_app
 from sqlalchemy.exc import IntegrityError
 
@@ -15,6 +17,7 @@ from app import create_app, db
 from app.models import GroupTest, BotLinkToken, NotificationConfig, NotificationTemplate, Participation, PublicResult, RootOutbox, TelegramCommandTemplate, TelegramStatusDigestEvent, User, UserDigestEvent
 from app.notifications import append_notification_log, read_notification_log, register_telegram_webhook, render_notification_template, send_discord_status_channel_message, send_mailjet_message, send_notification_message, send_password_reset, send_telegram_command_response, send_telegram_message, send_telegram_status_channel_message, set_telegram_commands
 from app.notifications import _send_discord_webhook_message, select_template_body, send_group_test_notification, send_root_message, template_bodies
+from tests.telegram_fixtures import api_message
 
 
 class NotificationTests(unittest.TestCase):
@@ -47,12 +50,12 @@ class NotificationTests(unittest.TestCase):
         )
         self.assertEqual(rendered, "Hello alice — your balance is 12.00 — test Demo Test")
 
-    def test_password_reset_route_uses_selected_channel_and_updates_password(self):
+    def test_password_reset_uses_selected_channel_and_changes_password_only_once(self):
         with self.app.app_context():
             db.create_all()
             user = User(username="resetter", email="resetter@example.com", notification_channel="telegram", receive_group_test_notifications=True)
             user.set_password("old-password")
-            db.session.add(user)
+            db.session.add_all([user, NotificationConfig(key="service_base_url", value="https://example.test")])
             db.session.commit()
 
         with patch("app.notifications.send_notification_message") as mock_send:
@@ -65,10 +68,21 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         with self.app.app_context():
             refreshed = User.query.filter_by(username="resetter").first()
-            self.assertIsNotNone(refreshed)
-            self.assertNotEqual(refreshed.password_hash, "")
-            self.assertTrue(mock_send.called)
-            self.assertEqual(mock_send.call_args.args[1], "email")
+            self.assertTrue(refreshed.check_password("old-password"))
+            self.assertEqual(refreshed.notification_channel, "telegram")
+        self.assertEqual(mock_send.call_args.args[1], "email")
+        link = mock_send.call_args.args[3].splitlines()[-1]
+        self.assertTrue(link.startswith("https://example.test/password-reset/complete#"))
+        data = {"token": link.split("#", 1)[1], "password": "new-password", "confirm_password": "new-password"}
+        self.assertEqual(self.client.post("/password-reset/complete", data=data).status_code, 302)
+        replay = self.client.post("/password-reset/complete", data={
+            **data, "password": "other-password", "confirm_password": "other-password",
+        })
+        self.assertIn(b"invalid or expired", replay.data)
+        with self.app.app_context():
+            refreshed = User.query.filter_by(username="resetter").one()
+            self.assertTrue(refreshed.check_password("new-password"))
+            self.assertEqual(refreshed.session_epoch, 1)
 
     def test_password_reset_route_requires_linked_chat_for_telegram(self):
         with self.app.app_context():
@@ -272,26 +286,20 @@ class NotificationTests(unittest.TestCase):
     def test_send_telegram_message_posts_to_telegram_api(self):
         with self.app.app_context():
             db.create_all()
-            user = User(username="telegramer", email="telegramer@example.com", tg_username="demo")
+            user = User(username="telegramer", email="telegramer@example.com", telegram_user_id="42", telegram_chat_id="42")
             user.set_password("secret")
             db.session.add(user)
             db.session.add(NotificationConfig(key="telegram_bot_token", value="123456:ABC"))
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"ok":true}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
-
+            with patch("app.telegram_client.AiohttpSession.make_request", autospec=True, return_value=api_message(42)) as send:
                 result = send_telegram_message(user, "Body")
 
         self.assertTrue(result)
-        mock_urlopen.assert_called_once()
-        request = mock_urlopen.call_args.args[0]
-        self.assertIn("https://api.telegram.org/bot123456%3AABC/sendMessage", request.full_url)
-        self.assertEqual(request.data, b'{"chat_id": "@demo", "text": "Body"}')
+        send.assert_called_once()
+        method = send.call_args.args[2]
+        self.assertIsInstance(method, SendMessage)
+        self.assertEqual((method.chat_id, method.text), ("42", "Body"))
 
     def test_set_telegram_commands_publishes_scoped_command_menu(self):
         with self.app.app_context():
@@ -299,22 +307,14 @@ class NotificationTests(unittest.TestCase):
             db.session.add(NotificationConfig(key="telegram_bot_token", value="123456:ABC"))
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"ok":true}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
-
+            with patch("app.telegram_client.AiohttpSession.make_request", autospec=True, return_value=True) as send:
                 ok, _ = set_telegram_commands(
                     [{"command": "/testing", "description": "Get testing links"}],
                     "all_group_chats",
                 )
 
         self.assertTrue(ok)
-        request = mock_urlopen.call_args.args[0]
-        self.assertIn("setMyCommands", request.full_url)
-        payload = json.loads(request.data)
+        payload = send.call_args.args[2].model_dump(mode="json", exclude_none=True)
         self.assertEqual(payload["scope"], {"type": "all_group_chats"})
         self.assertEqual(payload["commands"], [{"command": "testing", "description": "Get testing links"}])
 
@@ -324,12 +324,7 @@ class NotificationTests(unittest.TestCase):
             db.session.add(NotificationConfig(key="telegram_bot_token", value="123456:ABC"))
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"ok":true}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
+            with patch("app.telegram_client.AiohttpSession.make_request", autospec=True, return_value=True) as send:
                 ok, _ = set_telegram_commands([
                     {"command": "/VALID_COMMAND", "description": "  Multiple\nspaces  "},
                     {"command": "/bad-command", "description": "Skipped"},
@@ -337,7 +332,7 @@ class NotificationTests(unittest.TestCase):
                 ], "all_private_chats")
 
         self.assertTrue(ok)
-        payload = json.loads(mock_urlopen.call_args.args[0].data)
+        payload = send.call_args.args[2].model_dump(mode="json", exclude_none=True)
         self.assertEqual(payload["commands"], [
             {"command": "valid_command", "description": "Multiple spaces"},
         ])
@@ -348,42 +343,34 @@ class NotificationTests(unittest.TestCase):
             db.session.add(NotificationConfig(key="telegram_bot_token", value="123456:ABC"))
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"ok":true}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
+            with patch("app.telegram_client.AiohttpSession.make_request", autospec=True, return_value=True) as send:
                 ok, _ = register_telegram_webhook("https://example.test/telegram/webhook", "secret-123")
 
         self.assertTrue(ok)
-        payload = json.loads(mock_urlopen.call_args.args[0].data)
-        self.assertEqual(payload["allowed_updates"], ["message", "channel_post", "callback_query", "edited_message", "edited_channel_post"])
+        self.assertCountEqual(send.call_args.args[2].allowed_updates,
+                              ["message", "channel_post", "callback_query", "edited_message", "edited_channel_post"])
 
     def test_send_telegram_message_treats_failed_bot_api_response_as_failure(self):
         with self.app.app_context():
             db.create_all()
-            user = User(username="telegramer", email="telegramer@example.com", tg_username="demo")
+            user = User(username="telegramer", email="telegramer@example.com", telegram_user_id="42", telegram_chat_id="42")
             user.set_password("secret")
             db.session.add(user)
             db.session.add(NotificationConfig(key="telegram_bot_token", value="123456:ABC"))
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
-
+            error = TelegramBadRequest(method=SendMessage(chat_id=42, text="Body"), message="Bad Request: chat not found")
+            with patch("app.telegram_client.AiohttpSession.make_request", side_effect=error) as send:
                 result = send_telegram_message(user, "Body")
+                self.assertFalse(send_telegram_message(user, "Second body"))
 
         self.assertFalse(result)
+        send.assert_called_once()
 
-    def test_send_telegram_message_debug_logs_request_and_response_details(self):
+    def test_send_telegram_message_debug_logs_only_safe_metadata(self):
         with self.app.app_context():
             db.create_all()
-            user = User(username="telegramer", email="telegramer@example.com", tg_username="demo")
+            user = User(username="telegramer", email="telegramer@example.com", telegram_user_id="42", telegram_chat_id="42")
             user.set_password("secret")
             db.session.add(user)
             db.session.add_all([
@@ -392,22 +379,16 @@ class NotificationTests(unittest.TestCase):
             ])
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"ok":true,"result":{"message_id":1}}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
-
-                send_telegram_message(user, "Body")
+            with patch("app.telegram_client.AiohttpSession.make_request", return_value=api_message(42)):
+                self.assertTrue(send_telegram_message(user, "Sensitive body"))
 
         with self.app.app_context():
             log_contents = read_notification_log()
 
-        self.assertIn("telegram: request", log_contents)
-        self.assertIn('"chat_id": "@demo"', log_contents)
-        self.assertIn("telegram: response", log_contents)
-        self.assertIn("\"ok\": true", log_contents)
+        self.assertIn("telegram: sendMessage succeeded", log_contents)
+        self.assertNotIn("Sensitive body", log_contents)
+        self.assertNotIn("123456:ABC", log_contents)
+        self.assertNotIn("chat_id", log_contents)
 
     def test_send_telegram_status_channel_message_includes_message_thread_id_suffix(self):
         with self.app.app_context():
@@ -418,19 +399,14 @@ class NotificationTests(unittest.TestCase):
             ])
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"ok":true}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
-
+            with patch("app.telegram_client.AiohttpSession.make_request", autospec=True,
+                       return_value=api_message(-1003638912415)) as send:
                 result = send_telegram_status_channel_message("Thread message")
 
         self.assertTrue(result)
-        request = mock_urlopen.call_args.args[0]
-        self.assertIn(b'"chat_id": "-1003638912415"', request.data)
-        self.assertIn(b'"message_thread_id": 2', request.data)
+        method = send.call_args.args[2]
+        self.assertEqual(method.chat_id, "-1003638912415")
+        self.assertEqual(method.message_thread_id, 2)
 
     def test_send_telegram_command_response_uses_send_animation_for_mp4_key(self):
         with self.app.app_context():
@@ -438,20 +414,14 @@ class NotificationTests(unittest.TestCase):
             db.session.add(NotificationConfig(key="telegram_bot_token", value="123456:ABC"))
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen, \
+            with patch("app.telegram_client.AiohttpSession.make_request", autospec=True, return_value=api_message(-1001, 5)) as send, \
                     patch("app.storage.generate_result_image_presigned_url", return_value="https://example.com/a.mp4"):
-                response = Mock()
-                response.read.return_value = b'{"ok":true,"result":{"message_id":5}}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
-
                 message_id = send_telegram_command_response("-1001", "caption", image_key="bot-commands/x.mp4")
 
         self.assertEqual(message_id, "5")
-        request = mock_urlopen.call_args.args[0]
-        self.assertIn("sendAnimation", request.full_url)
-        self.assertIn(b'"animation"', request.data)
+        method = send.call_args.args[2]
+        self.assertEqual(method.__api_method__, "sendAnimation")
+        self.assertEqual(method.animation, "https://example.com/a.mp4")
 
     def test_send_telegram_status_channel_message_without_thread_suffix_uses_chat_only(self):
         with self.app.app_context():
@@ -462,19 +432,14 @@ class NotificationTests(unittest.TestCase):
             ])
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"ok":true}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
-
+            with patch("app.telegram_client.AiohttpSession.make_request", autospec=True,
+                       return_value=api_message(-1003638912415)) as send:
                 result = send_telegram_status_channel_message("No thread")
 
         self.assertTrue(result)
-        request = mock_urlopen.call_args.args[0]
-        self.assertIn(b'"chat_id": "-1003638912415"', request.data)
-        self.assertNotIn(b'"message_thread_id"', request.data)
+        method = send.call_args.args[2]
+        self.assertEqual(method.chat_id, "-1003638912415")
+        self.assertIsNone(method.message_thread_id)
 
     def test_send_notification_message_dms_a_linked_discord_account(self):
         with self.app.app_context():
@@ -743,9 +708,9 @@ class NotificationTests(unittest.TestCase):
                 NotificationTemplate(
                     name="Discord Reset",
                     email_subject="Reset",
-                    email_body="Email password: {{ new_password }}",
-                    telegram_body="Telegram password: {{ new_password }}",
-                    discord_body="Discord password: {{ new_password }}",
+                    email_body="Email reset: {{ reset_link }}",
+                    telegram_body="Telegram reset: {{ reset_link }}",
+                    discord_body="Discord reset: {{ reset_link }}",
                     is_default_password_reset=True,
                     is_active=True,
                 ),
@@ -753,10 +718,10 @@ class NotificationTests(unittest.TestCase):
             db.session.commit()
 
             with patch("app.notifications.send_notification_message", return_value=True) as mock_send:
-                self.assertTrue(send_password_reset(user, "new-password"))
+                self.assertTrue(send_password_reset(user, "https://example.test/reset#token", channel="discord"))
 
         self.assertEqual(mock_send.call_args.args[1], "discord")
-        self.assertEqual(mock_send.call_args.args[3], "Discord password: new-password")
+        self.assertEqual(mock_send.call_args.args[3], "Discord reset: https://example.test/reset#token")
 
     def test_password_reset_uses_email_template_for_email_channel(self):
         with self.app.app_context():
@@ -768,8 +733,8 @@ class NotificationTests(unittest.TestCase):
                 NotificationTemplate(
                     name="Reset Templates",
                     email_subject="Reset",
-                    email_body="Email password: {{ new_password }}",
-                    telegram_body="Telegram password: {{ new_password }}",
+                    email_body="Email reset: {{ reset_link }}",
+                    telegram_body="Telegram reset: {{ reset_link }}",
                     is_default_password_reset=True,
                     is_active=True,
                 ),
@@ -777,10 +742,10 @@ class NotificationTests(unittest.TestCase):
             db.session.commit()
 
             with patch("app.notifications.send_notification_message", return_value=True) as mock_send:
-                self.assertTrue(send_password_reset(user, "new-password"))
+                self.assertTrue(send_password_reset(user, "https://example.test/reset#token", channel="email"))
 
         self.assertEqual(mock_send.call_args.args[1], "email")
-        self.assertEqual(mock_send.call_args.args[3], "Email password: new-password")
+        self.assertEqual(mock_send.call_args.args[3], "Email reset: https://example.test/reset#token")
 
     def test_send_notification_message_routes_discord_to_discord_api(self):
         with self.app.app_context():
@@ -1214,9 +1179,30 @@ class NotificationTests(unittest.TestCase):
         mock_telegram.assert_called_once()
         mock_mailjet.assert_called_once()
 
+    def _schedule_status(self, test, previous):
+        from app.routes import _queue_status_update
+
+        if not NotificationConfig.query.filter_by(key="telegram_bot_token").first():
+            db.session.add(NotificationConfig(key="telegram_bot_token", value="42:test-token"))
+        _queue_status_update(test, previous)
+        db.session.commit()
+
+    def _planned_telegram_status(self):
+        from app.models import TelegramDelivery
+        from app.telegram_delivery import plan_next_digest
+
+        self.assertTrue(plan_next_digest())
+        payload = TelegramDelivery.query.filter_by(provider='telegram').one().payload
+        buttons = [
+            {"label": button["text"], "url": button["url"]}
+            for row in payload.get("reply_markup", {}).get("inline_keyboard", [])
+            for button in row
+        ]
+        return payload["text"], buttons
+
     def test_status_digest_event_persists_and_marks_sent(self):
         with self.app.app_context():
-            from app.routes import _send_status_update_to_telegram
+            from app.telegram_delivery import process_next_delivery, reconcile_digests
 
             db.create_all()
             admin = User(username="admin", email="admin@example.com", is_admin=True)
@@ -1237,21 +1223,20 @@ class NotificationTests(unittest.TestCase):
             db.session.add(NotificationConfig(key="telegram_digest_window_minutes", value="10"))
             db.session.commit()
 
-            with patch("app.routes.send_telegram_status_channel_message", return_value=True) as mock_sender:
-                _send_status_update_to_telegram(test, "recruiting")
-                test.status = "closed"
-                _send_status_update_to_telegram(test, "testing")
-                db.session.commit()
-
-            self.assertTrue(mock_sender.called)
+            self._schedule_status(test, "recruiting")
+            test.status = "closed"
+            self._schedule_status(test, "testing")
+            self._planned_telegram_status()
+            with patch("app.telegram_delivery._telegram_api_post", return_value=(True, {})) as mock_sender:
+                self.assertTrue(process_next_delivery())
+            mock_sender.assert_called_once()
+            reconcile_digests(datetime.utcnow())
             events = TelegramStatusDigestEvent.query.all()
             self.assertEqual(len(events), 2)
             self.assertTrue(all(event.sent_at is not None for event in events))
 
     def test_status_digest_suppresses_duplicate_event_key_in_same_window(self):
         with self.app.app_context():
-            from app.routes import _send_status_update_to_telegram
-
             db.create_all()
             admin = User(username="admin", email="admin@example.com", is_admin=True)
             admin.set_password("secret")
@@ -1265,18 +1250,14 @@ class NotificationTests(unittest.TestCase):
             db.session.add(NotificationConfig(key="telegram_digest_window_minutes", value="10"))
             db.session.commit()
 
-            with patch("app.routes.send_telegram_status_channel_message", return_value=True):
-                _send_status_update_to_telegram(test, "recruiting")
-                _send_status_update_to_telegram(test, "recruiting")
-                db.session.commit()
+            self._schedule_status(test, "recruiting")
+            self._schedule_status(test, "recruiting")
 
             events = TelegramStatusDigestEvent.query.all()
             self.assertEqual(len(events), 1)
 
     def test_status_digest_formats_ready_for_payment_label(self):
         with self.app.app_context():
-            from app.routes import _send_status_update_to_telegram
-
             db.create_all()
             admin = User(username="admin-ready", email="admin-ready@example.com", is_admin=True)
             admin.set_password("secret")
@@ -1290,13 +1271,9 @@ class NotificationTests(unittest.TestCase):
             db.session.add(NotificationConfig(key="service_base_url", value="https://group-tests.example"))
             db.session.commit()
 
-            with patch("app.routes.send_telegram_status_channel_message", return_value=True) as mock_sender:
-                _send_status_update_to_telegram(test, "testing")
-
-            self.assertTrue(mock_sender.called)
-            sent_body = mock_sender.call_args.args[0]
+            self._schedule_status(test, "testing")
+            sent_body, buttons = self._planned_telegram_status()
             self.assertIn("Ready Label Test is now ready for payment", sent_body)
-            buttons = mock_sender.call_args.kwargs["buttons"]
             self.assertEqual(buttons, [{
                 "label": "View Payment Options",
                 "url": "https://group-tests.example/test/1#payment-options",
@@ -1304,8 +1281,6 @@ class NotificationTests(unittest.TestCase):
 
     def test_status_digest_adds_closed_view_test_button(self):
         with self.app.app_context():
-            from app.routes import _send_status_update_to_telegram
-
             db.create_all()
             admin = User(username="admin-closed-button", email="admin-closed-button@example.com", is_admin=True)
             admin.set_password("secret")
@@ -1320,18 +1295,17 @@ class NotificationTests(unittest.TestCase):
             ])
             db.session.commit()
 
-            with patch("app.routes.send_telegram_status_channel_message", return_value=True) as mock_sender:
-                _send_status_update_to_telegram(test, "testing")
+            self._schedule_status(test, "testing")
+            _, buttons = self._planned_telegram_status()
+            test_id = test.id
 
-        self.assertEqual(mock_sender.call_args.kwargs["buttons"], [{
+        self.assertEqual(buttons, [{
             "label": "View Test",
-            "url": f"https://group-tests.example/test/{test.id}",
+            "url": f"https://group-tests.example/test/{test_id}",
         }])
 
     def test_status_digest_uses_custom_config_templates(self):
         with self.app.app_context():
-            from app.routes import _send_status_update_to_telegram
-
             db.create_all()
             admin = User(username="admin-digest-custom", email="admin-digest-custom@example.com", is_admin=True)
             admin.set_password("secret")
@@ -1354,18 +1328,15 @@ class NotificationTests(unittest.TestCase):
             ])
             db.session.commit()
 
-            with patch("app.routes.send_telegram_status_channel_message", return_value=True) as mock_sender:
-                _send_status_update_to_telegram(test, "testing")
-
-            self.assertTrue(mock_sender.called)
-            sent_body = mock_sender.call_args.args[0]
+            self._schedule_status(test, "testing")
+            sent_body, _ = self._planned_telegram_status()
             self.assertIn("Digest Header: Ready For Payment", sent_body)
             self.assertIn("Custom Digest Test => ready_for_payment", sent_body)
             self.assertIn("Mentions:", sent_body)
 
     def test_status_digest_excludes_denied_participants_from_mentions(self):
         with self.app.app_context():
-            from app.routes import _send_status_update_to_telegram
+            from app.telegram_delivery import plan_next_digest
 
             db.create_all()
             admin = User(username="admin-deny-mention", email="admin-deny-mention@example.com", is_admin=True)
@@ -1397,23 +1368,17 @@ class NotificationTests(unittest.TestCase):
             db.session.add(NotificationConfig(key="telegram_digest_window_minutes", value="10"))
             db.session.commit()
 
-            with patch("app.routes.send_telegram_status_channel_message", return_value=True) as mock_sender:
-                _send_status_update_to_telegram(test, "recruiting")
-                self.assertFalse(mock_sender.called)
-
-                participation.denied = True
-                test.status = "closed"
-                _send_status_update_to_telegram(test, "testing")
-
-            self.assertTrue(mock_sender.called)
-            sent_body = mock_sender.call_args.args[0]
+            self._schedule_status(test, "recruiting")
+            self.assertFalse(plan_next_digest())
+            participation.denied = True
+            test.status = "closed"
+            self._schedule_status(test, "testing")
+            sent_body, _ = self._planned_telegram_status()
             self.assertNotIn("@denyme", sent_body)
             self.assertNotIn("tg://user?id=987654", sent_body)
 
     def test_status_digest_prefers_username_without_duplicate_id_mention(self):
         with self.app.app_context():
-            from app.routes import _send_status_update_to_telegram
-
             db.create_all()
             admin = User(username="admin-mention-pref", email="admin-mention-pref@example.com", is_admin=True)
             admin.set_password("secret")
@@ -1442,11 +1407,8 @@ class NotificationTests(unittest.TestCase):
             db.session.add(NotificationConfig(key="telegram_digest_enabled", value="false"))
             db.session.commit()
 
-            with patch("app.routes.send_telegram_status_channel_message", return_value=True) as mock_sender:
-                _send_status_update_to_telegram(test, "testing")
-
-            self.assertTrue(mock_sender.called)
-            sent_body = mock_sender.call_args.args[0]
+            self._schedule_status(test, "testing")
+            sent_body, _ = self._planned_telegram_status()
             self.assertIn("@singlemention", sent_body)
             self.assertEqual(sent_body.count("@singlemention"), 1)
             self.assertNotIn("tg://user?id=12345678", sent_body)
@@ -1567,9 +1529,9 @@ class NotificationTests(unittest.TestCase):
 
         self.assertIn("Done Custom Results Test => https://example.com/results/custom-results-test", text)
 
-    def test_status_digest_duplicate_insert_race_is_ignored(self):
+    def test_status_digest_reports_nonduplicate_insert_failure(self):
         with self.app.app_context():
-            from app.routes import _send_status_update_to_telegram
+            from app.routes import _queue_status_update
 
             db.create_all()
             admin = User(username="admin-race", email="admin-race@example.com", is_admin=True)
@@ -1580,15 +1542,20 @@ class NotificationTests(unittest.TestCase):
             test = GroupTest(title="Digest Race Test", status="testing", created_by=admin.id)
             db.session.add(test)
             db.session.add(NotificationConfig(key="telegram_status_chat_id", value="-10012345"))
+            db.session.add(NotificationConfig(key="telegram_bot_token", value="42:test-token"))
             db.session.add(NotificationConfig(key="telegram_digest_enabled", value="true"))
             db.session.add(NotificationConfig(key="telegram_digest_window_minutes", value="10"))
             db.session.commit()
 
-            with patch(
-                "app.routes.db.session.flush",
-                side_effect=IntegrityError("INSERT", {"event_key": "x"}, Exception("duplicate")),
-            ):
-                _send_status_update_to_telegram(test, "recruiting")
+            real_flush = db.session.flush
+
+            def flush(*args, **kwargs):
+                if any(isinstance(row, TelegramStatusDigestEvent) for row in db.session.new):
+                    raise IntegrityError("INSERT", {}, Exception("invalid row"))
+                return real_flush(*args, **kwargs)
+
+            with patch("app.routes.db.session.flush", side_effect=flush), self.assertRaises(IntegrityError):
+                _queue_status_update(test, "recruiting")
 
             db.session.commit()
             events = TelegramStatusDigestEvent.query.all()
@@ -1936,16 +1903,11 @@ class NotificationTests(unittest.TestCase):
             ])
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"ok":true,"result":{}}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
-
+            with patch("app.telegram_client.AiohttpSession.make_request", autospec=True,
+                       return_value=api_message(-100555)) as send:
                 self.assertTrue(send_telegram_status_channel_message("Timeout check"))
 
-        self.assertGreater(mock_urlopen.call_args.kwargs.get("timeout", 0), 0)
+        self.assertGreater(send.call_args.args[0].timeout, 0)
 
     def test_discord_api_post_passes_network_timeout(self):
         with self.app.app_context():
@@ -1973,17 +1935,12 @@ class NotificationTests(unittest.TestCase):
             db.session.add(NotificationConfig(key="telegram_bot_token", value="123456:abcdef"))
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"ok":true,"result":{"message_id":77}}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
-
+            with patch("app.telegram_client.AiohttpSession.make_request", autospec=True,
+                       return_value=api_message(555, 77)) as send:
                 message_id = send_telegram_command_response("555", "Timeout check")
 
         self.assertEqual(message_id, "77")
-        self.assertGreater(mock_urlopen.call_args.kwargs.get("timeout", 0), 0)
+        self.assertGreater(send.call_args.args[0].timeout, 0)
 
 
 if __name__ == "__main__":

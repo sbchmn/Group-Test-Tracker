@@ -11,6 +11,7 @@ from app.models import (BSTTopic, BSTVendor, BSTEvent, BSTNotice, BSTMessage, Us
                         GroupTest, Participation, ResultAnalysisRun)
 from app import bst_service as bst
 from app.bst_moderation import moderate, maintain_messages
+from tests.telegram_fixtures import TelegramWorkflowClient
 
 
 DATA = {'vendor_name': 'Vendor One', 'email': 'vendor@example.com', 'guarantees': 'Replacement for damaged goods.',
@@ -32,12 +33,13 @@ class BSTTests(unittest.TestCase):
                               options={key: default for key, (_, default) in bst.OPTIONS.items()})
         db.session.add(self.topic)
         db.session.commit()
+        self.app.test_client_class = TelegramWorkflowClient
         self.client = self.app.test_client()
         self.calls = []
         self.next_id = 500
         self.group_admins = {'7'}
 
-        def api(method, payload):
+        def api(method, payload, *, personal=False):
             self.calls.append((method, payload))
             if method == 'getMe':
                 return True, {'result': {'id': 900, 'username': 'OurBot'}}
@@ -81,7 +83,8 @@ class BSTTests(unittest.TestCase):
         payload = {'callback_query': callback} if callback else {'edited_message' if edited else 'message': message}
         if update_id is not None:
             payload['update_id'] = update_id
-        response = self.client.post('/telegram/webhook', json=payload,
+        from tests.telegram_fixtures import telegram_update
+        response = self.client.post('/telegram/webhook', json=telegram_update(payload),
                                     headers={'X-Telegram-Bot-Api-Secret-Token': 'secret'})
         self.assertEqual(response.status_code, 200)
         return response

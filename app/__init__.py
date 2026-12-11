@@ -206,8 +206,8 @@ def create_app(config_overrides=None):
                     name='Default Password Reset',
                     description='Default password reset message',
                     email_subject='Your password has been reset',
-                    email_body='<p>Hello {{ username }},</p><p>Your temporary password is: {{ new_password }}</p>',
-                    telegram_body='Hello {{ username }}, your temporary password is: {{ new_password }}',
+                    email_body='<p>Hello {{ username }},</p><p>Choose a new password within 30 minutes: {{ reset_link }}</p>',
+                    telegram_body='Hello {{ username }}, choose a new password within 30 minutes: {{ reset_link }}',
                     is_default_password_reset=True,
                     is_active=True,
                 )
@@ -307,47 +307,61 @@ def create_app(config_overrides=None):
             click.echo(f"Digest delivery complete: users={result.get('users', 0)} events={result.get('events', 0)}")
 
     @app.cli.command('result-analysis-worker')
-    @click.option('--once', is_flag=True, help='Process at most one queued run and exit.')
+    @click.option('--once', is_flag=True, help='Poll each Telegram queue and process at most one analysis run, then exit.')
     @click.option('--poll-seconds', type=click.IntRange(1, 60), default=5, show_default=True)
     def result_analysis_worker(once, poll_seconds):
         """Process durable laboratory result-analysis jobs."""
         import time
+        from threading import Event, Thread
         from .result_analysis.jobs import process_next_run
         from .telegram_interactions import cleanup_due_interactions
         from .bst_moderation import maintain_messages
         from .bst_service import deliver_notices
+        from .telegram_worker import poll_deliveries, poll_inbox, run_queue
 
-        with app.app_context():
-            report_instance_event('status', {
-                **instance_status_payload(component='result-analysis-worker', ready=True),
-            })
-            click.echo(f'Result analysis worker started; polling every {poll_seconds} seconds.')
-            while True:
-                run = None
-                try:
-                    # Share the existing process: menu expiry does not require
-                    # another hosting component or paid worker.
+        stopped = Event()
+        threads = []
+        if not once:
+            for poll in (poll_inbox, poll_deliveries):
+                thread = Thread(target=run_queue, args=(app, poll, stopped), name=poll.__name__, daemon=True)
+                thread.start()
+                threads.append(thread)
+        try:
+            if once:
+                for poll in (poll_inbox, poll_deliveries):
+                    with app.app_context():
+                        poll(maintenance=True)
+            with app.app_context():
+                report_instance_event('status', {
+                    **instance_status_payload(component='result-analysis-worker', ready=True),
+                })
+                click.echo(f'Result analysis worker started; polling every {poll_seconds} seconds.')
+                while True:
                     try:
-                        cleanup_due_interactions()
-                    except Exception:
-                        db.session.rollback()
-                        app.logger.exception('Telegram cleanup failed; retrying on the next analysis poll')
-                    for maintain in (maintain_messages, deliver_notices):
                         try:
-                            maintain()
+                            cleanup_due_interactions()
                         except Exception:
                             db.session.rollback()
-                            app.logger.exception('BST maintenance failed; retrying on the next analysis poll')
-                    run = process_next_run()
-                    if run:
-                        click.echo(f'Result analysis run {run.id}: {run.status}')
-                finally:
-                    # Never retain an identity map or transaction across polls.
-                    db.session.remove()
-                if once:
-                    return
-                if not run:
-                    time.sleep(poll_seconds)
+                            app.logger.exception('Telegram cleanup failed; retrying on the next analysis poll')
+                        for maintain in (maintain_messages, deliver_notices):
+                            try:
+                                maintain()
+                            except Exception:
+                                db.session.rollback()
+                                app.logger.exception('BST maintenance failed; retrying on the next analysis poll')
+                        run = process_next_run()
+                        if run:
+                            click.echo(f'Result analysis run {run.id}: {run.status}')
+                    finally:
+                        db.session.remove()
+                    if once:
+                        return
+                    if not run:
+                        time.sleep(poll_seconds)
+        finally:
+            stopped.set()
+            for thread in threads:
+                thread.join(timeout=2)
 
     # Alias matching the SaaS control plane's provisioned run_command exactly.
     app.cli.add_command(result_analysis_worker, name='run-result-analysis-worker')

@@ -11,6 +11,7 @@ from flask_login import UserMixin
 from . import db
 import json
 from urllib.parse import quote
+from sqlalchemy.dialects.mysql import DATETIME, MEDIUMBLOB
 from sqlalchemy.orm import deferred
 
 # Immutable system-account marker for the control plane's reserved support identity.
@@ -463,6 +464,14 @@ class TelegramBotRetortCooldown(db.Model):
     next_allowed_at = db.Column(db.DateTime, nullable=False)
 
 
+class TelegramRateSlot(db.Model):
+    __tablename__ = 'telegram_rate_slots'
+
+    bot_id = db.Column(db.String(20), primary_key=True)
+    scope = db.Column(db.String(80), primary_key=True)
+    available_at = db.Column(db.Double, nullable=False)
+
+
 class TelegramWebhookUpdate(db.Model):
     __tablename__ = 'telegram_webhook_updates'
 
@@ -470,6 +479,57 @@ class TelegramWebhookUpdate(db.Model):
     update_id = db.Column(db.BigInteger, nullable=False, unique=True, index=True)
     source_ip = db.Column(db.String(45), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+
+_QUEUE_DATETIME = db.DateTime().with_variant(DATETIME(fsp=6), 'mysql', 'mariadb')
+
+
+class TelegramInbox(db.Model):
+    __tablename__ = 'telegram_inbox'
+
+    id = db.Column(db.Integer, primary_key=True)
+    bot_id = db.Column(db.String(20), nullable=False)
+    update_id = db.Column(db.BigInteger, nullable=False)
+    lane = db.Column(db.String(80), nullable=False)
+    priority = db.Column(db.SmallInteger, nullable=False, default=1)
+    payload = db.Column(db.LargeBinary().with_variant(MEDIUMBLOB(), 'mysql', 'mariadb'), nullable=True)
+    origin = db.Column(db.String(500), nullable=False)
+    state = db.Column(db.String(20), nullable=False, default='pending')
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    available_at = db.Column(_QUEUE_DATETIME, nullable=False)
+    expires_at = db.Column(_QUEUE_DATETIME, nullable=False)
+    finished_at = db.Column(_QUEUE_DATETIME, nullable=True, index=True)
+    error = db.Column(db.String(60), nullable=True)
+
+    __table_args__ = (
+        db.UniqueConstraint('bot_id', 'update_id', name='uq_telegram_inbox_bot_update'),
+        db.Index('ix_telegram_inbox_due', 'state', 'available_at', 'priority'),
+        db.Index('ix_telegram_inbox_lane', 'bot_id', 'lane', 'state', 'id'),
+    )
+
+
+class TelegramDelivery(db.Model):
+    __tablename__ = 'telegram_deliveries'
+
+    id = db.Column(db.Integer, primary_key=True)
+    event_key = db.Column(db.String(120), nullable=False)
+    provider = db.Column(db.String(10), nullable=False)
+    destination = db.Column(db.String(160), nullable=False)
+    part = db.Column(db.Integer, nullable=False)
+    payload = db.Column(db.JSON, nullable=True)
+    state = db.Column(db.String(20), nullable=False, default='pending')
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    created_at = db.Column(_QUEUE_DATETIME, nullable=False, default=datetime.utcnow)
+    available_at = db.Column(_QUEUE_DATETIME, nullable=False)
+    expires_at = db.Column(_QUEUE_DATETIME, nullable=False)
+    finished_at = db.Column(_QUEUE_DATETIME, nullable=True, index=True)
+    error = db.Column(db.String(60), nullable=True)
+    message_id = db.Column(db.String(40), nullable=True)
+
+    __table_args__ = (
+        db.UniqueConstraint('event_key', 'provider', 'part', name='uq_telegram_delivery_event_part'),
+        db.Index('ix_telegram_delivery_due', 'state', 'available_at'),
+    )
 
 
 class ControlPlaneNonce(db.Model):
@@ -662,6 +722,9 @@ class TelegramStatusDigestEvent(db.Model):
     mention_usernames = db.Column(db.Text, nullable=True)
     mention_user_ids = db.Column(db.Text, nullable=True)
     sent_at = db.Column(db.DateTime, nullable=True)
+    due_at = db.Column(_QUEUE_DATETIME, nullable=True, index=True)
+    delivery_key = db.Column(db.String(120), nullable=True, index=True)
+    targets = db.Column(db.JSON, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (

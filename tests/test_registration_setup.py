@@ -265,11 +265,11 @@ class RegistrationSetupTests(unittest.TestCase):
             db.session.rollback()
             self.assertEqual(User.query.count(), 0)
 
-    def test_existing_telegram_username_fallback_is_preserved(self):
+    def test_telegram_username_does_not_authorize_private_notifications(self):
         with self.app.app_context(), patch('app.notifications._send_telegram_bot_message', return_value=True) as send:
             user = User(username='fallback', tg_username='@existing_handle')
-            self.assertTrue(send_telegram_message(user, 'message'))
-            send.assert_called_once_with('@existing_handle', 'message')
+            self.assertFalse(send_telegram_message(user, 'message'))
+            send.assert_not_called()
 
 
 class RegistrationMigrationTests(unittest.TestCase):

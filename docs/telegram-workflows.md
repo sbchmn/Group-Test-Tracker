@@ -1,5 +1,8 @@
 # Telegram COA intake and public-results menus
 
+For Telegram transport, deployment, and operator controls, see the
+[Aiogram migration guide](telegram-aiogram.md).
+
 ## Configuration
 
 Open **Admin → Settings → Built-in Bot Commands** (`/admin/settings/commands/builtins`).
@@ -11,6 +14,13 @@ analysis queue and administrator review. It does not publish submissions directl
   requesting user can reply in the same chat/topic with a PDF, image, HTTP/HTTPS
   link, or both a file and a link. Prompts expire in 24 hours and are consumed
   after a successful submission. A caption or Telegram hidden link is supported.
+- Approve and Reject share the same review cleanup: remove the original command,
+  submission reply/file, submission prompt and confirmation, and review prompts
+  and user replies (including the result title). The completed review card stays.
+  Failed message deletions are retried by the existing result-analysis process,
+  up to five total attempts, with failures logged. Cleanup tracks submission and
+  review chats separately and retains the actual review location if settings
+  later change. No additional process or schema migration is required.
 - Command submissions and automatic submissions have separate chat/topic
   settings. **Allowed /submitcoa Chat IDs / Thread IDs** govern explicit commands
   and replies to their prompts. Group commands also need **Allow /submitcoa in

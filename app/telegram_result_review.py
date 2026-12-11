@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from datetime import datetime
+from flask import current_app
 
 from . import db
 from .models import NotificationConfig, PublicResult, ResultAnalysisRun, Tag
@@ -12,7 +13,9 @@ from .notifications import (
     edit_telegram_message,
     normalize_telegram_thread_id,
     send_telegram_interactive_message,
+    append_notification_log,
 )
+from .telegram_interactions import queue_coa_cleanup
 from .result_analysis.service import AnalysisConflict, apply_analysis_run
 from .storage import (
     StorageConfigurationError,
@@ -46,6 +49,9 @@ def _state(result):
 
 
 def _review_location(result):
+    saved = result.review_state_json or {}
+    if saved.get('review_chat_id'):
+        return str(saved['review_chat_id']), normalize_telegram_thread_id(saved.get('review_thread_id'))
     configured_chat = str(_config('telegram_coa_review_chat_id')).strip()
     if configured_chat.lower() in {'none', 'null'}:
         configured_chat = ''
@@ -160,6 +166,8 @@ def notify_review_ready(run):
         return False
     result.review_message_id = message_id
     state = _state(result)
+    state['review_chat_id'] = str(chat_id)
+    state['review_thread_id'] = thread_id
     state['messages'] = list(dict.fromkeys([*state['messages'], message_id]))
     result.review_state_json = state
     db.session.commit()
@@ -357,10 +365,15 @@ def handle_review_callback(user, chat_id, thread_id, data):
         result.publication_status = 'published' if action == 'a' else 'rejected'
         result.posted_at = datetime.utcnow()
         db.session.commit()
-        if action == 'a' and old_image_key and old_image_key != result.results_image_key:
-            delete_result_image(old_image_key)
-        if action == 'r' and draft_image_key and draft_image_key != old_image_key:
-            delete_result_image(draft_image_key)
+        try:
+            if action == 'a' and old_image_key and old_image_key != result.results_image_key:
+                delete_result_image(old_image_key)
+            if action == 'r' and draft_image_key and draft_image_key != old_image_key:
+                delete_result_image(draft_image_key)
+        except Exception:
+            # The decision is already committed. Storage cleanup must not stop
+            # the shared Telegram cleanup or leave the review looking active.
+            current_app.logger.exception('COA review file cleanup failed result=%s', result.id)
         _complete_review(result, run, user, published=action == 'a')
         return True, 'Review complete.'
     return False, 'Invalid review action.'
@@ -452,11 +465,21 @@ def _complete_review(result, run, user, published):
     else:
         lines.extend(['', 'Submission rejected. No Public Result was published.'])
         markup = {'inline_keyboard': []}
-    for message_id in set(state.get('messages', [])):
-        if str(message_id) != str(result.review_message_id):
-            delete_telegram_message(chat_id, message_id)
+    targets = {(str(chat_id), str(message_id)) for message_id in state.get('messages', []) if message_id}
     if result.submission_message_id:
-        delete_telegram_message(result.submission_chat_id, result.submission_message_id)
-    for message_id in set(state.get('submission_messages', [])):
-        delete_telegram_message(result.submission_chat_id, message_id)
+        targets.add((str(result.submission_chat_id), str(result.submission_message_id)))
+    targets.update((str(result.submission_chat_id), str(message_id)) for message_id in state.get('submission_messages', []) if message_id)
+    # The same targets and retry policy apply to approval and rejection. Retain
+    # just the completed review card, even if it appears in multiple lists.
+    targets.discard((str(chat_id), str(result.review_message_id)))
+    for target_chat, message_id in sorted(targets):
+        try:
+            deleted = delete_telegram_message(target_chat, message_id)
+        except Exception:
+            deleted = False
+            current_app.logger.exception('COA message deletion failed chat=%s message=%s', target_chat, message_id)
+        if not deleted:
+            queue_coa_cleanup(target_chat, message_id)
+            append_notification_log(
+                f'telegram: COA review cleanup queued result={result.id} chat={target_chat} message={message_id}')
     edit_telegram_message(chat_id, result.review_message_id, '\n'.join(lines)[:4096], markup)

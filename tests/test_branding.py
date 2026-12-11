@@ -262,21 +262,6 @@ class BrandingTests(unittest.TestCase):
         with self.app.app_context():
             self.assertEqual(get_state().published['logo'], '')
 
-    def test_retort_persona_uses_published_brand_without_touching_provider_config(self):
-        from types import SimpleNamespace
-        self.publish()
-        with self.app.app_context():
-            from app.telegram_bot_retorts import generate_retort
-            client = MagicMock()
-            client.__enter__.return_value.responses.create.return_value.output_text = 'That command was meant for CL.'
-            with patch.dict('sys.modules', {'openai': SimpleNamespace(OpenAI=MagicMock(return_value=client))}):
-                result = generate_retort({'name': 'openai', 'api_key': 'test', 'model': 'existing-model'}, '/help', 'A bot reply')
-            self.assertEqual(result, 'That command was meant for CL.')
-            arguments = client.__enter__.return_value.responses.create.call_args.kwargs
-            self.assertIn('Community Lab', arguments['instructions'])
-            self.assertNotIn('GTT', arguments['instructions'])
-            self.assertEqual(arguments['model'], 'existing-model')
-
     def test_preview_is_get_only_and_does_not_mutate_state(self):
         self.save()
         version = self.version()

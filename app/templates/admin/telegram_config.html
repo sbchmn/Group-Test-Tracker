@@ -20,23 +20,18 @@
     <div class="card-body">
         <form method="POST" novalidate>
             {{ form.hidden_tag() }}
-            <div class="card mb-3">
-                <div class="card-header">Support Users When Another Bot Interrupts</div>
-                <div class="card-body">
-                    <div class="form-check mb-3">
-                        {{ form.telegram_bot_retorts_enabled(class="form-check-input") }}
-                        {{ form.telegram_bot_retorts_enabled.label(class="form-check-label") }}
-                    </div>
-                    <div class="mb-3">
-                        {{ form.telegram_bot_retorts_chat_ids.label(class="form-label") }}
-                        {{ form.telegram_bot_retorts_chat_ids(class="form-control", placeholder="-1001234567890") }}
-                        {% for error in form.telegram_bot_retorts_chat_ids.errors %}<div class="text-danger">{{ error }}</div>{% endfor %}
-                    </div>
-                    <p class="small text-muted">When another bot directly replies to a user's command explicitly addressed to this bot, {{ brand_name }} replies with a short, playful AI retort supporting the user. Limited to these groups, one attempt per original command and one attempt every 60 seconds per group. Further bot replies are ignored.</p>
-                    <p class="small text-muted">Uses the provider, model, and credentials selected in <a href="{{ url_for('main.result_analysis_config') }}">Result Analysis Configuration</a>. The selected provider must be enabled and configured. Sends the command name (without arguments) and up to 1,000 characters of the other bot's reply to that provider.</p>
-                    <p class="small text-muted mb-0">Enable Bot-to-Bot Communication Mode in BotFather and give the bot group admin rights or disable Group Privacy Mode so it can receive these replies.</p>
-                </div>
+            <div class="form-check mb-3">
+                {{ form.telegram_outbound_suspended(class="form-check-input") }}
+                {{ form.telegram_outbound_suspended.label(class="form-check-label") }}
+                <div class="form-text">Blocks new Telegram API calls in this deployment. Calls already in flight may finish.</div>
             </div>
+            {% for field in (form.telegram_global_messages_per_second, form.telegram_group_messages_per_minute) %}
+            <div class="mb-3">
+                {{ field.label(class="form-label") }}
+                {{ field(class="form-control") }}
+                {% for error in field.errors %}<div class="text-danger">{{ error }}</div>{% endfor %}
+            </div>
+            {% endfor %}
             <div class="mb-3">
                 {{ form.telegram_bot_token.label(class="form-label") }}
                 {{ form.telegram_bot_token(class="form-control") }}
@@ -143,20 +138,7 @@
                 </form>
             </div>
 
-            <div class="small text-muted mb-1">Manual API Script (PowerShell)</div>
-            <pre class="small bg-light p-2 border rounded mb-0" style="white-space: pre-wrap;">$BotToken = "&lt;telegram_bot_token&gt;"
-$WebhookUrl = "{{ effective_telegram_webhook_url }}"
-$Secret = "&lt;telegram_webhook_secret_optional&gt;"
-
-Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$BotToken/setWebhook" -ContentType "application/json" -Body (@{
-  url = $WebhookUrl
-  secret_token = $Secret
-  drop_pending_updates = $false
-} | ConvertTo-Json)
-
-Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$BotToken/deleteWebhook" -ContentType "application/json" -Body (@{
-  drop_pending_updates = $false
-} | ConvertTo-Json)</pre>
+            <p class="small text-muted mb-0">Use these actions to keep bot credentials out of terminal history. Registration requires a webhook secret.</p>
         </div>
     </div>
 </div>

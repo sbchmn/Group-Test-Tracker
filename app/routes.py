@@ -12,6 +12,8 @@ from flask import (
 )
 from flask_login import login_user, logout_user, login_required, current_user
 from flask_wtf import FlaskForm
+from aiogram.types import Update as TelegramUpdate
+from pydantic import ValidationError as PydanticValidationError
 from wtforms import (
     StringField, PasswordField, BooleanField, TextAreaField, 
     FloatField, IntegerField, DateField, SelectField, SelectMultipleField, SubmitField, FieldList, FormField, FileField
@@ -21,10 +23,12 @@ from datetime import datetime, date
 from datetime import timedelta, timezone
 from functools import wraps
 from itertools import zip_longest
+from urllib.parse import urlsplit
 from sqlalchemy import and_, delete, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import joinedload, selectinload
 from sqlalchemy.orm.exc import StaleDataError
+from werkzeug.security import generate_password_hash
 import secrets
 import ipaddress
 import html
@@ -47,7 +51,6 @@ from .models import (
     Tag,
     PublicResult,
     DashboardHiddenGroupTest,
-    TelegramWebhookUpdate,
     TelegramInteraction,
     BSTVendor,
     BSTTopic,
@@ -65,6 +68,10 @@ from .notification_setup import clear_setup, resolve_setup
 from . import account_merge
 from .system_accounts import is_reserved_identity
 from .links import safe_http_url, validate_http_link
+from .password_reset import RESET_BOUND_FIELDS, read_reset_token, reset_link, reset_token_matches
+from .telegram_client import TelegramFailure
+from .telegram_dispatcher import HANDLED_UPDATES
+from .telegram_queue import bot_identity, enqueue_update, queue_guard
 from .saas import (
     entitlement_revision,
     entitlement_enabled,
@@ -83,15 +90,13 @@ from .notifications import (
     append_notification_log,
     read_notification_log,
     send_password_reset,
+    telegram_private_destination,
     send_group_test_notification,
     render_notification_template,
     select_template_body,
     template_bodies,
     send_notification_message,
     send_root_message,
-    send_root_status_channel_message,
-    send_telegram_status_channel_message,
-    send_discord_status_channel_message,
     send_telegram_chat_message,
     answer_telegram_callback_query,
     delete_telegram_message,
@@ -451,12 +456,12 @@ class BotIntegrationsForm(FlaskForm):
 
 
 class TelegramConfigForm(FlaskForm):
-    telegram_bot_retorts_enabled = BooleanField('Enable AI retorts supporting users')
-    telegram_bot_retorts_chat_ids = StringField(
-        'Retort Group IDs (comma-separated)', validators=[
-            Optional(), Length(max=1000),
-            Regexp(r'^\s*(?:-\d+\s*(?:,\s*-\d+\s*)*)?$', message='Enter numeric Telegram group IDs separated by commas.'),
-        ],
+    telegram_outbound_suspended = BooleanField('Suspend Telegram outbound activity')
+    telegram_global_messages_per_second = IntegerField(
+        'Messages per bot per second', validators=[Optional(), NumberRange(min=1, max=20)], default=20,
+    )
+    telegram_group_messages_per_minute = IntegerField(
+        'Messages per group or channel per minute', validators=[Optional(), NumberRange(min=1, max=15)], default=15,
     )
     telegram_bot_token = StringField('Telegram Bot Token', validators=[Optional()])
     telegram_bot_username = StringField('Telegram Bot Username', validators=[Optional(), Length(max=80)])
@@ -610,6 +615,13 @@ class PasswordResetForm(FlaskForm):
     # the value is persisted.
     notification_channel = SelectField('Notify via', choices=notification_channel_choices(), default='email', validate_choice=False)
     submit = SubmitField('Send Reset')
+
+
+class CompletePasswordResetForm(FlaskForm):
+    token = StringField('Reset token', validators=[DataRequired(), Length(max=512)])
+    password = PasswordField('New password', validators=[DataRequired(), Length(min=8, max=128)])
+    confirm_password = PasswordField('Confirm password', validators=[DataRequired(), EqualTo('password')])
+    submit = SubmitField('Change Password')
 
 
 class NotifyParticipantsForm(FlaskForm):
@@ -853,6 +865,7 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
             db.session.add(TelegramInteraction(
                 kind='coa_prompt', chat_id=str(chat_id), thread_id=str(thread_id) if thread_id is not None else None,
                 telegram_user_id=str(message['from']['id']), bot_message_id=str(prompt_id),
+                command_message_id=str(message['message_id']) if message.get('message_id') else None,
                 expires_at=datetime.utcnow() + timedelta(days=1),
             ))
             db.session.commit()
@@ -867,7 +880,8 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
         submission_chat_id=str(chat_id),
         submission_thread_id=str(thread_id) if thread_id is not None else None,
         submission_message_id=str(message.get('message_id') or ''),
-        review_state_json={'selected': {}, 'messages': []},
+        review_state_json={'selected': {}, 'messages': [], 'submission_messages':
+                           [str(value) for value in (prompt.command_message_id, prompt.bot_message_id) if value] if prompt else []},
     )
     db.session.add(result)
     db.session.flush()
@@ -895,7 +909,7 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
     )
     if confirmation_id:
         state = dict(result.review_state_json or {})
-        state['submission_messages'] = [confirmation_id]
+        state['submission_messages'] = list(dict.fromkeys([*state.get('submission_messages', []), str(confirmation_id)]))
         result.review_state_json = state
         db.session.commit()
     return True
@@ -927,61 +941,12 @@ def _is_telegram_webhook_ip_allowed(source_ip, config_map):
     return False
 
 
-def _reserve_telegram_update(update_id, source_ip):
-    if update_id is None:
-        return True
-    try:
-        update_id = int(update_id)
-    except (TypeError, ValueError):
-        return False
-
-    exists = TelegramWebhookUpdate.query.filter_by(update_id=update_id).first()
-    if exists is not None:
-        return False
-
-    db.session.add(TelegramWebhookUpdate(update_id=update_id, source_ip=source_ip or None))
-    try:
-        db.session.flush()
-    except IntegrityError:
-        return False
-    return True
-
-
-def _send_status_update_to_telegram(test, previous_status):
+def _queue_status_update(test, previous_status):
+    if previous_status == test.status:
+        return
     participants = test.participations.filter_by(approved=True, denied=False).all()
-    for participant in participants:
-        user = participant.user
-        if user is None:
-            continue
-        if not user.receive_group_test_notifications:
-            continue
-        if (user.digest_frequency or 'off') not in {'hourly', 'daily'}:
-            continue
-        db.session.add(UserDigestEvent(
-            user_id=user.id,
-            test_id=test.id,
-            test_title=test.title,
-            old_status=previous_status,
-            new_status=test.status,
-        ))
-
     config_map = _config_values_map()
     target_chat = str(config_map.get('telegram_status_chat_id') or '').strip()
-    if not target_chat:
-        return
-
-    mention_usernames = []
-    mention_user_ids = []
-    for participant in participants:
-        if participant.user and participant.user.tg_username:
-            username = participant.user.tg_username.strip().lstrip('@')
-            if username:
-                mention_usernames.append(username)
-        if participant.user and participant.user.telegram_user_id:
-            user_id = str(participant.user.telegram_user_id).strip()
-            if user_id:
-                mention_user_ids.append(user_id)
-
     digest_enabled = str(config_map.get('telegram_digest_enabled', 'false')).lower() == 'true'
     try:
         window_minutes = int(float(config_map.get('telegram_digest_window_minutes') or 10))
@@ -991,19 +956,16 @@ def _send_status_update_to_telegram(test, previous_status):
 
     now = datetime.utcnow()
     bucket_seconds = window_minutes * 60
-    bucket_index = int(now.timestamp() // bucket_seconds)
+    bucket_index = int(now.replace(tzinfo=timezone.utc).timestamp() // bucket_seconds)
     window_bucket = f"{window_minutes}:{bucket_index}"
+    if not digest_enabled:
+        window_bucket = f'single:{window_bucket}'
     event_key = f"{test.id}:{previous_status}:{test.status}"
 
-    existing_event = TelegramStatusDigestEvent.query.filter_by(
-        chat_id=target_chat,
-        window_bucket=window_bucket,
-        event_key=event_key,
-    ).first()
-    if existing_event is not None:
-        append_notification_log(f"telegram: digest suppressed duplicate status update for test {test.id}")
-        return
-
+    from .telegram_delivery import status_targets
+    targets = status_targets(config_map)
+    due = (datetime.fromtimestamp((bucket_index + 1) * bucket_seconds, timezone.utc).replace(tzinfo=None)
+           if digest_enabled and test.status != 'closed' else now)
     event = TelegramStatusDigestEvent(
         chat_id=target_chat,
         window_bucket=window_bucket,
@@ -1012,52 +974,61 @@ def _send_status_update_to_telegram(test, previous_status):
         test_title=test.title,
         old_status=previous_status,
         new_status=test.status,
-        mention_usernames=','.join(sorted(set(mention_usernames))),
-        mention_user_ids=','.join(sorted(set(mention_user_ids))),
+        due_at=due if targets else None,
+        targets=targets,
     )
-    try:
-        with db.session.begin_nested():
-            db.session.add(event)
-            db.session.flush()
-    except IntegrityError:
-        # Another request inserted the same digest event in this window.
-        append_notification_log(f"telegram: digest suppressed duplicate status update for test {test.id}")
-        return
-
-    pending_events = (
-        TelegramStatusDigestEvent.query
-        .filter_by(chat_id=target_chat, window_bucket=window_bucket, sent_at=None)
-        .order_by(TelegramStatusDigestEvent.created_at.asc(), TelegramStatusDigestEvent.id.asc())
-        .all()
-    )
-    if not pending_events:
-        return
-
-    if digest_enabled:
-        should_send_digest = len(pending_events) > 1 or str(test.status or '').lower() == 'closed'
-        if not should_send_digest:
-            append_notification_log(f"telegram: digest queued event for test {test.id}", debug=True)
+    if targets:
+        queue_guard('digest')
+        try:
+            with db.session.begin_nested():
+                db.session.add(event)
+                db.session.flush()
+        except IntegrityError:
+            duplicate = TelegramStatusDigestEvent.query.filter_by(
+                chat_id=target_chat, window_bucket=window_bucket, event_key=event_key,
+            ).with_for_update().first()
+            if duplicate is None:
+                raise
+            append_notification_log(f"telegram: digest suppressed duplicate status update for test {test.id}")
             return
-    else:
-        pending_events = [event]
+        if digest_enabled:
+            pending = TelegramStatusDigestEvent.query.filter_by(
+                chat_id=target_chat, window_bucket=window_bucket, delivery_key=None,
+            ).filter(TelegramStatusDigestEvent.due_at.is_not(None))
+            compatible = [item for item in pending if item.targets == targets]
+            if test.status == 'closed' or len(compatible) > 1:
+                for item in compatible:
+                    item.due_at = now
+    for participant in participants:
+        user = participant.user
+        if (user and user.receive_group_test_notifications
+                and (user.digest_frequency or 'off') in {'hourly', 'daily'}):
+            db.session.add(UserDigestEvent(
+                user_id=user.id, test_id=test.id, test_title=test.title,
+                old_status=previous_status, new_status=test.status,
+            ))
 
+
+def _render_status_digest(pending_events, config_map):
+    first = pending_events[-1]
     header_text = _render_telegram_status_template(
         config_map,
         'telegram_status_digest_header_template',
         'Group test status updates',
         {
-            'test_id': test.id,
-            'test_title': test.title,
-            'old_status': previous_status,
-            'old_status_label': _format_status_label(previous_status),
-            'new_status': test.status,
-            'new_status_label': _format_status_label(test.status),
-            'new_status_phrase': _format_status_phrase(test.status),
+            'test_id': first.test_id,
+            'test_title': html.escape(first.test_title),
+            'old_status': first.old_status,
+            'old_status_label': _format_status_label(first.old_status),
+            'new_status': first.new_status,
+            'new_status_label': _format_status_label(first.new_status),
+            'new_status_phrase': _format_status_phrase(first.new_status),
         },
     )
     lines = [header_text, ""]
-    mentioned_usernames = set()
-    mentioned_user_ids = set()
+    mentioned_usernames = {}
+    mentioned_user_ids = {}
+    ids_with_handles = set()
     for item in pending_events:
         line_text = _render_telegram_status_template(
             config_map,
@@ -1065,7 +1036,7 @@ def _send_status_update_to_telegram(test, previous_status):
             '{{ test_title }} is now {{ new_status_phrase }}',
             {
                 'test_id': item.test_id,
-                'test_title': item.test_title,
+                'test_title': html.escape(item.test_title),
                 'old_status': item.old_status,
                 'old_status_label': _format_status_label(item.old_status),
                 'new_status': item.new_status,
@@ -1087,78 +1058,54 @@ def _send_status_update_to_telegram(test, previous_status):
                 Participation.approved.is_(True),
                 or_(Participation.denied.is_(False), Participation.denied.is_(None)),
             )
+            .order_by(User.id)
             .all()
         )
         for app_username, tg_username, telegram_user_id in mention_rows:
+            user_id = str(telegram_user_id or '').strip()
             if tg_username:
                 username = str(tg_username).strip().lstrip('@')
-                if username:
-                    mentioned_usernames.add(username)
+                if re.fullmatch(r'[A-Za-z0-9_]{1,32}', username):
+                    mentioned_usernames.setdefault(username.casefold(), username)
+                    if user_id:
+                        ids_with_handles.add(user_id)
                     continue
-            if telegram_user_id:
-                user_id = str(telegram_user_id).strip()
-                if user_id:
-                    readable_name = str(app_username or '').strip() or f'user-{user_id[-4:]}'
-                    mentioned_user_ids.add((user_id, readable_name))
+            if re.fullmatch(r'[1-9][0-9]{0,19}', user_id):
+                readable_name = str(app_username or '').strip() or f'user-{user_id[-4:]}'
+                mentioned_user_ids.setdefault(user_id, readable_name)
 
     mention_tokens = []
-    for user_id, readable_name in sorted(mentioned_user_ids, key=lambda item: item[0]):
+    for user_id, readable_name in sorted(mentioned_user_ids.items()):
+        if user_id in ids_with_handles:
+            continue
         mention_tokens.append(
             f'<a href="tg://user?id={html.escape(user_id)}">{html.escape(readable_name)}</a>'
         )
-    for username in sorted(mentioned_usernames):
-        mention_tokens.append(f"@{username}")
+    for key in sorted(mentioned_usernames):
+        mention_tokens.append(f"@{mentioned_usernames[key]}")
 
-    if mention_tokens:
-        participants_line = _render_telegram_status_template(
-            config_map,
-            'telegram_status_digest_participants_template',
-            'Participants: {{ mentions }}',
-            {'mentions': ' '.join(mention_tokens)},
-        )
-        lines.extend(["", participants_line])
+    marker = '\x00telegram-mentions\x00'
+    template = _render_telegram_status_template(
+        config_map,
+        'telegram_status_digest_participants_template',
+        'Participants: {{ mentions }}',
+        {'mentions': marker},
+    )
+    before, found, after = template.partition(marker)
+    if not found:
+        before += ' '
+    after = after.replace(marker, '')
 
-    digest_text = "\n".join(lines)
-    action_buttons = _status_channel_action_buttons(pending_events, config_map)
-    telegram_expected = bool(str(config_map.get('telegram_status_chat_id') or '').strip())
-    sent = send_telegram_status_channel_message(digest_text, parse_mode='HTML', buttons=action_buttons)
-    # Root renders no markup and no buttons; send_root_message flattens the digest to
-    # text and send_root_status_channel_message appends the button targets as links.
-    discord_sent = send_discord_status_channel_message(digest_text, buttons=action_buttons)
-    root_sent = send_root_status_channel_message(digest_text, buttons=action_buttons)
-    # sent_at is one flag shared by three transports, so it only advances when the
-    # transports that actually apply have delivered. A provider the tenant never
-    # configured returns False and must not hold the queue open forever -- that would
-    # re-broadcast the same events on every digest cycle -- while a configured Telegram
-    # that failed still defers the queue exactly as it always has.
-    if (sent if telegram_expected else (discord_sent or root_sent)):
-        sent_at = datetime.utcnow()
-        for item in pending_events:
-            item.sent_at = sent_at
-        db.session.add_all(pending_events)
+    def participant_line(mentions):
+        return before + mentions + after
+
+    return lines, mention_tokens, participant_line, _status_channel_action_buttons(pending_events, config_map)
 
 
-def _notify_status_change_after_commit(test, previous_status):
-    """Dispatch status-change notifications after the domain edit is committed.
+def _queue_new_test_announcement(test, test_url):
+    from .telegram_delivery import add_new_test_broadcast
 
-    Digest/dedup rows created during dispatch persist via a follow-up commit;
-    a transport failure must never roll back the already-saved edit.
-    """
-    if previous_status == test.status:
-        return
-    try:
-        _send_status_update_to_telegram(test, previous_status)
-        db.session.commit()
-    except Exception as exc:
-        db.session.rollback()
-        append_notification_log(
-            f'telegram: exception sending status update for test {test.id}: {exc}'
-        )
-
-
-def _send_new_test_created_to_telegram(test, test_url=None):
     config_map = _config_values_map()
-    target_chat = str(config_map.get('telegram_status_chat_id') or '').strip()
 
     message_text = _render_telegram_status_template(
         config_map,
@@ -1170,17 +1117,11 @@ def _send_new_test_created_to_telegram(test, test_url=None):
             'status': test.status or 'recruiting',
             'status_label': _format_status_label(test.status or 'recruiting'),
             'status_phrase': _format_status_phrase(test.status or 'recruiting'),
-            'test_url': test_url or '',
+            'test_url': test_url,
         },
     )
 
-    # Each transport checks its own configuration, so an absent Telegram chat must not
-    # suppress the Discord and Root broadcasts for tenants that use those instead.
-    sent = send_telegram_status_channel_message(message_text) if target_chat else False
-    send_discord_status_channel_message(message_text)
-    send_root_status_channel_message(message_text)
-    if target_chat and not sent:
-        append_notification_log(f'telegram: failed to send new test created message for test {test.id}')
+    add_new_test_broadcast(test, message_text, config_map)
 
 
 def mask_secret(value, reveal_prefix=4, reveal_suffix=6):
@@ -1213,7 +1154,7 @@ def _render_telegram_status_template(config_map, key, default_text, context):
 
 def _status_channel_action_buttons(events, config_map):
     base_url = str(config_map.get('service_base_url') or '').strip().rstrip('/')
-    if not base_url:
+    if not safe_http_url(base_url, max_length=500):
         return []
     buttons = []
     seen = set()
@@ -1661,25 +1602,56 @@ def password_reset():
     _apply_available_channels(form)
     if form.validate_on_submit():
         user = User.query.filter_by(username=form.username.data).first()
-        reset_sent = False
         if user and not user.is_reserved_support_account and user.is_active:
             selected_channel = form.notification_channel.data or user.notification_channel or 'email'
-            channel_available = not (
-                selected_channel == 'telegram' and not (user.telegram_chat_id or '').strip()
-                or selected_channel == 'discord' and not (user.discord_user_id or '').strip()
-            )
-            if channel_available:
-                new_password = os.urandom(6).hex()
-                user.set_password(new_password)
-                user.notification_channel = selected_channel
-                reset_sent = send_password_reset(user, new_password)
-                if reset_sent:
-                    db.session.commit()
-                else:
-                    db.session.rollback()
+            _send_account_reset_link(user, selected_channel)
         flash('If an account matches, a password reset message has been sent.', 'info')
         return redirect(url_for('main.login'))
     return render_template('password_reset.html', form=form)
+
+
+def _send_account_reset_link(user, channel):
+    if not user.is_active or user.is_reserved_support_account:
+        return False
+    if (channel not in {'email', 'telegram', 'discord'}
+            or (channel == 'telegram' and not telegram_private_destination(user))
+            or (channel == 'discord' and not user.discord_user_id)):
+        return False
+    config = _config_values_map()
+    link = reset_link(user, managed_public_url() or config.get('service_base_url'))
+    if not link:
+        current_app.logger.warning('Password reset delivery requires a configured HTTPS service base URL')
+        return False
+    return send_password_reset(user, link, channel=channel)
+
+
+@main_bp.route('/password-reset/complete', methods=['GET', 'POST'])
+@limiter.limit('10 per minute', methods=['POST'])
+def complete_password_reset():
+    form = CompletePasswordResetForm()
+    if form.validate_on_submit():
+        claims = read_reset_token(form.token.data)
+        if claims:
+            user_id, fingerprint = claims
+            user = db.session.get(User, user_id)
+            if user and user.is_active and not user.is_reserved_support_account and reset_token_matches(user, fingerprint):
+                result = db.session.execute(update(User).where(
+                    User.id == user_id, User.is_active.is_(True),
+                    User.system_account_key == user.system_account_key,
+                    *(getattr(User, field) == getattr(user, field) for field in RESET_BOUND_FIELDS),
+                ).values(
+                    password_hash=generate_password_hash(form.password.data, method='scrypt', salt_length=16),
+                    session_epoch=User.session_epoch + 1,
+                ))
+                if result.rowcount == 1:
+                    db.session.commit()
+                    flash('Your password has been changed. Sign in with your new password.', 'success')
+                    return redirect(url_for('main.login'))
+                db.session.rollback()
+        flash('This password reset link is invalid or expired. Request a new link.', 'danger')
+    return render_template('password_reset_complete.html', form=form), {
+        'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+    }
 
 
 @main_bp.route('/notification-setup', methods=['GET', 'POST'])
@@ -1738,14 +1710,9 @@ def send_password_reset_admin(user_id):
     if user.is_reserved_support_account:
         flash('This is a managed support account and cannot be edited here.', 'danger')
         return redirect(url_for('main.manage_users'))
-    new_password = os.urandom(6).hex()
-    user.set_password(new_password)
-    sent = send_password_reset(user, new_password)
-    if sent:
-        db.session.commit()
+    if _send_account_reset_link(user, user.notification_channel or 'email'):
         flash(f'A password reset message was sent to {user.username}.', 'success')
     else:
-        db.session.rollback()
         flash(f'Could not deliver password reset message to {user.username}.', 'danger')
     return redirect(url_for('main.manage_users'))
 
@@ -2272,45 +2239,25 @@ def _custom_command_args_error_message(template):
     return f'Usage rules for {template.command} are not met. Please check command usage and try again.'
 
 
-def _custom_command_rate_limit_message(template, chat_id):
-    source = (template.rate_limit_message or '').strip()
-    if not source:
-        return 'This command is temporarily rate-limited. Please try again shortly.'
-    return render_notification_template(
-        source,
-        {
-            'command': template.command,
-            'chat_id': str(chat_id or ''),
-        },
-    ).strip() or 'This command is temporarily rate-limited. Please try again shortly.'
-
-
-def _custom_command_rate_limited(template, chat_id):
+def _reserve_custom_command_invocation(template, chat_id):
     window_seconds = int(template.rate_limit_window_seconds or 0)
     max_calls = int(template.rate_limit_max_calls or 0)
-    if window_seconds < 1 or max_calls < 1:
-        return False
-
-    since = datetime.utcnow() - timedelta(seconds=window_seconds)
-    recent_calls = (
-        TelegramCommandInvocation.query
-        .filter(
+    if window_seconds > 0 and max_calls > 0:
+        # Serialize reservations, including the first invocation when no history exists.
+        db.session.execute(update(TelegramCommandTemplate).where(
+            TelegramCommandTemplate.id == template.id,
+        ).values(id=TelegramCommandTemplate.id))
+        since = datetime.utcnow() - timedelta(seconds=window_seconds)
+        recent_calls = db.session.execute(select(TelegramCommandInvocation.id).where(
             TelegramCommandInvocation.command_template_id == template.id,
             TelegramCommandInvocation.chat_id == str(chat_id),
             TelegramCommandInvocation.created_at >= since,
-        )
-        .count()
-    )
-    return recent_calls >= max_calls
-
-
-def _record_custom_command_invocation(template, chat_id):
-    db.session.add(
-        TelegramCommandInvocation(
-            command_template_id=template.id,
-            chat_id=str(chat_id),
-        )
-    )
+        ).limit(max_calls).with_for_update()).all()
+        if len(recent_calls) >= max_calls:
+            append_notification_log('telegram: custom command suppressed category=rate_limited', debug=True)
+            return False
+    db.session.add(TelegramCommandInvocation(command_template_id=template.id, chat_id=str(chat_id)))
+    return True
 
 
 def _custom_command_args_allowed(template, args_text):
@@ -2368,18 +2315,15 @@ def _process_custom_command_template(template, linked_user, message_text, chat_i
         send_telegram_chat_message(chat_id, 'This command is not enabled in this chat or thread.', message_thread_id=message_thread_id)
         return True
 
+    if not _reserve_custom_command_invocation(template, chat_id):
+        return True
+
     command_args = _extract_telegram_command_args(message_text)
     if not _custom_command_args_allowed(template, command_args):
         send_telegram_chat_message(chat_id, _custom_command_args_error_message(template), message_thread_id=message_thread_id)
         return True
 
-    if _custom_command_rate_limited(template, chat_id):
-        rate_limit_message = _custom_command_rate_limit_message(template, chat_id)
-        send_telegram_chat_message(chat_id, rate_limit_message, message_thread_id=message_thread_id)
-        return True
-
     rendered_reply = _render_custom_telegram_reply(template, linked_user, message_text, chat_id)
-    _record_custom_command_invocation(template, chat_id)
     if template.response_image_key or template.allow_admin_bot_updates:
         message_id = send_telegram_command_response(
             chat_id,
@@ -2398,24 +2342,7 @@ def _process_custom_command_template(template, linked_user, message_text, chat_i
         send_telegram_chat_message(chat_id, rendered_reply, message_thread_id=message_thread_id)
     else:
         send_telegram_chat_message(chat_id, 'Command received, but this command has no reply text configured.', message_thread_id=message_thread_id)
-    db.session.commit()
     return True
-
-
-def _parse_telegram_command(text, configured_bot_username=''):
-    """Return (command, args, addressed_elsewhere) for a Telegram command."""
-    raw_text = str(text or '').strip()
-    if not raw_text:
-        return '', '', False
-    token, *remainder = raw_text.split(maxsplit=1)
-    match = re.fullmatch(r'/([A-Za-z0-9_]+)(?:@([A-Za-z0-9_]+))?', token)
-    if match is None:
-        return '', '', False
-    command = f'/{match.group(1).lower()}'
-    addressed_username = str(match.group(2) or '').lower()
-    own_username = str(configured_bot_username or '').strip().lstrip('@').lower()
-    addressed_elsewhere = bool(addressed_username and (not own_username or addressed_username != own_username))
-    return command, remainder[0].strip() if remainder else '', addressed_elsewhere
 
 
 def _render_custom_telegram_reply(template, linked_user, message_text, chat_id):
@@ -2571,7 +2498,10 @@ def _process_public_results_telegram(linked_user, chat_id, chat_type, message_th
             kwargs['receiver_user_id'] = telegram_id
             if source_message.get('ephemeral_message_id'):
                 kwargs['reply_to_ephemeral_message_id'] = source_message['ephemeral_message_id']
-        sent_id = send_telegram_interactive_message(chat_id, body, **kwargs)
+        try:
+            sent_id = send_telegram_interactive_message(chat_id, body, **kwargs)
+        except TelegramFailure:
+            return False
         if sent_id is None and ephemeral:
             # Fall back to the shared browser in the invoking group/topic.
             # Its record must use ordinary edit/delete methods afterwards.
@@ -2885,7 +2815,12 @@ def _telegram_join_test_for_user(user, test):
 @main_bp.route('/telegram/webhook', methods=['POST'])
 @csrf.exempt
 def telegram_webhook():
-    config_map = _config_values_map()
+    try:
+        config_map = _config_values_map()
+    except SQLAlchemyError as exc:
+        db.session.rollback()
+        current_app.logger.error('Telegram inbox configuration unavailable: %s', type(exc).__name__)
+        return jsonify({'ok': False}), 503, {'Retry-After': '5'}
     source_ip = (request.remote_addr or '').strip()
     if not _is_telegram_webhook_ip_allowed(source_ip, config_map):
         return jsonify({'ok': False}), 403
@@ -2893,39 +2828,61 @@ def telegram_webhook():
     secret = str(config_map.get('telegram_webhook_secret') or '').strip()
     if not secret:
         return jsonify({'ok': False}), 503
-    provided_secret = str(request.headers.get('X-Telegram-Bot-Api-Secret-Token') or '').strip()
-    if not (provided_secret and secrets.compare_digest(secret, provided_secret)):
+    provided_secret = request.headers.get('X-Telegram-Bot-Api-Secret-Token', '')
+    if not (provided_secret and secrets.compare_digest(secret.encode(), provided_secret.encode())):
         return jsonify({'ok': False}), 403
 
     if not request.is_json:
         return jsonify({'ok': False}), 415
 
-    payload = request.get_json(silent=True) or {}
-    update_id = payload.get('update_id')
-    if update_id is not None:
-        try:
-            update_id = int(update_id)
-        except (TypeError, ValueError):
-            return jsonify({'ok': False}), 400
+    request.max_content_length = 1024 * 1024
+    try:
+        payload = request.get_json(silent=True)
+    except RecursionError:
+        return jsonify({'ok': False}), 400
+    if not isinstance(payload, dict) or type(payload.get('update_id')) is not int:
+        return jsonify({'ok': False}), 400
+    update_id = payload['update_id']
+    if not 0 < update_id <= 9_223_372_036_854_775_807 or len(payload) != 2:
+        return jsonify({'ok': False}), 400
+    kind = next(key for key in payload if key != 'update_id')
+    if kind not in HANDLED_UPDATES:
+        return jsonify({'ok': True})
+    if not isinstance(payload[kind], dict):
+        return jsonify({'ok': False}), 400
+    try:
+        typed_update = TelegramUpdate.model_validate(payload)
+    except PydanticValidationError:
+        return jsonify({'ok': False}), 400
+    origin = safe_http_url(request.host_url, max_length=500)
+    if not origin or urlsplit(origin).username is not None:
+        return jsonify({'ok': False}), 400
+    try:
+        result = enqueue_update(typed_update, kind, origin, bot_identity(config_map.get('telegram_bot_token')))
+    except SQLAlchemyError as exc:
+        db.session.rollback()
+        current_app.logger.error('Telegram inbox write failed: %s', type(exc).__name__)
+        return jsonify({'ok': False}), 503, {'Retry-After': '5'}
+    if result == 'full':
+        return jsonify({'ok': False}), 503, {'Retry-After': '5'}
+    if result == 'duplicate':
+        append_notification_log("telegram: duplicate webhook update ignored", debug=True)
+    return jsonify({'ok': True})
 
-        if not _reserve_telegram_update(update_id, source_ip):
-            append_notification_log(f"telegram: duplicate webhook update ignored ({update_id})", debug=True)
-            db.session.rollback()
-            return jsonify({'ok': True})
 
-    edited = payload.get('edited_message') or payload.get('edited_channel_post')
-    if isinstance(edited, dict):
+def _handle_telegram_update(dispatched, config_map):
+    event = dispatched.event.model_dump(mode='json', by_alias=True, exclude_none=True)
+    if dispatched.kind == 'edited':
         from .bst_moderation import moderate
-        moderate(edited)
+        moderate(event)
         db.session.commit()
         return jsonify({'ok': True})
 
     # Commands are intentionally not replayed from edited_message or
     # edited_channel_post updates because edits receive a new update_id and may
     # otherwise repeat state-changing actions such as COA submissions.
-    message = payload.get('message') or payload.get('channel_post') or {}
-    callback_query = payload.get('callback_query')
-    if isinstance(callback_query, dict):
+    if dispatched.kind == 'callback':
+        callback_query = event
         callback_message = callback_query.get('message') or {}
         callback_chat = callback_message.get('chat') or {}
         callback_from = callback_query.get('from') or {}
@@ -2942,11 +2899,6 @@ def telegram_webhook():
 
         handled = False
         callback_notice = None
-        current_app.logger.warning(
-            'Telegram callback received provider=%s chat=%s type=%s message=%s data=%s user=%s',
-            'telegram', callback_chat_id, callback_chat_type, callback_message_id,
-            callback_data[:120], callback_telegram_user_id or 'unknown',
-        )
         try:
             if callback_data.startswith('bs:'):
                 from .bst_bot import handle_callback
@@ -3004,17 +2956,10 @@ def telegram_webhook():
                         callback_notice = 'Configure an HTTPS service base URL to open this certificate from Telegram.'
                 if not handled:
                     callback_notice = 'Unable to load that Public Results page. Check the bot log.'
-        except (TypeError, ValueError):
+        except (IndexError, TypeError, ValueError):
             handled = False
             callback_notice = 'Invalid Public Results navigation request.'
-            current_app.logger.exception('Telegram callback parsing failed data=%s', callback_data[:120])
-        except Exception:
-            handled = False
-            callback_notice = 'Unable to load that Public Results page. Check the bot log.'
-            current_app.logger.exception(
-                'Telegram callback processing failed chat=%s message=%s data=%s',
-                callback_chat_id, callback_message_id, callback_data[:120],
-            )
+            current_app.logger.warning('Telegram callback parsing failed')
         if callback_notice:
             answer_telegram_callback_query(callback_query.get('id'), callback_notice)
         else:
@@ -3025,10 +2970,7 @@ def telegram_webhook():
             db.session.rollback()
         return jsonify({'ok': True})
 
-    if not isinstance(message, dict):
-        db.session.commit()
-        return jsonify({'ok': True})
-
+    message = event
     chat = message.get('chat') or {}
     from_user = message.get('from') or {}
     chat_id_raw = chat.get('id')
@@ -3039,25 +2981,18 @@ def telegram_webhook():
     message_thread_id = message.get('message_thread_id')
     telegram_user_id = str(telegram_user_id_raw).strip() if telegram_user_id_raw is not None else ''
     text = (message.get('text') or '').strip()
-    caption = (message.get('caption') or '').strip()
-    bst_command, bst_args, bst_elsewhere = _parse_telegram_command(text or caption, config_map.get('telegram_bot_username'))
+    command, command_args, addressed_elsewhere = dispatched.command, dispatched.args, dispatched.addressed_elsewhere
     from .bst_bot import handle_message as handle_bst_message
     from .bst_moderation import moderate
-    if not bst_elsewhere and handle_bst_message(message, bst_command, bst_args):
+    if not from_user.get('is_bot') and not addressed_elsewhere and handle_bst_message(message, command, command_args):
         db.session.commit()
         return jsonify({'ok': True})
     if moderate(message):
         db.session.commit()
         return jsonify({'ok': True})
     if from_user.get('is_bot') is True:
-        from .telegram_bot_retorts import handle_bot_reply
-        handle_bot_reply(message, config_map)
         db.session.commit()
         return jsonify({'ok': True})
-    command, command_args, addressed_elsewhere = _parse_telegram_command(
-        text or caption,
-        config_map.get('telegram_bot_username'),
-    )
     if addressed_elsewhere:
         db.session.commit()
         return jsonify({'ok': True})
@@ -3326,6 +3261,7 @@ def telegram_webhook():
         chat_type,
         message_thread_id=message_thread_id,
     ):
+        db.session.commit()
         return jsonify({'ok': True})
 
     _send_telegram_help(chat_id)
@@ -3866,14 +3802,11 @@ def create_test():
         apply_tags_to_record(test, form.tag_text.data)
         if test.status != 'recruiting':
             cost_policy.freeze(test, current_user.id)
+        test_url = f"{_resolve_service_base_url(_config_values_map())}{url_for('main.test_detail', test_id=test.id)}"
+        _queue_new_test_announcement(test, test_url)
         db.session.commit()
         if uploaded_image_key:
             _queue_uploaded_result_analysis(test, current_user.id)
-        try:
-            test_url = f"{request.host_url.rstrip('/')}{url_for('main.test_detail', test_id=test.id)}"
-            _send_new_test_created_to_telegram(test, test_url=test_url)
-        except Exception as exc:
-            append_notification_log(f'telegram: exception sending new test created message for test {test.id}: {exc}')
         flash(f'Group test "{test.title}" created successfully.', 'success')
         return redirect(url_for('main.test_detail', test_id=test.id))
     return render_template('admin/create_test.html', form=form, tag_suggestions=get_all_tag_names(), storage_settings=get_storage_settings())
@@ -3983,11 +3916,11 @@ def edit_test(test_id):
             cost_policy.freeze(test, current_user.id)
         else:
             _recalculate_approved_amounts_for_test(test)
+        _queue_status_update(test, previous_status)
         db.session.commit()
 
         for obsolete_key in obsolete_image_keys:
             delete_result_image(obsolete_key)
-        _notify_status_change_after_commit(test, previous_status)
 
         if has_new_upload and test.results_image_key:
             _queue_uploaded_result_analysis(test, current_user.id)
@@ -5477,16 +5410,6 @@ def telegram_config():
     existing_telegram_bot_token = str(configs.get('telegram_bot_token') or '').strip()
 
     if form.validate_on_submit():
-        if form.telegram_bot_retorts_enabled.data and not (
-            str(form.telegram_bot_retorts_chat_ids.data or '').strip()
-            and str(form.telegram_bot_username.data or '').strip().lstrip('@')
-        ):
-            flash('AI retorts require the Telegram bot username and at least one retort group ID.', 'danger')
-            return render_template(
-                'admin/telegram_config.html', form=form,
-                webhook_secret_mask=mask_secret(existing_webhook_secret),
-                effective_telegram_webhook_url=_resolve_telegram_webhook_url(configs),
-            )
         webhook_secret = (form.telegram_webhook_secret.data or '').strip()
         submitted_telegram_bot_token = (form.telegram_bot_token.data or '').strip()
 
@@ -5495,8 +5418,9 @@ def telegram_config():
             submitted_telegram_bot_token = existing_telegram_bot_token
 
         for key, value in {
-            'telegram_bot_retorts_enabled': 'true' if form.telegram_bot_retorts_enabled.data else 'false',
-            'telegram_bot_retorts_chat_ids': form.telegram_bot_retorts_chat_ids.data,
+            'telegram_outbound_suspended': 'true' if form.telegram_outbound_suspended.data else 'false',
+            'telegram_global_messages_per_second': str(form.telegram_global_messages_per_second.data or 20),
+            'telegram_group_messages_per_minute': str(form.telegram_group_messages_per_minute.data or 15),
             'telegram_bot_token': submitted_telegram_bot_token,
             'telegram_bot_username': form.telegram_bot_username.data,
             'telegram_webhook_url': form.telegram_webhook_url.data,
@@ -5534,8 +5458,9 @@ def telegram_config():
         return redirect(url_for('main.telegram_config'))
 
     if not form.is_submitted():
-        form.telegram_bot_retorts_enabled.data = str(configs.get('telegram_bot_retorts_enabled', 'false')).lower() == 'true'
-        form.telegram_bot_retorts_chat_ids.data = configs.get('telegram_bot_retorts_chat_ids')
+        form.telegram_outbound_suspended.data = str(configs.get('telegram_outbound_suspended', 'false')).lower() == 'true'
+        form.telegram_global_messages_per_second.data = _clamp_int(configs.get('telegram_global_messages_per_second'), 20, 1, 20)
+        form.telegram_group_messages_per_minute.data = _clamp_int(configs.get('telegram_group_messages_per_minute'), 15, 1, 15)
         form.telegram_bot_token.data = mask_secret(configs.get('telegram_bot_token'))
         form.telegram_bot_username.data = configs.get('telegram_bot_username')
         form.telegram_webhook_url.data = configs.get('telegram_webhook_url')
@@ -5582,7 +5507,10 @@ def register_telegram_webhook_action():
         return redirect(url_for('main.telegram_config'))
 
     secret = str(configs.get('telegram_webhook_secret') or '').strip() or None
-    if secret and re.fullmatch(r'[A-Za-z0-9_-]{1,256}', secret) is None:
+    if not secret:
+        flash('Set a Telegram webhook secret before registration.', 'danger')
+        return redirect(url_for('main.telegram_config'))
+    if re.fullmatch(r'[A-Za-z0-9_-]{1,256}', secret) is None:
         flash('Telegram webhook secret may contain only letters, numbers, underscores, and hyphens.', 'danger')
         return redirect(url_for('main.telegram_config'))
     ok, response = register_telegram_webhook(webhook_url, secret_token=secret, drop_pending_updates=False)
@@ -5597,7 +5525,7 @@ def register_telegram_webhook_action():
             flash('Telegram webhook and command menus registered successfully.', 'success')
     else:
         append_notification_log(f'telegram: webhook registration failed url={webhook_url} detail={description}')
-        if '404' in description and 'Not Found' in description:
+        if (response or {}).get('error') == 'credentials_invalid':
             flash('Telegram webhook registration failed: bot token appears invalid. Re-enter the full token from BotFather and save configuration, then retry.', 'danger')
         else:
             flash(f'Telegram webhook registration failed: {description or "Unknown error"}', 'danger')
@@ -6367,8 +6295,8 @@ def set_results_link(test_id):
 
     if was_unlocked:
         cost_policy.freeze(test, current_user.id)
+    _queue_status_update(test, previous_status)
     db.session.commit()
-    _notify_status_change_after_commit(test, previous_status)
     flash('Results link updated and test marked closed (if needed). Visible only to approved members.', 'success')
     return redirect(url_for('main.test_detail', test_id=test_id))
 

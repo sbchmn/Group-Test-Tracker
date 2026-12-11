@@ -8,9 +8,10 @@ from urllib.parse import quote
 from unittest.mock import patch
 
 from app import create_app, db
-from app.models import BotCommandMessage, BotLinkToken, GroupTest, NotificationConfig, NotificationTemplate, Participation, PaymentOption, PublicResult, Tag, TelegramCommandInvocation, TelegramCommandTemplate, TelegramWebhookUpdate, User
+from app.models import BotCommandMessage, BotLinkToken, GroupTest, NotificationConfig, NotificationTemplate, Participation, PaymentOption, PublicResult, Tag, TelegramCommandInvocation, TelegramCommandTemplate, TelegramInbox, User
 from app.public_results_bot import public_result_tag_page, public_results_for_tag_page
 from app.routes import _process_public_results_telegram
+from tests.telegram_fixtures import TelegramWorkflowClient, telegram_update
 
 
 class SecurityTests(unittest.TestCase):
@@ -24,6 +25,7 @@ class SecurityTests(unittest.TestCase):
             "NOTIFICATION_LOG_PATH": str(self.log_path),
         })
         self.app.config["WTF_CSRF_ENABLED"] = False
+        self.app.test_client_class = TelegramWorkflowClient
         self.client = self.app.test_client()
 
         original_post = self.client.post
@@ -38,6 +40,8 @@ class SecurityTests(unittest.TestCase):
                 headers = dict(kwargs.get("headers") or {})
                 headers.setdefault("X-Telegram-Bot-Api-Secret-Token", "test-webhook-secret")
                 kwargs["headers"] = headers
+                if isinstance(kwargs.get("json"), dict):
+                    kwargs["json"] = telegram_update(kwargs["json"])
             return original_post(*args, **kwargs)
 
         self.client.post = authenticated_post
@@ -1116,7 +1120,7 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
         with self.app.app_context():
-            rows = TelegramWebhookUpdate.query.filter_by(update_id=99).all()
+            rows = TelegramInbox.query.filter_by(update_id=99).all()
             self.assertEqual(len(rows), 1)
 
     def test_admin_can_create_telegram_command_template(self):
@@ -1317,7 +1321,7 @@ class SecurityTests(unittest.TestCase):
             db.session.add(TelegramCommandTemplate(command="/publicresults", allow_non_private=False, is_active=True, reply_text="unused"))
             db.session.commit()
 
-        with patch("app.routes.send_telegram_chat_message") as mock_send:
+        with patch("app.routes.send_telegram_interactive_message", return_value="200") as mock_send:
             response = self.client.post(
                 "/telegram/webhook",
                 json={
@@ -1556,7 +1560,7 @@ class SecurityTests(unittest.TestCase):
             ])
             db.session.commit()
 
-        with patch("app.routes.send_telegram_chat_message") as mock_send:
+        with patch("app.routes.send_telegram_interactive_message", return_value="200") as mock_send:
             response = self.client.post(
                 "/telegram/webhook",
                 json={
@@ -1903,7 +1907,7 @@ class SecurityTests(unittest.TestCase):
                 },
             )
         self.assertEqual(second.status_code, 200)
-        self.assertIn("Slow down on /quote", second_send.call_args.args[1])
+        second_send.assert_not_called()
 
         with self.app.app_context():
             invocations = TelegramCommandInvocation.query.all()
@@ -2684,18 +2688,22 @@ class SecurityTests(unittest.TestCase):
             db.session.add(admin)
             db.session.flush()
             db.session.add(NotificationConfig(key="telegram_status_chat_id", value="-100777"))
+            db.session.add(NotificationConfig(key="telegram_bot_token", value="42:test-token"))
             test = GroupTest(title="Notify ordering", status="recruiting", created_by=admin.id)
             db.session.add(test)
             db.session.commit()
             test_id = test.id
 
         self.client.post("/login", data={"username": "notify-admin", "password": "secret"})
-        with patch("app.routes.send_telegram_status_channel_message", side_effect=RuntimeError("telegram down")) as mock_send, \
-                patch("app.routes.send_discord_status_channel_message", return_value=False):
+        from app.telegram_worker import poll_deliveries
+        with patch("app.telegram_delivery._telegram_api_post", return_value=(False, {"error": "uncertain"})) as mock_send:
             response = self.client.post(
                 f"/admin/edit-test/{test_id}",
                 data={"title": "Notify ordering", "status": "closed", "results_link": "https://example.test/coa"},
             )
+            mock_send.assert_not_called()
+            with self.app.app_context():
+                self.assertTrue(poll_deliveries())
 
         self.assertEqual(response.status_code, 302)
         mock_send.assert_called_once()
@@ -2712,6 +2720,7 @@ class SecurityTests(unittest.TestCase):
             db.session.add(admin)
             db.session.flush()
             db.session.add(NotificationConfig(key="telegram_status_chat_id", value="-100888"))
+            db.session.add(NotificationConfig(key="telegram_bot_token", value="42:test-token"))
             test = GroupTest(title="Quick close", status="testing", created_by=admin.id)
             db.session.add(test)
             db.session.commit()
@@ -2723,14 +2732,17 @@ class SecurityTests(unittest.TestCase):
         def record_then_fail(*args, **kwargs):
             with self.app.app_context():
                 sent_before_commit.append(db.session.get(GroupTest, test_id).status)
-            raise RuntimeError("telegram down")
+            return False, {"error": "uncertain"}
 
-        with patch("app.routes.send_telegram_status_channel_message", side_effect=record_then_fail), \
-                patch("app.routes.send_discord_status_channel_message", return_value=False):
+        from app.telegram_worker import poll_deliveries
+        with patch("app.telegram_delivery._telegram_api_post", side_effect=record_then_fail):
             response = self.client.post(
                 f"/admin/set-results/{test_id}",
                 data={"results_link": "https://example.test/quick"},
             )
+            self.assertEqual(sent_before_commit, [])
+            with self.app.app_context():
+                self.assertTrue(poll_deliveries())
 
         self.assertEqual(response.status_code, 302)
         self.assertEqual(sent_before_commit, ["closed"])
@@ -3081,7 +3093,7 @@ class SecurityTests(unittest.TestCase):
             gone.set_password("original")
             live = User(username="live-user", email="live-user@example.com")
             live.set_password("original")
-            db.session.add_all([gone, live])
+            db.session.add_all([gone, live, NotificationConfig(key="service_base_url", value="https://example.test")])
             db.session.commit()
             gone_id = gone.id
             gone_hash = gone.password_hash

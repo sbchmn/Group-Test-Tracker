@@ -16,7 +16,7 @@ from sqlalchemy.orm.exc import StaleDataError
 from app import create_app, db
 from app import costs
 from app.export import generate_test_export
-from app.models import GroupTest, NotificationTemplate, Participation, PaymentSubmission, User
+from app.models import GroupTest, NotificationConfig, NotificationTemplate, Participation, PaymentSubmission, TelegramStatusDigestEvent, User
 from app.routes import _telegram_status_summary_for_user
 
 
@@ -70,8 +70,7 @@ class CostPolicyTests(unittest.TestCase):
                    'shipping_cost': '0', 'donor_shipping_cost': '0', 'refund_per_donor': '20',
                    'donor_shipping_reimbursement': 'credit', 'donor_shipping_reimbursed_by_id': '0'}
         payload.update(extra)
-        with patch('app.routes._notify_status_change_after_commit'):
-            return self.client.post(f'/admin/edit-test/{self.test_id}', data=payload)
+        return self.client.post(f'/admin/edit-test/{self.test_id}', data=payload)
 
     def charges(self):
         with self.app.app_context():
@@ -391,16 +390,24 @@ class CostPolicyTests(unittest.TestCase):
             _notify_payment_claim(part.group_test, part)
             self.assertIn('320.00', notify.call_args.args[3])
 
-    def test_freeze_is_committed_before_status_notification_is_enqueued(self):
+    def test_freeze_and_status_event_are_committed_together(self):
         self.approve('donor')
         self.approve('member')
-        def observe(test, old):
+        with self.app.app_context():
+            db.session.add_all([
+                NotificationConfig(key='telegram_bot_token', value='42:test-token'),
+                NotificationConfig(key='telegram_status_chat_id', value='-10042'),
+            ])
+            db.session.commit()
+        response = self.client.post(f'/admin/set-results/{self.test_id}', data={'results_link': 'https://example.test/report'})
+        self.assertEqual(response.status_code, 302)
+        with self.app.app_context():
+            event = TelegramStatusDigestEvent.query.filter_by(test_id=self.test_id).one()
+            self.assertEqual((event.old_status, event.new_status, event.sent_at), ('recruiting', 'closed', None))
+            test = db.session.get(GroupTest, self.test_id)
             self.assertTrue(test.costs_frozen)
             self.assertEqual(test.cost_snapshot['non_donor_pays'], 320)
             self.assertEqual(db.session.get(Participation, self.ids['member']).amount_owed, 320)
-        with patch('app.routes._notify_status_change_after_commit', side_effect=observe) as notify:
-            self.client.post(f'/admin/set-results/{self.test_id}', data={'results_link': 'https://example.test/report'})
-        notify.assert_called_once()
 
     def test_export_freezes_basis_and_preserves_paid_amounts_and_evidence(self):
         self.freeze()

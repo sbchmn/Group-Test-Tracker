@@ -16,7 +16,7 @@ folder = Path(work.name)
 artifacts = Path(os.environ.get('BROWSER_ARTIFACTS_DIR') or tempfile.mkdtemp(prefix='gtt-browser-artifacts-'))
 artifacts.mkdir(parents=True, exist_ok=True)
 routes._notify_payment_claim = lambda *args: None
-routes._notify_status_change_after_commit = lambda *args: None
+routes._queue_status_update = lambda *args: None
 notifications.send_notification_message = lambda *args: True
 app = create_app({'TESTING': True, 'WTF_CSRF_ENABLED': False, 'SQLALCHEMY_DATABASE_URI': 'sqlite:///' + str(folder / 'browser.db'), 'SECRET_KEY': 'browser-test-only', 'NOTIFICATION_LOG_PATH': str(folder / 'notifications.log')})
 with app.app_context():

@@ -208,7 +208,9 @@ Result image behavior:
 
 1. Admin -> Manage Users for account changes.
 2. Use Toggle Active for temporary access control.
-3. Use admin password reset action when needed.
+3. Use the admin password reset action when needed. It sends a one-time link;
+   the password changes only after the member completes the form. Configure
+   an HTTPS Service Base URL (or managed public URL) first.
 4. Keep admin accounts minimal and controlled.
 
 Telegram account-linking notes:
@@ -283,7 +285,7 @@ python -m unittest
 - Generate Telegram link from a user profile
 - Complete /start in bot
 - Trigger a status update and confirm channel post formatting
-- Trigger password reset via Telegram for linked user
+- Trigger password reset via Telegram for a verified private link and complete the reset in the web browser
 
 ## 12) Security Best Practices
 

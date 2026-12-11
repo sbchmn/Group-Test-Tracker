@@ -1,6 +1,6 @@
 # Group Test Manager - Requirements
 # Flask ecosystem for clean, maintainable full-stack app deployable to DigitalOcean App Platform
-flask>=3.0.0
+flask>=3.1.0
 flask-sqlalchemy>=3.1.1
 flask-login>=0.6.3
 flask-wtf>=1.2.1
@@ -17,6 +17,8 @@ email-validator>=1.1.0
 boto3>=1.35.0
 Pillow>=10.4.0
 discord.py>=2.4.0
+aiogram==3.34.0
+cryptography>=44.0.0
 openai>=1.68.0
 anthropic>=0.49.0
 pypdf>=5.3.0

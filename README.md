@@ -207,7 +207,7 @@ New usernames and username changes reject whitespace anywhere, including leading
 1. Open Password Reset.
 2. Enter your username.
 3. Choose delivery channel (email or Telegram).
-4. Submit to receive a temporary password.
+4. Open the single-use HTTPS link from your notification and choose a new password within 30 minutes. Requesting a link does not change your password.
 
 Telegram note:
 
@@ -460,10 +460,28 @@ If the user was previously denied for that test, the record is reactivated and a
 
 1. Open Admin -> Public Results.
 2. Create a result with title, summary, tags, link, and itemized lab rows.
-3. Optionally upload a result image.
+3. Optionally upload a result image or PDF.
 4. Save.
-5. Use Edit to update values/image.
+5. Use Edit to update values or manage certificates.
 6. Use Delete to remove entries.
+
+On the Group Test and Public Result edit pages, use **Certificates** to add,
+rename, reorder, or remove individual reports. A result can have up to eight
+certificates. Upload batches are limited by the app's request limit (at most
+20 MiB), and each file must meet the configured storage limit. The older
+single-file field updates only the cover certificate.
+
+Members can open individual reports from My Results. A result's detail page
+shows each certificate beside the findings reviewed and applied from that file.
+Private Group Test certificates and their workbook links are available to
+administrators and approved, paid participants of closed tests. Removing a
+certificate hides it immediately; the result-analysis worker deletes the
+underlying file after queued or running analyses no longer need it.
+
+Upgrade the database before deploying this workflow. The migration registers
+existing covers as certificates without copying stored files. Back up the
+database and report objects before a downgrade: older versions can read only
+the cover and do not retain the additional certificate records.
 
 ### Configure and Review Automated Result Analysis
 
@@ -481,9 +499,9 @@ Initial setup:
 
 Workflow:
 
-- A newly uploaded eligible Group Test or Public Result file is queued after the record commits when automatic analysis is enabled.
+- Automatic analysis queues each eligible new Group Test or Public Result certificate separately after the upload commits.
 - Saving or changing a result link does not queue it automatically.
-- On an edit page, use Analyze Uploaded File or Analyze Linked Result to force a run. A manual run can explicitly use any enabled provider.
+- On an edit page, choose a certificate and use Analyze Uploaded File, or use Analyze Linked Result for an external link. A manual run can explicitly use any enabled provider.
 - Open Review Findings when processing completes. Accept or reject individual suggestions, edit accepted values if necessary, and optionally append report metadata to the description/summary.
 - Group Test analysis fills only blank existing lab-test rows. It never creates a Group Test row or overwrites a non-empty result.
 - Public Result analysis proposes canonical rows and does not replace an existing canonical result.
@@ -545,33 +563,18 @@ Deactivation behavior:
 
 ### Telegram Config
 
-Optional AI retorts support a user when another bot directly replies to a command
-explicitly addressed to GTT, such as `/publicresults@YourGTTBot`:
-
-1. Apply migrations with `python -m flask --app app db upgrade`.
-2. Configure and enable the selected provider under Admin Settings -> Result Analysis
-   (OpenAI, xAI, or Anthropic). Retorts reuse its model and credentials; automatic
-   lab analysis does not need to be enabled. Managed instances require the
-   `result_analysis` entitlement.
-3. Under Telegram Config, enable **AI retorts supporting users**, enter the numeric
-   **Retort Group IDs**, and confirm the Telegram bot username is correct.
-4. Enable **Bot-to-Bot Communication Mode** in BotFather. GTT also needs group admin
-   rights or disabled Group Privacy Mode to receive bot replies to human messages.
-   See [Telegram's bot-to-bot documentation](https://core.telegram.org/bots/features#bot-to-bot-communication).
-
-Retorts are off by default. GTT sends only the command name (without arguments)
-and up to 1,000 characters of the other bot's reply to the selected AI provider.
-The reply supports the user without asserting their permissions. There is at most
-one generation/delivery attempt per original command and a persistent 60-second
-cooldown per group. Bot replies to GTT's retort do not trigger another response.
-Provider or delivery failures are logged without quoted messages or credentials,
-and are not retried. No fallback provider is used. Check the notification log for
-`telegram: bot retort` entries. Generation runs within the webhook with a 12-second
-provider timeout and SDK retries disabled; a failed attempt leaves the group quiet.
+Telegram uses Aiogram 3.34 and requires Python 3.11 or newer (below 3.16).
+See the [Telegram transport and rollout guide](docs/telegram-aiogram.md) for
+migration steps, rate limits, troubleshooting, and deployment limitations.
+After upgrading, re-register the webhook from **Telegram Config** to establish
+ownership and receive membership updates. Use one bot per shared database,
+keep the SQLite `.telegram-rate` sidecar if applicable, and check **Telegram
+Health** to verify worker and queue activity.
+Automated AI retorts were removed; COA analysis still uses the configured provider.
 
 1. Open Admin -> Telegram Config.
 2. Configure Telegram bot token and bot username.
-3. Configure Telegram webhook URL override (optional), webhook secret, and allowed source IP CIDRs (optional).
+3. Configure Telegram webhook URL override (optional), a required webhook secret, and allowed source IP CIDRs (optional).
 4. Configure Telegram status chat target. Thread targets are supported using chatId_threadId format.
 5. Configure digest mode and digest window.
 6. Edit Telegram status message templates (linked from Notification Templates) and variables for:

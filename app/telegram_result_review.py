@@ -2,22 +2,25 @@
 
 from copy import deepcopy
 from datetime import datetime
+from flask import current_app
 
 from . import db
 from .models import NotificationConfig, PublicResult, ResultAnalysisRun, Tag
-from .saas import managed_public_url
+from .result_attachments import add_attachment, queue_file_deletions, remove_primary_attachment
+from .service_urls import public_url
 from .notifications import (
-    delete_telegram_message,
+    delete_telegram_message_outcome,
     download_telegram_photo,
     edit_telegram_message,
     normalize_telegram_thread_id,
     send_telegram_interactive_message,
+    append_notification_log,
 )
+from .telegram_interactions import queue_message_cleanup
 from .result_analysis.service import AnalysisConflict, apply_analysis_run
 from .storage import (
     StorageConfigurationError,
     StorageUploadError,
-    delete_result_image,
     get_storage_settings,
     upload_result_image,
 )
@@ -26,10 +29,6 @@ from .storage import (
 def _config(key, default=''):
     row = NotificationConfig.query.filter_by(key=key).first()
     return row.value if row is not None else default
-
-
-def _base_url():
-    return managed_public_url() or str(_config('service_base_url')).strip().rstrip('/')
 
 
 def _state(result):
@@ -46,6 +45,9 @@ def _state(result):
 
 
 def _review_location(result):
+    saved = result.review_state_json or {}
+    if saved.get('review_chat_id'):
+        return str(saved['review_chat_id']), normalize_telegram_thread_id(saved.get('review_thread_id'))
     configured_chat = str(_config('telegram_coa_review_chat_id')).strip()
     if configured_chat.lower() in {'none', 'null'}:
         configured_chat = ''
@@ -56,8 +58,7 @@ def _review_location(result):
 
 
 def _result_url(result):
-    base = _base_url()
-    return f'{base}/public-results/{result.id}' if base else f'/public-results/{result.id}'
+    return public_url('main.public_result_detail', result_id=result.id)
 
 
 def _keyboard(run, result):
@@ -123,7 +124,8 @@ def _source_keyboard(run, state):
 def _discard_draft_file(result, state):
     draft_key = state.get('draft_results_image_key')
     if draft_key and draft_key != result.results_image_key:
-        delete_result_image(draft_key)
+        queue_file_deletions([draft_key])
+    state.pop('draft_certificate_name', None)
 
 
 def _body(run, result):
@@ -155,11 +157,18 @@ def notify_review_ready(run):
     chat_id, thread_id = _review_location(result)
     if not chat_id:
         return False
-    message_id = send_telegram_interactive_message(chat_id, _body(run, result), thread_id, _keyboard(run, result))
+    confirmed_chat = []
+    message_id = send_telegram_interactive_message(
+        chat_id, _body(run, result), thread_id, _keyboard(run, result),
+        background=True, continuation={'kind': 'coa_review', 'run': run.id},
+        confirmed_chat=confirmed_chat,
+    )
     if not message_id:
         return False
     result.review_message_id = message_id
     state = _state(result)
+    state['review_chat_id'] = confirmed_chat[0] if confirmed_chat else str(chat_id)
+    state['review_thread_id'] = thread_id
     state['messages'] = list(dict.fromkeys([*state['messages'], message_id]))
     result.review_state_json = state
     db.session.commit()
@@ -236,7 +245,11 @@ def handle_review_callback(user, chat_id, thread_id, data):
         edit_telegram_message(chat_id, result.review_message_id, 'Manage the COA link and attached image/PDF, then save or cancel.', _source_keyboard(run, state))
         return True, 'Source selection opened.'
     if action == 'link' and len(parts) == 3:
-        prompt_id = send_telegram_interactive_message(chat_id, 'Reply with the public HTTP/HTTPS COA link.', thread_id, {'force_reply': True, 'selective': True}, result.review_message_id)
+        prompt_id = send_telegram_interactive_message(
+            chat_id, 'Reply with the public HTTP/HTTPS COA link.', thread_id, {'force_reply': True, 'selective': True},
+            result.review_message_id, continuation=_prompt_workflow(result, run, state, 'pending_source_link_prompt'),
+            report_deferral=True,
+        )
         if not prompt_id:
             return False, 'Unable to request a COA link.'
         state['pending_source_link_prompt'] = prompt_id
@@ -245,7 +258,11 @@ def handle_review_callback(user, chat_id, thread_id, data):
         db.session.commit()
         return True, 'Send the COA link as a reply.'
     if action == 'file' and len(parts) == 3:
-        prompt_id = send_telegram_interactive_message(chat_id, 'Reply with the COA PDF or image attachment.', thread_id, {'force_reply': True, 'selective': True}, result.review_message_id)
+        prompt_id = send_telegram_interactive_message(
+            chat_id, 'Reply with the COA PDF or image attachment.', thread_id, {'force_reply': True, 'selective': True},
+            result.review_message_id, continuation=_prompt_workflow(result, run, state, 'pending_source_file_prompt'),
+            report_deferral=True,
+        )
         if not prompt_id:
             return False, 'Unable to request a COA attachment.'
         state['pending_source_file_prompt'] = prompt_id
@@ -283,6 +300,7 @@ def handle_review_callback(user, chat_id, thread_id, data):
         prompt_id = send_telegram_interactive_message(
             chat_id, 'Reply to this message with the Public Result name.', thread_id,
             {'force_reply': True, 'selective': True}, result.review_message_id,
+            continuation=_prompt_workflow(result, run, state, 'pending_name_prompt'), report_deferral=True,
         )
         if not prompt_id:
             return False, 'Unable to request a result name.'
@@ -301,6 +319,8 @@ def handle_review_callback(user, chat_id, thread_id, data):
             thread_id,
             {'force_reply': True, 'selective': True},
             result.review_message_id,
+            continuation=_prompt_workflow(result, run, state, 'pending_value_prompt', finding=finding.id),
+            report_deferral=True,
         )
         if not prompt_id:
             return False, 'Unable to request a corrected value.'
@@ -320,7 +340,10 @@ def handle_review_callback(user, chat_id, thread_id, data):
             f'{item.canonical_type or item.source_label} (page {item.page_number or "?"}):\n{item.evidence_text}'
             for item in run.findings
         )[:4000]
-        message_id = send_telegram_interactive_message(chat_id, evidence or 'No evidence was extracted.', thread_id)
+        message_id = send_telegram_interactive_message(
+            chat_id, evidence or 'No evidence was extracted.', thread_id,
+            continuation=_prompt_workflow(result, run, state, None),
+        )
         if message_id:
             state['messages'].append(message_id)
             result.review_state_json = state
@@ -353,17 +376,24 @@ def handle_review_callback(user, chat_id, thread_id, data):
         draft_image_key = state.get('draft_results_image_key')
         if action == 'a':
             result.results_link = state.get('draft_results_link')
-            result.results_image_key = draft_image_key
+            if old_image_key != draft_image_key:
+                remove_primary_attachment(result)
+                if draft_image_key:
+                    add_attachment(result, draft_image_key, state.get('draft_certificate_name'), user.id)
+                    result.results_image_key = draft_image_key
+        else:
+            _discard_draft_file(result, state)
         result.publication_status = 'published' if action == 'a' else 'rejected'
         result.posted_at = datetime.utcnow()
         db.session.commit()
-        if action == 'a' and old_image_key and old_image_key != result.results_image_key:
-            delete_result_image(old_image_key)
-        if action == 'r' and draft_image_key and draft_image_key != old_image_key:
-            delete_result_image(draft_image_key)
         _complete_review(result, run, user, published=action == 'a')
         return True, 'Review complete.'
     return False, 'Invalid review action.'
+
+
+def _prompt_workflow(result, run, state, prompt, **details):
+    return {'kind': 'coa_review_prompt', 'run': run.id, 'menu': result.review_message_id,
+            'prompt': prompt, 'previous': state.get(prompt), **details}
 
 
 def handle_review_reply(user, chat_id, thread_id, message):
@@ -398,7 +428,9 @@ def handle_review_reply(user, chat_id, thread_id, message):
             is_source_reply = True
         elif source_file_prompt and reply_id == source_file_prompt:
             max_bytes = int(get_storage_settings()['max_upload_size_mb'] * 1024 * 1024)
-            upload = download_telegram_photo(attachment.get('file_id'), max_bytes=max_bytes) if attachment else None
+            upload = download_telegram_photo(
+                attachment.get('file_id'), max_bytes=max_bytes, report_unavailable=True,
+            ) if attachment else None
             if upload is None:
                 return False
             upload.filename = str((message.get('document') or {}).get('file_name') or upload.filename or 'telegram-coa')
@@ -408,6 +440,7 @@ def handle_review_reply(user, chat_id, thread_id, message):
                 return False
             _discard_draft_file(result, state)
             state['draft_results_image_key'] = new_key
+            state['draft_certificate_name'] = upload.filename
             state.pop('pending_source_file_prompt', None)
             is_source_reply = True
         elif reply_id in {prompt_id, review_id} and prompt_id:
@@ -452,11 +485,17 @@ def _complete_review(result, run, user, published):
     else:
         lines.extend(['', 'Submission rejected. No Public Result was published.'])
         markup = {'inline_keyboard': []}
-    for message_id in set(state.get('messages', [])):
-        if str(message_id) != str(result.review_message_id):
-            delete_telegram_message(chat_id, message_id)
+    targets = {(str(chat_id), str(message_id)) for message_id in state.get('messages', []) if message_id}
     if result.submission_message_id:
-        delete_telegram_message(result.submission_chat_id, result.submission_message_id)
-    for message_id in set(state.get('submission_messages', [])):
-        delete_telegram_message(result.submission_chat_id, message_id)
+        targets.add((str(result.submission_chat_id), str(result.submission_message_id)))
+    targets.update((str(result.submission_chat_id), str(message_id)) for message_id in state.get('submission_messages', []) if message_id)
+    # The same targets and retry policy apply to approval and rejection. Retain
+    # just the completed review card, even if it appears in multiple lists.
+    targets.discard((str(chat_id), str(result.review_message_id)))
+    for target_chat, message_id in sorted(targets):
+        outcome = delete_telegram_message_outcome(target_chat, message_id)
+        if outcome.deferred or outcome.uncertain or outcome.code == 'provider_rejected':
+            queue_message_cleanup(target_chat, message_id, outcome=outcome)
+            append_notification_log(
+                f'telegram: COA review cleanup queued result={result.id} category={outcome.code}')
     edit_telegram_message(chat_id, result.review_message_id, '\n'.join(lines)[:4096], markup)

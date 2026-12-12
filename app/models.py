@@ -11,6 +11,7 @@ from flask_login import UserMixin
 from . import db
 import json
 from urllib.parse import quote
+from sqlalchemy.dialects.mysql import DATETIME, MEDIUMBLOB
 from sqlalchemy.orm import deferred
 
 # Immutable system-account marker for the control plane's reserved support identity.
@@ -222,12 +223,54 @@ class PublicResult(db.Model):
         return f'<PublicResult {self.title}>'
 
 
+class ResultAttachment(db.Model):
+    __tablename__ = 'result_attachments'
+
+    id = db.Column(db.Integer, primary_key=True)
+    group_test_id = db.Column(db.Integer, db.ForeignKey('group_tests.id', ondelete='CASCADE'), index=True)
+    public_result_id = db.Column(db.Integer, db.ForeignKey('public_results.id', ondelete='CASCADE'), index=True)
+    storage_key = db.Column(db.String(500), nullable=False)
+    label = db.Column(db.String(200), nullable=False)
+    original_filename = db.Column(db.String(200))
+    size_bytes = db.Column(db.Integer)
+    sha256 = db.Column(db.String(64))
+    position = db.Column(db.Integer, nullable=False, default=0)
+    uploaded_by_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    removed_at = db.Column(db.DateTime)
+    purged_at = db.Column(db.DateTime)
+
+    group_test = db.relationship('GroupTest', backref=db.backref('result_attachments', passive_deletes=True, cascade='all, delete-orphan'))
+    public_result = db.relationship('PublicResult', backref=db.backref('result_attachments', passive_deletes=True, cascade='all, delete-orphan'))
+
+    __table_args__ = (
+        db.CheckConstraint(
+            '(group_test_id IS NOT NULL AND public_result_id IS NULL) OR '
+            '(group_test_id IS NULL AND public_result_id IS NOT NULL)',
+            name='ck_result_attachment_exactly_one_target',
+        ),
+    )
+
+    @property
+    def target(self):
+        return self.group_test if self.group_test_id is not None else self.public_result
+
+
+class ResultFileDeletion(db.Model):
+    __tablename__ = 'result_file_deletions'
+
+    id = db.Column(db.Integer, primary_key=True)
+    storage_key = db.Column(db.String(500), nullable=False, index=True)
+    attempted_at = db.Column(db.DateTime)
+
+
 class ResultAnalysisRun(db.Model):
     __tablename__ = 'result_analysis_runs'
 
     id = db.Column(db.Integer, primary_key=True)
     group_test_id = db.Column(db.Integer, db.ForeignKey('group_tests.id', ondelete='CASCADE'), nullable=True, index=True)
     public_result_id = db.Column(db.Integer, db.ForeignKey('public_results.id', ondelete='CASCADE'), nullable=True, index=True)
+    attachment_id = db.Column(db.Integer, db.ForeignKey('result_attachments.id', ondelete='SET NULL'), index=True)
     source_kind = db.Column(db.String(20), nullable=False)
     source_reference = db.Column(db.String(500), nullable=False)
     source_sha256 = db.Column(db.String(64), nullable=True, index=True)
@@ -264,6 +307,7 @@ class ResultAnalysisRun(db.Model):
     )
     group_test = db.relationship('GroupTest', backref=db.backref('analysis_runs', lazy='dynamic', cascade='all, delete-orphan'))
     public_result = db.relationship('PublicResult', backref=db.backref('analysis_runs', lazy='dynamic', cascade='all, delete-orphan'))
+    attachment = db.relationship('ResultAttachment')
     requested_by = db.relationship('User', foreign_keys=[requested_by_id])
     reviewed_by = db.relationship('User', foreign_keys=[reviewed_by_id])
 
@@ -463,6 +507,14 @@ class TelegramBotRetortCooldown(db.Model):
     next_allowed_at = db.Column(db.DateTime, nullable=False)
 
 
+class TelegramRateSlot(db.Model):
+    __tablename__ = 'telegram_rate_slots'
+
+    bot_id = db.Column(db.String(20), primary_key=True)
+    scope = db.Column(db.String(80), primary_key=True)
+    available_at = db.Column(db.Double, nullable=False)
+
+
 class TelegramWebhookUpdate(db.Model):
     __tablename__ = 'telegram_webhook_updates'
 
@@ -470,6 +522,57 @@ class TelegramWebhookUpdate(db.Model):
     update_id = db.Column(db.BigInteger, nullable=False, unique=True, index=True)
     source_ip = db.Column(db.String(45), nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+
+_QUEUE_DATETIME = db.DateTime().with_variant(DATETIME(fsp=6), 'mysql', 'mariadb')
+
+
+class TelegramInbox(db.Model):
+    __tablename__ = 'telegram_inbox'
+
+    id = db.Column(db.Integer, primary_key=True)
+    bot_id = db.Column(db.String(20), nullable=False)
+    update_id = db.Column(db.BigInteger, nullable=False)
+    lane = db.Column(db.String(80), nullable=False)
+    priority = db.Column(db.SmallInteger, nullable=False, default=1)
+    payload = db.Column(db.LargeBinary().with_variant(MEDIUMBLOB(), 'mysql', 'mariadb'), nullable=True)
+    origin = db.Column(db.String(500), nullable=False)
+    state = db.Column(db.String(20), nullable=False, default='pending')
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    available_at = db.Column(_QUEUE_DATETIME, nullable=False)
+    expires_at = db.Column(_QUEUE_DATETIME, nullable=False)
+    finished_at = db.Column(_QUEUE_DATETIME, nullable=True, index=True)
+    error = db.Column(db.String(60), nullable=True)
+
+    __table_args__ = (
+        db.UniqueConstraint('bot_id', 'update_id', name='uq_telegram_inbox_bot_update'),
+        db.Index('ix_telegram_inbox_due', 'state', 'available_at', 'priority'),
+        db.Index('ix_telegram_inbox_lane', 'bot_id', 'lane', 'state', 'id'),
+    )
+
+
+class TelegramDelivery(db.Model):
+    __tablename__ = 'telegram_deliveries'
+
+    id = db.Column(db.Integer, primary_key=True)
+    event_key = db.Column(db.String(120), nullable=False)
+    provider = db.Column(db.String(10), nullable=False)
+    destination = db.Column(db.String(160), nullable=False)
+    part = db.Column(db.Integer, nullable=False)
+    payload = db.Column(db.JSON, nullable=True)
+    state = db.Column(db.String(20), nullable=False, default='pending')
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    created_at = db.Column(_QUEUE_DATETIME, nullable=False, default=datetime.utcnow)
+    available_at = db.Column(_QUEUE_DATETIME, nullable=False)
+    expires_at = db.Column(_QUEUE_DATETIME, nullable=False)
+    finished_at = db.Column(_QUEUE_DATETIME, nullable=True, index=True)
+    error = db.Column(db.String(60), nullable=True)
+    message_id = db.Column(db.String(40), nullable=True)
+
+    __table_args__ = (
+        db.UniqueConstraint('event_key', 'provider', 'part', name='uq_telegram_delivery_event_part'),
+        db.Index('ix_telegram_delivery_due', 'state', 'available_at'),
+    )
 
 
 class ControlPlaneNonce(db.Model):
@@ -600,6 +703,8 @@ class BSTNotice(db.Model):
     body = db.Column(db.Text, nullable=False)
     attempts = db.Column(db.Integer, default=0, nullable=False)
     next_attempt_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    started_at = db.Column(db.DateTime)
+    delivery_error = db.Column(db.String(60))
     complete = db.Column(db.Boolean, default=False, nullable=False)
     __table_args__ = (db.UniqueConstraint('event_id', 'recipient', name='uq_bst_notice_event_recipient'),)
 
@@ -662,6 +767,9 @@ class TelegramStatusDigestEvent(db.Model):
     mention_usernames = db.Column(db.Text, nullable=True)
     mention_user_ids = db.Column(db.Text, nullable=True)
     sent_at = db.Column(db.DateTime, nullable=True)
+    due_at = db.Column(_QUEUE_DATETIME, nullable=True, index=True)
+    delivery_key = db.Column(db.String(120), nullable=True, index=True)
+    targets = db.Column(db.JSON, nullable=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (

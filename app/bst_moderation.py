@@ -7,9 +7,10 @@ from sqlalchemy import update
 
 from . import db
 from .models import BSTTopic, BSTVendor, BSTMessage, BSTEvent
+from .telegram_client import TelegramFailure
 from .bst_service import options, eligible, topic_link
 from .notifications import (
-    _get_config, delete_telegram_message, download_telegram_photo,
+    _get_config, delete_telegram_message_outcome, download_telegram_photo,
     send_telegram_interactive_message, append_notification_log,
 )
 
@@ -26,7 +27,7 @@ SERVICE_FIELDS = {'new_chat_members', 'left_chat_member', 'new_chat_title', 'new
 def image_document(document):
     if not document.get('file_id') or not str(document.get('mime_type', '')).startswith('image/'):
         return False
-    upload = download_telegram_photo(document['file_id'], max_bytes=8 * 1024 * 1024)
+    upload = download_telegram_photo(document['file_id'], max_bytes=8 * 1024 * 1024, report_unavailable=True)
     if upload is None:
         return False
     try:
@@ -94,24 +95,58 @@ def reminder(topic, uid, reason):
     link = topic_link(topic)
     keyboard = {'inline_keyboard': [[{'text': 'Apply to Sell / My Application', 'url': link}]]} if link else None
     body = f'Your message in {topic.name} was removed. {reason}\nOnly approved vendors may post listings. Open /bst in the bot to apply or check your status.'
-    sent = send_telegram_interactive_message(uid, body, reply_markup=keyboard) if uid and str(uid).isdigit() and int(uid) > 0 else None
+    sent = None
+    if uid and str(uid).isdigit() and int(uid) > 0:
+        try:
+            sent = send_telegram_interactive_message(
+                uid, body, reply_markup=keyboard, background=True, report_deferral=True,
+                continuation={'kind': 'bst_private_reminder', 'topic': topic.id, 'chat': str(topic.chat_id)},
+            )
+        except TelegramFailure as exc:
+            if exc.code != 'deferred':
+                raise
+            return
     if sent is None:
         sent = send_telegram_interactive_message(topic.chat_id, 'BST listing removed. ' + reason + '\nApply to become an approved BST vendor using the button below.',
-                                                message_thread_id=topic.thread_id, reply_markup=keyboard)
+                                                message_thread_id=topic.thread_id, reply_markup=keyboard,
+                                                continuation={'kind': 'bst_reminder', 'topic': topic.id,
+                                                              'chat': str(topic.chat_id), 'user': str(uid)})
         if sent:
             remember(topic, sent, uid, 'reminder', due=now + timedelta(seconds=60))
 
 
 def remove(topic, message_id, uid, reason, retry=None):
-    if delete_telegram_message(topic.chat_id, message_id):
+    outcome = delete_telegram_message_outcome(topic.chat_id, message_id)
+    if outcome.delivered:
         if retry:
             db.session.delete(retry)
             db.session.commit()
         reminder(topic, uid, reason)
         return
-    append_notification_log(f'bst: deletion failed topic={topic.id} message={message_id}; check bot permissions')
-    if retry is None:
-        remember(topic, message_id, uid, 'delete', {'reason': reason}, due=datetime.utcnow() + timedelta(seconds=30))
+    if postpones_deletion(outcome):
+        delay = timedelta(seconds=max(30, outcome.retry_after or 0))
+        if retry is None:
+            remember(topic, message_id, uid, 'delete', {'reason': reason}, due=datetime.utcnow() + delay)
+        else:
+            postpone_deletion(retry, outcome, delay)
+    else:
+        append_notification_log(f'bst: deletion failed topic={topic.id} category={outcome.code}')
+        if retry is not None:
+            db.session.delete(retry)
+
+
+def postpones_deletion(outcome):
+    return outcome.deferred or outcome.uncertain or outcome.code == 'provider_rejected'
+
+
+def postpone_deletion(row, outcome, delay):
+    if not outcome.deferred:
+        row.attempts += 1
+    if row.attempts >= 5:
+        append_notification_log(f'bst: deletion abandoned topic={row.topic_id} category={outcome.code}')
+        db.session.delete(row)
+    else:
+        row.due_at = datetime.utcnow() + delay
 
 
 def moderate(message):
@@ -187,21 +222,20 @@ def maintain_messages():
             # Deletions are processed on the next poll; no additional process.
             continue
         claimed = db.session.execute(update(BSTMessage).where(BSTMessage.id == row.id, BSTMessage.due_at <= now).values(
-            due_at=now + timedelta(minutes=2), attempts=BSTMessage.attempts + 1))
+            due_at=now + timedelta(minutes=2)))
         db.session.commit()
         if not claimed.rowcount:
             continue
         db.session.refresh(row)
         if row.action == 'reminder':
-            sent = delete_telegram_message(topic.chat_id, row.message_id)
-            if sent or row.attempts >= 5:
+            outcome = delete_telegram_message_outcome(topic.chat_id, row.message_id)
+            if postpones_deletion(outcome):
+                postpone_deletion(row, outcome, timedelta(seconds=max(30, outcome.retry_after or 0)))
+            else:
                 db.session.delete(row)
+                if not outcome.delivered:
+                    append_notification_log(f'bst: reminder cleanup failed topic={topic.id} category={outcome.code}')
         else:
             remove(topic, row.message_id, row.telegram_user_id, row.payload.get('reason', 'This listing is not permitted.'), row)
-            if row in db.session and row.attempts >= 5:
-                append_notification_log(f'bst: deletion abandoned topic={topic.id} message={row.message_id}')
-                db.session.delete(row)
-        if row in db.session:
-            row.due_at = now + timedelta(seconds=30)
         db.session.commit()
     db.session.commit()

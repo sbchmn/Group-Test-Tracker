@@ -6,6 +6,59 @@
 <h3>Telegram Configuration</h3>
 <p class="text-muted">Configure Telegram bot credentials, webhook controls, status chat routing, digest behavior, and /status templates.</p>
 
+<section class="card mb-4" aria-labelledby="telegram-health-heading">
+    <div class="card-body">
+        <h4 id="telegram-health-heading" class="h5">Telegram Health</h4>
+        <p>Integration:
+            {% if not telegram_health.configured %}Not configured
+            {% elif telegram_health.invalid %}Invalid credentials
+            {% elif telegram_health.unavailable %}Health storage unavailable
+            {% elif form.telegram_outbound_suspended.data %}Outbound suspended
+            {% elif telegram_health.pause_seconds %}Flood-control pause ({{ telegram_health.pause_seconds }} seconds remaining)
+            {% else %}Configured{% endif %}
+        </p>
+        {% if telegram_health.inbox is defined %}
+        <div class="row g-3">
+            <div class="col-md-6">
+                <h5 class="h6">Queues and worker</h5>
+                <dl>
+                    <dt>Inbox depth</dt><dd>{{ telegram_health.inbox.depth }} (oldest: {{ telegram_health.inbox.oldest_seconds if telegram_health.inbox.oldest_seconds is not none else 'none' }}{% if telegram_health.inbox.oldest_seconds is not none %} s{% endif %})</dd>
+                    <dt>Outbound depth</dt><dd>{{ telegram_health.outbound.depth }} (oldest: {{ telegram_health.outbound.oldest_seconds if telegram_health.outbound.oldest_seconds is not none else 'none' }}{% if telegram_health.outbound.oldest_seconds is not none %} s{% endif %})</dd>
+                    <dt>Worker heartbeat</dt>
+                    {% if telegram_health.heartbeats %}
+                    {% for queue, age in telegram_health.heartbeats.items() %}<dd class="mb-1">{{ queue|replace('poll_', '')|replace('_', ' ')|capitalize }}: {{ age }} s ago{% if age > 120 %} (stale){% endif %}</dd>{% endfor %}
+                    {% else %}<dd>No heartbeat recorded</dd>{% endif %}
+                    <dt>Blocked or unavailable destinations</dt><dd>{{ telegram_health.blocked }}</dd>
+                    <dt>Active permission blocks</dt><dd>{{ telegram_health.permission_blocks }}</dd>
+                    <dt>Uncertain queue outcomes</dt><dd>{{ telegram_health.uncertain_inbox }} inbound / {{ telegram_health.uncertain_outbound }} outbound</dd>
+                </dl>
+            </div>
+            <div class="col-md-6">
+                <h5 class="h6">Recent activity (seven days)</h5>
+                <dl>
+                    {% for key, label in [
+                        ('delivered', 'Successful sends'), ('deferred', 'Deferred operations'),
+                        ('flood_control', 'Flood-control responses or pauses'), ('permanent_failure', 'Permanent failures'),
+                        ('credentials_invalid', 'Invalid credential failures'), ('permission_denied', 'Permission failures'),
+                        ('duplicate', 'Duplicate updates suppressed'), ('uncertain', 'Uncertain API outcomes')
+                    ] %}
+                    <dt>{{ label }}</dt><dd class="mb-1">{{ telegram_health.counts[key] }}</dd>
+                    {% endfor %}
+                    {% for kind in ('webhook', 'callback') %}
+                    <dt>{{ kind|capitalize }} mean processing latency</dt>
+                    <dd>{{ (telegram_health.mean_ms[kind] ~ ' ms') if telegram_health.mean_ms[kind] is not none else 'No measurements' }}</dd>
+                    {% endfor %}
+                </dl>
+            </div>
+        </div>
+        {% endif %}
+        <form method="post" action="{{ url_for('main.telegram_webhook_status') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-sm btn-outline-secondary" {% if not telegram_health.configured %}disabled{% endif %}>Check live webhook status</button>
+        </form>
+    </div>
+</section>
+
 <div class="card mb-4">
     <div class="card-body d-flex flex-wrap justify-content-between align-items-center gap-2">
         <div>
@@ -20,23 +73,18 @@
     <div class="card-body">
         <form method="POST" novalidate>
             {{ form.hidden_tag() }}
-            <div class="card mb-3">
-                <div class="card-header">Support Users When Another Bot Interrupts</div>
-                <div class="card-body">
-                    <div class="form-check mb-3">
-                        {{ form.telegram_bot_retorts_enabled(class="form-check-input") }}
-                        {{ form.telegram_bot_retorts_enabled.label(class="form-check-label") }}
-                    </div>
-                    <div class="mb-3">
-                        {{ form.telegram_bot_retorts_chat_ids.label(class="form-label") }}
-                        {{ form.telegram_bot_retorts_chat_ids(class="form-control", placeholder="-1001234567890") }}
-                        {% for error in form.telegram_bot_retorts_chat_ids.errors %}<div class="text-danger">{{ error }}</div>{% endfor %}
-                    </div>
-                    <p class="small text-muted">When another bot directly replies to a user's command explicitly addressed to this bot, {{ brand_name }} replies with a short, playful AI retort supporting the user. Limited to these groups, one attempt per original command and one attempt every 60 seconds per group. Further bot replies are ignored.</p>
-                    <p class="small text-muted">Uses the provider, model, and credentials selected in <a href="{{ url_for('main.result_analysis_config') }}">Result Analysis Configuration</a>. The selected provider must be enabled and configured. Sends the command name (without arguments) and up to 1,000 characters of the other bot's reply to that provider.</p>
-                    <p class="small text-muted mb-0">Enable Bot-to-Bot Communication Mode in BotFather and give the bot group admin rights or disable Group Privacy Mode so it can receive these replies.</p>
-                </div>
+            <div class="form-check mb-3">
+                {{ form.telegram_outbound_suspended(class="form-check-input") }}
+                {{ form.telegram_outbound_suspended.label(class="form-check-label") }}
+                <div class="form-text">Blocks new Telegram API calls in this deployment. Calls already in flight may finish.</div>
             </div>
+            {% for field in (form.telegram_global_messages_per_second, form.telegram_group_messages_per_minute) %}
+            <div class="mb-3">
+                {{ field.label(class="form-label") }}
+                {{ field(class="form-control") }}
+                {% for error in field.errors %}<div class="text-danger">{{ error }}</div>{% endfor %}
+            </div>
+            {% endfor %}
             <div class="mb-3">
                 {{ form.telegram_bot_token.label(class="form-label") }}
                 {{ form.telegram_bot_token(class="form-control") }}
@@ -143,20 +191,7 @@
                 </form>
             </div>
 
-            <div class="small text-muted mb-1">Manual API Script (PowerShell)</div>
-            <pre class="small bg-light p-2 border rounded mb-0" style="white-space: pre-wrap;">$BotToken = "&lt;telegram_bot_token&gt;"
-$WebhookUrl = "{{ effective_telegram_webhook_url }}"
-$Secret = "&lt;telegram_webhook_secret_optional&gt;"
-
-Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$BotToken/setWebhook" -ContentType "application/json" -Body (@{
-  url = $WebhookUrl
-  secret_token = $Secret
-  drop_pending_updates = $false
-} | ConvertTo-Json)
-
-Invoke-RestMethod -Method Post -Uri "https://api.telegram.org/bot$BotToken/deleteWebhook" -ContentType "application/json" -Body (@{
-  drop_pending_updates = $false
-} | ConvertTo-Json)</pre>
+            <p class="small text-muted mb-0">Use these actions to keep bot credentials out of terminal history. Registration requires a webhook secret.</p>
         </div>
     </div>
 </div>

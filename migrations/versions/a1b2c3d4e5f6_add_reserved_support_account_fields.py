@@ -31,8 +31,8 @@ def upgrade():
     connection.execute(sa.text(
         "UPDATE users SET system_account_key = 'control_plane_support' "
         "WHERE lower(username) = 'gtmsupport' AND lower(email) = 'support@grouptest.online' "
-        "AND is_admin = 1 AND is_active = 0"
-    ))
+        "AND is_admin = :admin AND is_active = :active"
+    ).bindparams(admin=True, active=False))
 
 
 def downgrade():

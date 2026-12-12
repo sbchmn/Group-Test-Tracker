@@ -1,9 +1,9 @@
 import base64
-import io
 import json
 import os
 import re
 import time
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -17,11 +17,21 @@ from . import db
 from .models import NotificationConfig, NotificationTemplate, RootOutbox, User, UserDigestEvent
 from .bot_dispatch import post_json
 from .root_bridge import bridge_status_channel_id
-from .saas import managed_public_url
+from .service_urls import public_url
+from .telegram_client import DeliveryOutcome, TelegramFailure, TelegramFileReadDeferred, call_telegram, download_telegram_file
+from .telegram_limits import (
+    MESSAGE_CREATION_METHODS, canonical_chat, clear_credential_failure, confirm_bot_permissions, observe_chat, record_telegram_failure,
+    reserve_telegram_call,
+)
 
 # gthread workers do not preempt hung request threads, so every synchronous
 # provider call must carry its own socket timeout.
 OUTBOUND_HTTP_TIMEOUT_SECONDS = 10
+_account_security_delivery = ContextVar('account_security_delivery', default=False)
+
+
+def _provider_detail(value):
+    return '[redacted for account security]' if _account_security_delivery.get() else value
 
 
 def _get_config(key, default=None):
@@ -232,6 +242,8 @@ def send_mailjet_message(user, subject, body):
             }
         ]
     }
+    if _account_security_delivery.get():
+        payload["Messages"][0].update({"TrackClicks": "disabled", "TrackOpens": "disabled"})
 
     data = json.dumps(payload).encode("utf-8")
     auth_string = base64.b64encode(f"{api_key}:{secret_key}".encode("utf-8")).decode("ascii")
@@ -245,7 +257,7 @@ def send_mailjet_message(user, subject, body):
         method="POST",
     )
     append_notification_log(
-        f"mailjet: request url=https://api.mailjet.com/v3.1/send method=POST headers={{'Content-Type': 'application/json'}} payload={json.dumps(payload, ensure_ascii=False)}",
+        f"mailjet: request url=https://api.mailjet.com/v3.1/send method=POST headers={{'Content-Type': 'application/json'}} payload={_provider_detail(json.dumps(payload, ensure_ascii=False))}",
         debug=True,
     )
 
@@ -260,7 +272,7 @@ def send_mailjet_message(user, subject, body):
 
         if isinstance(parsed_response, dict):
             append_notification_log(
-                f"mailjet: response for {recipient_email}: {json.dumps(parsed_response, ensure_ascii=False)}",
+                f"mailjet: response for {recipient_email}: {_provider_detail(json.dumps(parsed_response, ensure_ascii=False))}",
                 debug=True,
             )
             messages = parsed_response.get("Messages")
@@ -278,20 +290,21 @@ def send_mailjet_message(user, subject, body):
                             if isinstance(err, dict)
                         )
                     detail = "; ".join(errors) if errors else "Mailjet returned per-message errors"
-                    append_notification_log(f"mailjet: failed for {recipient_email}: {detail}")
+                    append_notification_log(f"mailjet: failed for {recipient_email}: {_provider_detail(detail)}")
                     return False
 
         append_notification_log(f"mailjet: sent to {recipient_email}")
         return True
     except (HTTPError, URLError, TimeoutError, ValueError) as exc:
-        append_notification_log(f"mailjet: failed for {recipient_email}: {exc}")
+        append_notification_log(f"mailjet: failed for {recipient_email}: {_provider_detail(exc)}")
         return False
 
 
-def _send_telegram_bot_message(chat_id, body, parse_mode=None, message_thread_id=None, reply_markup=None):
-    bot_token = str(_get_config("telegram_bot_token") or "").strip()
+def _send_telegram_bot_message(chat_id, body, parse_mode=None, message_thread_id=None, reply_markup=None, *,
+                               personal=False, background=False, continuation=None):
     chat_id = str(chat_id or "").strip()
-    if not bot_token or not chat_id:
+    if not chat_id:
+        append_notification_log("telegram: sendMessage rejected (missing destination)")
         return False
 
     payload = {"chat_id": chat_id, "text": body}
@@ -302,59 +315,20 @@ def _send_telegram_bot_message(chat_id, body, parse_mode=None, message_thread_id
         payload["message_thread_id"] = thread_id
     if reply_markup is not None:
         payload["reply_markup"] = reply_markup
-    payload_json = json.dumps(payload, ensure_ascii=False)
-    safe_token = quote(bot_token, safe="")
-    url = f"https://api.telegram.org/bot{safe_token}/sendMessage"
-    debug_url = "https://api.telegram.org/bot<redacted>/sendMessage"
-    append_notification_log(
-        f"telegram: request url={debug_url} method=POST headers={{'Content-Type': 'application/json'}} payload={payload_json}",
-        debug=True,
-    )
-    request = Request(
-        url,
-        data=payload_json.encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-
-    try:
-        with urlopen(request, context=None, timeout=OUTBOUND_HTTP_TIMEOUT_SECONDS) as response:
-            response_body = response.read().decode("utf-8", errors="replace")
-
-        try:
-            parsed_response = json.loads(response_body) if response_body else {}
-        except ValueError:
-            parsed_response = {}
-
-        if isinstance(parsed_response, dict):
-            append_notification_log(
-                f"telegram: response for {chat_id}: {json.dumps(parsed_response, ensure_ascii=False)}",
-                debug=True,
-            )
-        elif response_body:
-            append_notification_log(f"telegram: response for {chat_id}: {response_body}", debug=True)
-
-        if isinstance(parsed_response, dict) and parsed_response.get("ok") is True:
-            append_notification_log(f"telegram: sent to {chat_id}")
-            return True
-
-        description = parsed_response.get("description") if isinstance(parsed_response, dict) else None
-        detail = description or response_body or "empty response"
-        append_notification_log(f"telegram: failed for {chat_id}: {detail}")
-        return False
-    except (HTTPError, URLError, TimeoutError, ValueError) as exc:
-        error_body = ""
-        if isinstance(exc, HTTPError):
-            try:
-                error_body = exc.read().decode("utf-8", errors="replace")
-            except Exception:
-                error_body = str(exc)
-        append_notification_log(f"telegram: failed for {chat_id}: {exc} | {error_body}")
-        append_notification_log(f"telegram: exception details for {chat_id}: {exc} | {error_body}", debug=True)
-        return False
+    if _account_security_delivery.get():
+        payload["link_preview_options"] = {"is_disabled": True}
+    require_interaction = background and chat_id.isascii() and chat_id.isdigit()
+    options = {'personal': personal or require_interaction}
+    if require_interaction:
+        options['require_private_interaction'] = True
+    ok, info = _telegram_api_post("sendMessage", payload, **options)
+    if ok:
+        return True
+    return _defer_telegram_response('sendMessage', payload, info, continuation=continuation,
+                                    personal=options['personal'], require_interaction=require_interaction)
 
 
-def send_telegram_command_response(chat_id, body, image_key=None, message_thread_id=None):
+def send_telegram_command_response(chat_id, body, image_key=None, message_thread_id=None, *, continuation=None):
     """Send a configurable command response and return its Telegram message ID."""
     chat_id = str(chat_id or '').strip()
     if not chat_id:
@@ -380,38 +354,33 @@ def send_telegram_command_response(chat_id, body, image_key=None, message_thread
 
     ok, response = _telegram_api_post(method_name, payload)
     if not ok:
+        if continuation:
+            _defer_telegram_response(method_name, payload, response, continuation=continuation, image_key=image_key)
         return None
     result = response.get('result') if isinstance(response, dict) else None
     return str(result.get('message_id')) if isinstance(result, dict) and result.get('message_id') is not None else None
 
 
-def download_telegram_photo(file_id, max_bytes=None):
+def download_telegram_photo(file_id, max_bytes=None, *, report_unavailable=False):
     """Download a Telegram file into a storage-compatible, optionally bounded stream."""
     bot_token = str(_get_config('telegram_bot_token') or '').strip()
     if not bot_token or not file_id:
+        append_notification_log('telegram: getFile rejected (missing credentials or file identifier)')
         return None
-    ok, response = _telegram_api_post('getFile', {'file_id': str(file_id)})
-    result = (response.get('result') or {}) if ok and isinstance(response, dict) else {}
-    file_path = result.get('file_path')
-    if not file_path:
-        return None
-    if max_bytes and int(result.get('file_size') or 0) > max_bytes:
-        return None
-    url = f'https://api.telegram.org/file/bot{quote(bot_token, safe="")}/{file_path}'
     try:
-        with urlopen(url, timeout=OUTBOUND_HTTP_TIMEOUT_SECONDS) as remote_file:
-            payload = remote_file.read((max_bytes + 1) if max_bytes else -1)
-    except (HTTPError, URLError, TimeoutError, ValueError):
+        return _with_telegram_admission(
+            bot_token, 'getFile', {}, lambda: download_telegram_file(bot_token, str(file_id), max_bytes),
+        )
+    except TelegramFailure as exc:
+        append_notification_log(f'telegram: getFile failed category={exc.code}')
+        outcome = DeliveryOutcome.from_response(False, exc.response())
+        if report_unavailable and (outcome.deferred or outcome.uncertain):
+            raise TelegramFileReadDeferred(exc.code, str(exc), retry_after=exc.retry_after) from None
         return None
-    if max_bytes and len(payload) > max_bytes:
-        return None
-    upload = io.BytesIO(payload)
-    upload.filename = file_path.rsplit('/', 1)[-1] or 'telegram-command-image.jpg'
-    return upload
 
 
-def _discord_api_post(method_name, payload):
-    bot_token = str(_get_config("discord_bot_token") or "").strip()
+def _discord_api_post(method_name, payload, *, queued_token=None):
+    bot_token = queued_token if queued_token is not None else str(_get_config("discord_bot_token") or "").strip()
     if not bot_token:
         return False, {"description": "Discord bot token is not configured."}
 
@@ -443,11 +412,11 @@ def _discord_api_post(method_name, payload):
 
             if isinstance(parsed_response, dict):
                 append_notification_log(
-                    f"discord: response for {method_name}: {json.dumps(parsed_response, ensure_ascii=False)}",
+                    f"discord: response for {method_name}: {_provider_detail(json.dumps(parsed_response, ensure_ascii=False))}",
                     debug=True,
                 )
             elif response_body:
-                append_notification_log(f"discord: response for {method_name}: {response_body}", debug=True)
+                append_notification_log(f"discord: response for {method_name}: {_provider_detail(response_body)}", debug=True)
 
             status_code = getattr(response, "status", None)
             if status_code is None:
@@ -468,7 +437,7 @@ def _discord_api_post(method_name, payload):
             except Exception:
                 error_body = ""
 
-            if int(getattr(exc, "code", 0) or 0) == 429 and attempt < max_rate_limit_retries:
+            if exc.code == 429:
                 retry_after = None
                 header_retry_after = exc.headers.get("Retry-After") if getattr(exc, "headers", None) else None
                 if header_retry_after:
@@ -488,7 +457,9 @@ def _discord_api_post(method_name, payload):
                         except (TypeError, ValueError):
                             retry_after = None
 
-                if retry_after is not None and retry_after <= max_retry_wait_seconds:
+                if queued_token is not None:
+                    return False, {'error': 'flood_control', 'retry_after': retry_after}
+                if retry_after is not None and 0 <= retry_after <= max_retry_wait_seconds and attempt < max_rate_limit_retries:
                     attempt += 1
                     append_notification_log(
                         f"discord: rate limited on {method_name}, retrying in {retry_after:.2f}s (attempt {attempt}/{max_rate_limit_retries})"
@@ -497,14 +468,14 @@ def _discord_api_post(method_name, payload):
                     continue
 
             detail = error_body or str(exc)
-            append_notification_log(f"discord: failed for {method_name}: {detail}")
-            append_notification_log(f"discord: request url={debug_url} detail={detail}", debug=True)
-            return False, {"description": detail}
+            append_notification_log(f"discord: failed for {method_name}: {_provider_detail(detail)}")
+            append_notification_log(f"discord: request url={debug_url} detail={_provider_detail(detail)}", debug=True)
+            return False, {"description": detail, "error": 'uncertain' if exc.code >= 500 else 'provider_rejected'}
         except (URLError, TimeoutError, ValueError) as exc:
             detail = str(exc)
-            append_notification_log(f"discord: failed for {method_name}: {detail}")
-            append_notification_log(f"discord: request url={debug_url} detail={detail}", debug=True)
-            return False, {"description": detail}
+            append_notification_log(f"discord: failed for {method_name}: {_provider_detail(detail)}")
+            append_notification_log(f"discord: request url={debug_url} detail={_provider_detail(detail)}", debug=True)
+            return False, {"description": detail, "error": 'uncertain'}
 
 
 def _build_discord_message_payloads(body, limit=2000):
@@ -563,19 +534,24 @@ def _send_discord_dm_message(discord_user_id, body):
     return True
 
 
-def send_telegram_message(user, body):
-    append_notification_log(f"telegram: queued for {getattr(user, 'username', 'unknown')}")
+def telegram_private_destination(user):
     chat_id = str(_get_user_attr(user, "telegram_chat_id", None) or "").strip()
-    fallback_username = str(_get_user_attr(user, "tg_username", None) or "").strip()
-    if not chat_id and fallback_username:
-        chat_id = fallback_username if fallback_username.startswith("@") else f"@{fallback_username}"
-    if not chat_id:
+    user_id = str(_get_user_attr(user, "telegram_user_id", None) or "").strip()
+    if _get_user_attr(user, "is_active", False) and chat_id == user_id and re.fullmatch(r"[1-9][0-9]*", chat_id):
+        return chat_id
+    return None
+
+
+def send_telegram_message(user, body):
+    chat_id = telegram_private_destination(user)
+    if chat_id is None:
+        append_notification_log("telegram: personal delivery suppressed (no active verified private destination)")
         return False
-
-    if not chat_id.startswith("@") and not re.fullmatch(r"-?\d+", chat_id):
-        chat_id = f"@{chat_id}"
-
-    return _send_telegram_bot_message(chat_id, body)
+    user_id = _get_user_attr(user, 'id', None)
+    continuation = {'kind': 'personal', 'user': user_id, 'chat': chat_id} if user_id and not _account_security_delivery.get() else None
+    if not continuation:
+        return _send_telegram_bot_message(chat_id, body, personal=True)
+    return _send_telegram_bot_message(chat_id, body, personal=True, continuation=continuation)
 
 
 def send_discord_message(user, body):
@@ -610,10 +586,10 @@ def send_telegram_status_channel_message(body, parse_mode=None, buttons=None):
     if not configured_target:
         return False
     target_chat, message_thread_id = _parse_telegram_channel_target(configured_target)
-    append_notification_log(f"telegram: queued status channel message to {configured_target}")
     return _send_telegram_bot_message(
         target_chat,
         body,
+        background=True,
         parse_mode=parse_mode,
         message_thread_id=message_thread_id,
         reply_markup={'inline_keyboard': [[
@@ -665,7 +641,8 @@ def send_telegram_chat_message(chat_id, body, parse_mode=None, message_thread_id
 
 def send_telegram_interactive_message(
         chat_id, body, message_thread_id=None, reply_markup=None, reply_to_message_id=None,
-        receiver_user_id=None, reply_to_ephemeral_message_id=None):
+        receiver_user_id=None, reply_to_ephemeral_message_id=None, *, background=False, continuation=None,
+        report_deferral=False, confirmed_chat=None):
     payload = {'chat_id': str(chat_id or ''), 'text': str(body or '')[:4096]}
     thread_id = normalize_telegram_thread_id(message_thread_id)
     if thread_id is not None:
@@ -680,27 +657,46 @@ def send_telegram_interactive_message(
         reply_id = normalize_telegram_thread_id(reply_to_message_id)
         if reply_id is not None:
             payload['reply_parameters'] = {'message_id': reply_id}
-    ok, response = _telegram_api_post('sendMessage', payload)
+    personal = background and payload['chat_id'].strip().isdigit()
+    if personal:
+        ok, response = _telegram_api_post('sendMessage', payload, personal=True, require_private_interaction=True)
+    else:
+        ok, response = _telegram_api_post('sendMessage', payload)
     result = response.get('result') if ok and isinstance(response, dict) else None
     id_field = 'ephemeral_message_id' if receiver_user_id is not None else 'message_id'
+    if not ok and continuation:
+        queued = _defer_telegram_response('sendMessage', payload, response, continuation=continuation,
+                                          personal=personal, require_interaction=personal)
+        if queued and (receiver_user_id is not None or report_deferral):
+            raise TelegramFailure('deferred', 'The Telegram response was queued.')
+    if receiver_user_id is not None:
+        outcome = DeliveryOutcome.from_response(ok, response)
+        if (ok and (not isinstance(result, dict) or not result.get(id_field))) or outcome.uncertain or outcome.deferred:
+            code = 'uncertain' if ok else outcome.code
+            raise TelegramFailure(code, 'An immediate replacement menu is not safe to send.')
+    if confirmed_chat is not None and isinstance(result, dict):
+        confirmed_chat.append(str((result.get('chat') or {}).get('id') or chat_id))
     return str(result[id_field]) if isinstance(result, dict) and result.get(id_field) is not None else None
 
 
-def delete_telegram_ephemeral_message(chat_id, receiver_user_id, message_id):
-    ok, _ = _telegram_api_post('deleteEphemeralMessage', {
+def delete_telegram_ephemeral_message_outcome(chat_id, receiver_user_id, message_id):
+    ok, info = _telegram_api_post('deleteEphemeralMessage', {
         'chat_id': str(chat_id), 'receiver_user_id': int(receiver_user_id),
         'ephemeral_message_id': int(message_id),
     })
-    return ok
+    return DeliveryOutcome.from_response(ok, info)
 
 
-def edit_telegram_ephemeral_message(chat_id, receiver_user_id, message_id, body, reply_markup=None):
+def delete_telegram_ephemeral_message(chat_id, receiver_user_id, message_id):
+    return delete_telegram_ephemeral_message_outcome(chat_id, receiver_user_id, message_id).delivered
+
+
+def edit_telegram_ephemeral_message(chat_id, receiver_user_id, message_id, body, reply_markup=None, *, interaction=None):
     payload = {'chat_id': str(chat_id), 'receiver_user_id': int(receiver_user_id),
                'ephemeral_message_id': int(message_id), 'text': body}
     if reply_markup is not None:
         payload['reply_markup'] = reply_markup
-    ok, _ = _telegram_api_post('editEphemeralMessageText', payload)
-    return ok
+    return _edit_telegram_message('editEphemeralMessageText', payload, interaction)
 
 
 def normalize_telegram_thread_id(value):
@@ -718,22 +714,27 @@ def answer_telegram_callback_query(callback_query_id, text=None, show_alert=Fals
     if text:
         payload['text'] = str(text)[:200]
         payload['show_alert'] = bool(show_alert)
-    ok, _ = _telegram_api_post('answerCallbackQuery', payload)
-    return ok
+    ok, info = _telegram_api_post('answerCallbackQuery', payload)
+    return ok or _defer_telegram_response('answerCallbackQuery', payload, info, seconds=8)
 
 
-def delete_telegram_message(chat_id, message_id):
+def delete_telegram_message_outcome(chat_id, message_id):
     message_id = normalize_telegram_thread_id(message_id)
     if message_id is None:
-        return False
-    ok, _ = _telegram_api_post('deleteMessage', {
+        append_notification_log('telegram: deleteMessage rejected (invalid message identifier)')
+        return DeliveryOutcome(False, 'invalid_request')
+    ok, info = _telegram_api_post('deleteMessage', {
         'chat_id': str(chat_id or ''),
         'message_id': message_id,
     })
-    return ok
+    return DeliveryOutcome.from_response(ok, info)
 
 
-def edit_telegram_message(chat_id, message_id, body, reply_markup=None):
+def delete_telegram_message(chat_id, message_id):
+    return delete_telegram_message_outcome(chat_id, message_id).delivered
+
+
+def edit_telegram_message(chat_id, message_id, body, reply_markup=None, *, interaction=None):
     message_id = normalize_telegram_thread_id(message_id)
     if message_id is None:
         return False
@@ -744,14 +745,33 @@ def edit_telegram_message(chat_id, message_id, body, reply_markup=None):
     }
     if reply_markup is not None:
         payload['reply_markup'] = reply_markup
-    ok, response = _telegram_api_post('editMessageText', payload)
-    if not ok:
-        detail = response.get('description', 'unknown Telegram API error') if isinstance(response, dict) else 'unknown Telegram API error'
-        detail = str(detail).replace('\r', ' ').replace('\n', ' ')[:500]
-        append_notification_log(
-            f'telegram: editMessageText failed chat={chat_id} message={message_id}: {detail}',
-        )
+    return _edit_telegram_message('editMessageText', payload, interaction)
+
+
+def _edit_telegram_message(method, payload, interaction):
+    from .telegram_responses import enqueue_response, inbound_response
+
+    if inbound_response.get():
+        # A newer edit must not overtake an earlier rate-limited edit.
+        continuation = {'kind': 'interaction_edit', 'id': interaction.id} if interaction else None
+        return enqueue_response(method, payload, continuation=continuation)
+    ok, _ = _telegram_api_post(method, payload)
     return ok
+
+
+def _defer_telegram_response(method, payload, info, **kwargs):
+    from .telegram_responses import defer_response, inbound_response
+
+    if _account_security_delivery.get():
+        return False
+    outcome = DeliveryOutcome.from_response(False, info)
+    workflow = kwargs.get('continuation') or {}
+    if not inbound_response.get() and not workflow:
+        return False
+    queued = defer_response(method, payload, outcome, **kwargs)
+    if queued and (not inbound_response.get() or workflow.get('kind') == 'personal'):
+        db.session.commit()
+    return queued
 
 
 def _queue_bot_webhook_message(provider_name, webhook_url, payload):
@@ -842,11 +862,17 @@ def send_root_status_channel_message(body, buttons=None):
     Delivery is the same pull-based outbox handoff as ``send_root_message``, so True
     means the message was accepted for delivery, not that it landed in a channel.
     """
-    text = str(body or "").strip()
+    text = _root_status_text(body, buttons)
     if not text:
         append_notification_log("root: status channel message not queued (empty body)")
         return False
+    return send_root_message(text)
 
+
+def _root_status_text(body, buttons):
+    text = str(body or "").strip()
+    if not text:
+        return ''
     link_lines = []
     skipped = 0
     for button in (buttons or []):
@@ -864,7 +890,7 @@ def send_root_status_channel_message(body, buttons=None):
     if link_lines:
         text = "\n".join([text, ""] + link_lines)
 
-    return send_root_message(text)
+    return text
 
 
 # Uniform transport seam: every adapter accepts (user, subject, body) and returns a
@@ -902,55 +928,138 @@ _CHANNEL_SENDERS = {
 }
 
 
-def _telegram_api_post(method_name, payload):
-    bot_token = str(_get_config("telegram_bot_token") or "").strip()
+def _with_telegram_admission(bot_token, method_name, payload, operation, *, personal=False,
+                             require_private_interaction=False, settings=None):
+    get_setting = _get_config if settings is None else settings.get
+    if str(get_setting('telegram_outbound_suspended') or '').lower() == 'true':
+        raise TelegramFailure('suspended', 'Telegram outbound activity is suspended.')
+    if method_name not in {'getMe', 'getWebhookInfo', 'setWebhook'}:
+        from .telegram_ownership import SETTING, verify_webhook_owner
+
+        def verify():
+            return _with_telegram_admission(
+                bot_token, 'getWebhookInfo', {}, lambda: call_telegram(bot_token, 'getWebhookInfo', {}),
+                settings=settings,
+            )
+
+        verify_webhook_owner(bot_token, get_setting(SETTING), verify)
+    limits = {}
+    if method_name in MESSAGE_CREATION_METHODS:
+        from .telegram_responses import inbound_response
+        if inbound_response.get():
+            limits['wait_budget'] = 0.15
+        for key, setting, maximum in (
+            ('bot_rate', 'telegram_global_messages_per_second', 20),
+            ('group_rate', 'telegram_group_messages_per_minute', 15),
+        ):
+            value = get_setting(setting)
+            try:
+                limits[key] = max(1, min(int(value), maximum)) if value is not None else maximum
+            except (TypeError, ValueError):
+                raise TelegramFailure('invalid_configuration', 'Telegram rate limit setting is invalid.') from None
+    reserve_telegram_call(bot_token, method_name, payload, personal=personal,
+                          require_private_interaction=require_private_interaction, **limits)
+    try:
+        return operation()
+    except TelegramFailure as exc:
+        if exc.code == 'flood_control':
+            from .telegram_health import measure
+            measure(bot_token, 'flood_control')
+        try:
+            record_telegram_failure(bot_token, payload, exc, personal=personal, method=method_name)
+        except TelegramFailure as store_error:
+            append_notification_log(f'telegram: {method_name} could not persist category={store_error.code}')
+        raise
+
+
+def _telegram_api_post(method_name, payload, *, personal=False, require_private_interaction=False, settings=None):
+    from .telegram_health import measure
+
+    get_setting = _get_config if settings is None else settings.get
+    bot_token = str(get_setting("telegram_bot_token") or "").strip()
     if not bot_token:
         append_notification_log(f'telegram: {method_name} failed: bot token is not configured')
-        return False, {"description": "Telegram bot token is not configured."}
-
-    safe_token = quote(bot_token, safe="")
-    url = f"https://api.telegram.org/bot{safe_token}/{method_name}"
-    request_payload = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    request = Request(
-        url,
-        data=request_payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+        return False, {'error': 'credentials_missing', 'description': 'Telegram bot token is not configured.'}
 
     try:
-        with urlopen(request, context=None, timeout=10) as response:
-            response_body = response.read().decode("utf-8", errors="replace")
-        parsed_response = json.loads(response_body) if response_body else {}
-        ok = isinstance(parsed_response, dict) and parsed_response.get("ok") is True
-        if not ok:
-            detail = parsed_response.get('description') if isinstance(parsed_response, dict) else response_body
-            detail = str(detail or 'empty response').replace('\r', ' ').replace('\n', ' ')[:500]
-            append_notification_log(f'telegram: {method_name} failed: {detail}')
-        return ok, parsed_response if isinstance(parsed_response, dict) else {"description": response_body}
-    except (HTTPError, URLError, TimeoutError, ValueError) as exc:
-        detail = str(exc)
-        if isinstance(exc, HTTPError):
-            try:
-                detail = exc.read().decode("utf-8", errors="replace") or str(exc)
-            except Exception:
-                detail = str(exc)
-        detail = str(detail).replace('\r', ' ').replace('\n', ' ')[:500]
-        append_notification_log(f'telegram: {method_name} request failed: {detail}')
-        return False, {"description": detail}
+        if 'chat_id' in payload:
+            def resolve(alias):
+                args = {'chat_id': alias}
+                chat = _with_telegram_admission(bot_token, 'getChat', args,
+                                                lambda: call_telegram(bot_token, 'getChat', args), settings=settings)
+                return chat.get('id') if isinstance(chat, dict) else None
+
+            original_chat = str(payload['chat_id']).strip()
+            canonical = canonical_chat(bot_token, original_chat, resolve)
+            if original_chat.lstrip('-').isdigit() and str(int(original_chat)) != canonical and set(payload) & {
+                'message_id', 'message_thread_id', 'reply_parameters', 'ephemeral_message_id',
+            }:
+                raise TelegramFailure('chat_migrated', 'The message or topic belongs to the old Telegram chat.')
+            payload = {**payload, 'chat_id': canonical}
+
+        def admitted():
+            return _with_telegram_admission(
+                bot_token, method_name, payload, lambda: call_telegram(bot_token, method_name, payload),
+                personal=personal, require_private_interaction=require_private_interaction, settings=settings,
+            )
+
+        try:
+            result = admitted()
+        except TelegramFailure as exc:
+            if exc.code != 'chat_migrated' or not exc.migrate_to_chat_id or 'chat_id' not in payload:
+                raise
+            observe_chat(bot_token, payload['chat_id'], 'group', migrate_to=exc.migrate_to_chat_id)
+            # A migration response confirms rejection; only retry operations that
+            # do not refer to a message or topic in the old chat.
+            if set(payload) & {'message_id', 'message_thread_id', 'reply_parameters', 'ephemeral_message_id'}:
+                raise
+            payload['chat_id'] = canonical_chat(bot_token, payload['chat_id'])
+            result = admitted()
+        if method_name == 'getMe':
+            clear_credential_failure(bot_token)
+        elif method_name == 'getChatMember' and isinstance(result, dict):
+            confirm_bot_permissions(bot_token, payload.get('chat_id'), result)
+    except TelegramFailure as exc:
+        outcome = DeliveryOutcome.from_response(False, exc.response())
+        if outcome.deferred:
+            measure(bot_token, 'deferred')
+        category = exc.code if exc.code != 'flood_control' else None
+        if category not in {None, 'uncertain', 'credentials_invalid', 'permission_denied'}:
+            category = 'permanent_failure' if not outcome.deferred else None
+        if category:
+            measure(bot_token, category)
+        retry = f' retry_after={exc.retry_after}' if exc.retry_after is not None else ''
+        append_notification_log(f'telegram: {method_name} failed category={exc.code}{retry}')
+        return False, exc.response()
+    if result is False:
+        append_notification_log(f'telegram: {method_name} declined')
+        return False, {'description': 'Telegram declined the operation.'}
+    if method_name in MESSAGE_CREATION_METHODS:
+        measure(bot_token, 'delivered')
+    if method_name == 'answerCallbackQuery':
+        from .telegram_responses import inbound_received
+        received = inbound_received.get()
+        if received:
+            measure(bot_token, 'callback', elapsed=(datetime.utcnow() - received).total_seconds())
+    append_notification_log(f'telegram: {method_name} succeeded', debug=True)
+    return True, {'ok': True, 'result': result}
 
 
 def register_telegram_webhook(webhook_url, secret_token=None, drop_pending_updates=False):
+    from .telegram_dispatcher import HANDLED_UPDATES
+
     payload = {
         "url": str(webhook_url or "").strip(),
         "drop_pending_updates": bool(drop_pending_updates),
         # Subscribe only to update types handled by the application. In
         # particular, edits are moderated but never replay state-changing commands.
-        "allowed_updates": ["message", "channel_post", "callback_query", "edited_message", "edited_channel_post"],
+        "allowed_updates": list(HANDLED_UPDATES),
     }
     secret_value = str(secret_token or "").strip()
-    if secret_value:
-        payload["secret_token"] = secret_value
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', secret_value):
+        append_notification_log('telegram: setWebhook rejected (missing or invalid webhook secret)')
+        return False, {'description': 'A valid Telegram webhook secret is required.'}
+    payload["secret_token"] = secret_value
     return _telegram_api_post("setWebhook", payload)
 
 
@@ -990,36 +1099,28 @@ def set_telegram_commands(commands, scope_type):
     return _telegram_api_post("setMyCommands", payload)
 
 
-def send_password_reset(user, new_password):
+def send_password_reset(user, link, *, channel):
     template = NotificationTemplate.query.filter_by(is_default_password_reset=True, is_active=True).first()
-    channel = user.notification_channel or "email"
-    if template is None:
-        body = f"Your new password is: {new_password}"
-        subject = "Password Reset"
-    else:
-        bodies = template_bodies(template)
-        template_body = select_template_body(bodies, channel)
-        body = render_notification_template(
-            template_body or "",
-            {"new_password": new_password, "username": user.username},
-        )
-        subject = template.email_subject or "Password Reset"
-
-    return send_notification_message(user, channel, subject, body)
+    default_body = f'Open this link to choose a new password within 30 minutes:\n{link}'
+    subject = template.email_subject if template and template.email_subject else 'Password Reset'
+    mark_sensitive = _account_security_delivery.set(True)
+    try:
+        if not template:
+            return send_notification_message(user, channel, subject, default_body)
+        bodies = template_bodies(template, {'reset_link': link, 'username': user.username})
+        body = select_template_body(bodies, channel) or ''
+        return send_notification_message(user, channel, subject, body if link in body else default_body,
+                                         email_body=bodies['email'] if link in bodies['email'] else default_body)
+    finally:
+        _account_security_delivery.reset(mark_sensitive)
 
 
 def send_group_test_notification(test, user, template, amount_owed=None):
-    base_url = managed_public_url() or str(_get_config("service_base_url") or "").strip()
-    if not base_url:
-        base_url = current_app.config.get("SERVER_NAME") or "http://localhost"
-    if not base_url.startswith(("http://", "https://")):
-        base_url = f"https://{base_url}"
-
     context = {
         "username": user.username,
         "amount_owed": f"{amount_owed:.2f}" if amount_owed is not None else "",
         "test_title": test.title,
-        "test_link": f"{base_url}/test/{test.id}",
+        "test_link": public_url('main.test_detail', test_id=test.id),
         "test_id": str(test.id),
     }
     email_subject = render_notification_template(template.email_subject or "", context)

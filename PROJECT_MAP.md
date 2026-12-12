@@ -1,6 +1,19 @@
 # Project Map
 
+Telegram transport, webhook routing, and rate-reservation ownership are described
+in the [Aiogram migration guide](docs/telegram-aiogram.md).
+
 This document is the maintained current-state map for Group Test Tracker. Keep it concise and update it whenever implementation changes architecture, behavior, risks, priorities, or validation status. Historical implementation notes belong in [`docs/project-history.md`](docs/project-history.md).
+
+## Open issue planning (2026-11-16)
+
+The [open-issues implementation plan](docs/plans/2026-11-16-open-issues-implementation-plan.md)
+reviews all three currently open GitHub issues against the code. Recommended
+order: #53 canonical notification URLs, #54 multiple result attachments, then
+#55 test-specific manager assignments. These are planned changes, not completed
+features. The plan includes source findings, implementation slices, migrations,
+acceptance coverage, permission boundaries, and remaining product decisions.
+It proposes using existing infrastructure without additional paid workers.
 
 ## Managed storage configuration consistency (2026-10-16)
 

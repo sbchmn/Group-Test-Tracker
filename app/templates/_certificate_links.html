@@ -1,0 +1,35 @@
+{% if certificate_files %}
+<section class="mt-3" aria-label="Certificates and reviewed findings">
+    <h5>Certificates</h5>
+    {% for file in certificate_files %}
+    {% set file_url = url_for('main.serve_result_attachment', attachment_id=file.id) %}
+    <article class="card mb-3">
+        <div class="card-body">
+            <h6 class="card-title text-break">{{ file.label }}</h6>
+            {% set findings = certificate_findings.get(file.id, {}) %}
+            {% if findings %}
+            <dl class="row small my-3">
+                {% for name, value in findings.items() %}
+                <dt class="col-sm-5">{{ name }}</dt><dd class="col-sm-7">{{ value }}</dd>
+                {% endfor %}
+            </dl>
+            {% else %}
+            <p class="small text-muted">No reviewed findings are linked to this certificate.</p>
+            {% endif %}
+            <details class="mb-3">
+                <summary>Preview certificate</summary>
+                {% if file.storage_key.lower().endswith('.pdf') %}
+                <iframe class="w-100 border rounded mt-2" src="{{ file_url }}" loading="lazy" title="{{ file.label }} preview" height="420"></iframe>
+                {% else %}
+                <img class="img-fluid rounded mt-2" src="{{ file_url }}" loading="lazy" alt="{{ file.label }} preview">
+                {% endif %}
+            </details>
+            <div class="d-flex flex-wrap gap-2">
+                <a class="btn btn-sm btn-primary" href="{{ file_url }}" target="_blank" rel="noopener">Open certificate</a>
+                <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.serve_result_attachment', attachment_id=file.id, download=1) }}">Download</a>
+            </div>
+        </div>
+    </article>
+    {% endfor %}
+</section>
+{% endif %}

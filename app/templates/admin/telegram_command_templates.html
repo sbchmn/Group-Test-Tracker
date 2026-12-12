@@ -63,6 +63,7 @@
                 <div class="col-md-4 mb-3">
                     {{ form.rate_limit_message.label(class="form-label") }}
                     {{ form.rate_limit_message(class="form-control", rows=2, placeholder="Please wait before using {{ command }} again.") }}
+                    <div class="form-text">Used by Discord only. Telegram silently suppresses throttled commands.</div>
                 </div>
             </div>
             <div class="form-check mb-3">

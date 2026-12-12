@@ -1,10 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 from app import create_app, db
-from app.models import GroupTest, NotificationConfig, Participation, User
+from app.models import GroupTest, NotificationConfig, Participation, TelegramDelivery, User
 
 
 class LabCostTests(unittest.TestCase):
@@ -198,6 +197,7 @@ class LabCostTests(unittest.TestCase):
             admin.set_password("password")
             db.session.add(admin)
             db.session.add(NotificationConfig(key="telegram_status_chat_id", value="-10012345"))
+            db.session.add(NotificationConfig(key="telegram_bot_token", value="42:test-token"))
             db.session.commit()
 
         self.client.post(
@@ -206,25 +206,24 @@ class LabCostTests(unittest.TestCase):
             follow_redirects=True,
         )
 
-        with patch("app.routes.send_telegram_status_channel_message", return_value=True) as mock_send:
-            response = self.client.post(
-                "/admin/create-test",
-                data={
-                    "title": "Notify Channel Test",
-                    "status": "recruiting",
-                    "total_lab_cost": "100",
-                    "shipping_cost": "20",
-                    "refund_per_donor": "0",
-                    "lab_item_name": ["MASS"],
-                    "lab_item_price": ["100"],
-                    "lab_item_vials": ["1"],
-                },
-                follow_redirects=True,
-            )
+        response = self.client.post(
+            "/admin/create-test",
+            data={
+                "title": "Notify Channel Test",
+                "status": "recruiting",
+                "total_lab_cost": "100",
+                "shipping_cost": "20",
+                "refund_per_donor": "0",
+                "lab_item_name": ["MASS"],
+                "lab_item_price": ["100"],
+                "lab_item_vials": ["1"],
+            },
+            follow_redirects=True,
+        )
 
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(mock_send.called)
-        sent_body = mock_send.call_args.args[0]
+        with self.app.app_context():
+            sent_body = TelegramDelivery.query.filter_by(provider='telegram', state='pending').one().payload['text']
         self.assertIn("New group test created", sent_body)
         self.assertIn("Notify Channel Test", sent_body)
 
@@ -270,6 +269,7 @@ class LabCostTests(unittest.TestCase):
             admin.set_password("password")
             db.session.add(admin)
             db.session.add(NotificationConfig(key="telegram_status_chat_id", value="-10012345"))
+            db.session.add(NotificationConfig(key="telegram_bot_token", value="42:test-token"))
             db.session.add(NotificationConfig(key="telegram_status_new_test_template", value="ALERT {{ test_title }} => {{ status_phrase }} | {{ test_url }}"))
             db.session.commit()
 
@@ -279,25 +279,24 @@ class LabCostTests(unittest.TestCase):
             follow_redirects=True,
         )
 
-        with patch("app.routes.send_telegram_status_channel_message", return_value=True) as mock_send:
-            response = self.client.post(
-                "/admin/create-test",
-                data={
-                    "title": "Template Notify Test",
-                    "status": "ready_for_payment",
-                    "total_lab_cost": "100",
-                    "shipping_cost": "20",
-                    "refund_per_donor": "0",
-                    "lab_item_name": ["MASS"],
-                    "lab_item_price": ["100"],
-                    "lab_item_vials": ["1"],
-                },
-                follow_redirects=True,
-            )
+        response = self.client.post(
+            "/admin/create-test",
+            data={
+                "title": "Template Notify Test",
+                "status": "ready_for_payment",
+                "total_lab_cost": "100",
+                "shipping_cost": "20",
+                "refund_per_donor": "0",
+                "lab_item_name": ["MASS"],
+                "lab_item_price": ["100"],
+                "lab_item_vials": ["1"],
+            },
+            follow_redirects=True,
+        )
 
         self.assertEqual(response.status_code, 200)
-        self.assertTrue(mock_send.called)
-        sent_body = mock_send.call_args.args[0]
+        with self.app.app_context():
+            sent_body = TelegramDelivery.query.filter_by(provider='telegram', state='pending').one().payload['text']
         self.assertIn("ALERT Template Notify Test => ready for payment", sent_body)
         self.assertIn("/test/", sent_body)
 

@@ -16,7 +16,7 @@
         {% if result.results_link | http_link %}<a class="btn btn-primary" href="{{ result.results_link | http_link }}" rel="noopener noreferrer">Open Source</a>{% endif %}
     </div>
 </div>
-{% if result_file_url %}
+{% if result_file_url and not certificate_files %}
 <div class="card mt-4">
     <div class="card-header">Attached Report</div>
     <div class="card-body">
@@ -31,4 +31,5 @@
     </div>
 </div>
 {% endif %}
+{% include '_certificate_links.html' %}
 {% endblock %}

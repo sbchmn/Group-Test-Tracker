@@ -3,12 +3,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from werkzeug.datastructures import FileStorage
 
 from app import create_app, db
 from app.models import NotificationConfig
-from app.storage import StorageUploadError, upload_result_image, upload_telegram_animation
+from app.storage import StorageUploadError, generate_result_image_presigned_url, upload_result_image, upload_telegram_animation
 
 
 class _FakeS3Client:
@@ -66,6 +67,18 @@ class StorageUploadTests(unittest.TestCase):
             call = fake_client.calls[0]
             self.assertEqual(call["ContentType"], "application/pdf")
             self.assertEqual(call["Bucket"], "result-bucket")
+
+    def test_signed_download_encodes_filename_without_changing_inline_preview(self):
+        with self.app.app_context():
+            db.create_all()
+            self._seed_storage_config()
+            key = "result-images/group-tests/coa.pdf"
+            inline = generate_result_image_presigned_url(key)
+            download = generate_result_image_presigned_url(key, download_name='R\u00e9sultat"\r\n.pdf')
+            self.assertNotIn("response-content-disposition", parse_qs(urlsplit(inline).query))
+            self.assertEqual(parse_qs(urlsplit(download).query)["response-content-disposition"], [
+                "attachment; filename*=UTF-8''R%C3%A9sultat%22%0D%0A.pdf",
+            ])
 
     def test_upload_result_image_rejects_invalid_pdf_payload(self):
         with self.app.app_context():

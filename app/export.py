@@ -5,8 +5,9 @@ Generates a .xlsx file that closely mirrors the structure and columns of the ori
 Uses openpyxl per project standards (professional formatting, formulas where logical).
 """
 
-from io import BytesIO
+from collections.abc import Sequence
 from datetime import datetime
+from io import BytesIO
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
@@ -14,7 +15,8 @@ from openpyxl.utils import get_column_letter
 from .models import GroupTest, Participation
 
 
-def generate_test_export(test: GroupTest) -> BytesIO:
+def generate_test_export(test: GroupTest, *, can_view_results: bool = True,
+                         certificates: Sequence[tuple[str, str | None]] = ()) -> BytesIO:
     """
     Create a professional .xlsx backup/export of a single GroupTest.
     Includes metadata, lab costs, full participants table, INPUTS, and CALCULATIONS with formulas.
@@ -83,7 +85,7 @@ def generate_test_export(test: GroupTest) -> BytesIO:
     ws['E9'] = test.quote_number or ""
 
     ws['A10'] = "RESULTS LINK"
-    ws['B10'] = test.results_link or ""
+    ws['B10'] = (test.results_link or "") if can_view_results else ""
 
     export_items = basis.get('lab_test_details', test.lab_test_details)
     if export_items:
@@ -94,7 +96,7 @@ def generate_test_export(test: GroupTest) -> BytesIO:
             ws.cell(row=row, column=5).number_format = currency_format
             ws.cell(row=row, column=6, value=item.get('vials_needed') or 0)
 
-    if test.status == 'closed' and test.results_link:
+    if can_view_results and test.status == 'closed' and test.results_link:
         ws['A11'] = "RESULTS LINK (Closed)"
         ws.merge_cells('B11:E11')
         ws['B11'] = test.results_link
@@ -210,6 +212,18 @@ def generate_test_export(test: GroupTest) -> BytesIO:
 
     # Freeze panes for participants table
     ws.freeze_panes = f'A{header_row + 1}'
+    if can_view_results and certificates:
+        reports = wb.create_sheet('Certificates')
+        reports.append(['Certificate', 'Open in Group Test Manager'])
+        reports.column_dimensions['A'].width = 45
+        reports.column_dimensions['B'].width = 33
+        for row, (label, url) in enumerate(certificates, 2):
+            name = reports.cell(row=row, column=1, value=label)
+            name.data_type = 's'
+            if url:
+                link = reports.cell(row=row, column=2, value='Open certificate')
+                link.hyperlink = url
+                link.style = 'Hyperlink'
 
     # Save to memory
     output = BytesIO()

@@ -7,6 +7,12 @@ identified explicitly below.
 
 ## Unreleased
 
+### Telegram and account security
+
+- Moved Telegram API calls and typed webhook routing to Aiogram. Added shared rate reservations, flood-control pauses, and an outbound suspension switch.
+- Removed automated AI bot retorts and username-based private notification delivery. Username mentions in group status announcements remain supported.
+- Password reset notifications now send a single-use HTTPS link rather than a password. Telegram custom commands no longer send a warning for every throttled invocation.
+
 ### Account merge participant names
 
 - Fixed participant lists showing the removed account's name after a merge, including when only that account had joined the test. Transferred rows now show the primary account's name and retained Telegram handle.

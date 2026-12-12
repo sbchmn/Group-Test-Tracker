@@ -8,9 +8,10 @@ from urllib.parse import quote
 from unittest.mock import patch
 
 from app import create_app, db
-from app.models import BotCommandMessage, BotLinkToken, GroupTest, NotificationConfig, NotificationTemplate, Participation, PaymentOption, PublicResult, Tag, TelegramCommandInvocation, TelegramCommandTemplate, TelegramWebhookUpdate, User
+from app.models import BotCommandMessage, BotLinkToken, GroupTest, NotificationConfig, NotificationTemplate, Participation, PaymentOption, PublicResult, Tag, TelegramCommandInvocation, TelegramCommandTemplate, TelegramInbox, User
 from app.public_results_bot import public_result_tag_page, public_results_for_tag_page
 from app.routes import _process_public_results_telegram
+from tests.telegram_fixtures import TelegramWorkflowClient, telegram_update
 
 
 class SecurityTests(unittest.TestCase):
@@ -24,6 +25,7 @@ class SecurityTests(unittest.TestCase):
             "NOTIFICATION_LOG_PATH": str(self.log_path),
         })
         self.app.config["WTF_CSRF_ENABLED"] = False
+        self.app.test_client_class = TelegramWorkflowClient
         self.client = self.app.test_client()
 
         original_post = self.client.post
@@ -38,6 +40,8 @@ class SecurityTests(unittest.TestCase):
                 headers = dict(kwargs.get("headers") or {})
                 headers.setdefault("X-Telegram-Bot-Api-Secret-Token", "test-webhook-secret")
                 kwargs["headers"] = headers
+                if isinstance(kwargs.get("json"), dict):
+                    kwargs["json"] = telegram_update(kwargs["json"])
             return original_post(*args, **kwargs)
 
         self.client.post = authenticated_post
@@ -1116,7 +1120,7 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
         with self.app.app_context():
-            rows = TelegramWebhookUpdate.query.filter_by(update_id=99).all()
+            rows = TelegramInbox.query.filter_by(update_id=99).all()
             self.assertEqual(len(rows), 1)
 
     def test_admin_can_create_telegram_command_template(self):
@@ -1317,7 +1321,7 @@ class SecurityTests(unittest.TestCase):
             db.session.add(TelegramCommandTemplate(command="/publicresults", allow_non_private=False, is_active=True, reply_text="unused"))
             db.session.commit()
 
-        with patch("app.routes.send_telegram_chat_message") as mock_send:
+        with patch("app.routes.send_telegram_interactive_message", return_value="200") as mock_send:
             response = self.client.post(
                 "/telegram/webhook",
                 json={
@@ -1556,7 +1560,7 @@ class SecurityTests(unittest.TestCase):
             ])
             db.session.commit()
 
-        with patch("app.routes.send_telegram_chat_message") as mock_send:
+        with patch("app.routes.send_telegram_interactive_message", return_value="200") as mock_send:
             response = self.client.post(
                 "/telegram/webhook",
                 json={
@@ -1738,7 +1742,7 @@ class SecurityTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        mock_download.assert_called_once_with("anim-file-id")
+        mock_download.assert_called_once_with("anim-file-id", report_unavailable=True)
         mock_upload.assert_called_once()
         self.assertIn("Command response updated", mock_send.call_args.args[1])
         with self.app.app_context():
@@ -1903,7 +1907,7 @@ class SecurityTests(unittest.TestCase):
                 },
             )
         self.assertEqual(second.status_code, 200)
-        self.assertIn("Slow down on /quote", second_send.call_args.args[1])
+        second_send.assert_not_called()
 
         with self.app.app_context():
             invocations = TelegramCommandInvocation.query.all()
@@ -2512,6 +2516,39 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(register_response.status_code, 404)
         self.assertEqual(unregister_response.status_code, 404)
 
+    def test_telegram_health_reports_aggregate_counts_without_remote_webhook_url(self):
+        from app.telegram_health import heartbeat, measure
+        from app.telegram_ownership import SETTING
+
+        token = "123456:fixture-secret"
+        owner = "https://example.test/telegram/webhook?owner=fixture-marker"
+        with self.app.app_context():
+            db.create_all()
+            admin = User(username="admin", email="admin@example.com", is_admin=True)
+            admin.set_password("secret")
+            db.session.add_all([admin, NotificationConfig(key="telegram_bot_token", value=token),
+                                NotificationConfig(key=SETTING, value=owner)])
+            db.session.commit()
+            heartbeat(token, "poll_inbox")
+            measure(token, "duplicate")
+            measure(token, "webhook", elapsed=0.125)
+        path = "/admin/telegram-config/webhook/status"
+        self.assertNotEqual(self.client.post(path).status_code, 200)
+        self.client.post("/login", data={"username": "admin", "password": "secret"}, follow_redirects=True)
+        with patch("app.notifications._telegram_api_post", side_effect=[
+                (True, {"result": {"id": 123456}}),
+                (True, {"result": {"url": owner, "pending_update_count": 3}}),
+        ]) as api:
+            response = self.client.post(path, follow_redirects=True)
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["getMe", "getWebhookInfo"])
+        self.assertEqual(response.status_code, 200)
+        body = response.get_data(as_text=True)
+        self.assertIn("Telegram Health", body)
+        self.assertIn("Duplicate updates suppressed</dt><dd class=\"mb-1\">1", body)
+        self.assertIn("125.0 ms", body)
+        self.assertNotIn(token, body)
+        self.assertNotIn("fixture-marker", body)
+
     def test_notification_config_preserves_telegram_token_when_masked_value_submitted(self):
         from app.routes import mask_secret
 
@@ -2660,21 +2697,28 @@ class SecurityTests(unittest.TestCase):
             test_id = test.id
 
         self.client.post("/login", data={"username": "defer-admin", "password": "secret"})
-        with patch("app.routes.delete_result_image", side_effect=RuntimeError("storage delete exploded")):
-            with self.assertRaises(RuntimeError):
-                self.client.post(
-                    f"/admin/edit-test/{test_id}",
-                    data={
-                        "title": "Renamed despite delete failure",
-                        "status": "closed",
-                        "results_link": "https://example.test/coa",
-                        "clear_results_image": "1",
-                    },
-                )
+        with patch("app.result_attachments.delete_result_image", return_value=False) as delete:
+            response = self.client.post(
+                f"/admin/edit-test/{test_id}",
+                data={
+                    "title": "Renamed before storage cleanup",
+                    "status": "closed",
+                    "results_link": "https://example.test/coa",
+                    "clear_results_image": "1",
+                },
+            )
+            self.assertEqual(response.status_code, 302)
+            delete.assert_not_called()
+            with self.app.app_context():
+                from app.result_attachments import purge_removed_attachments
+                purge_removed_attachments()
+            delete.assert_called_once_with("group-tests/old.pdf")
         with self.app.app_context():
             refreshed = db.session.get(GroupTest, test_id)
-            self.assertEqual(refreshed.title, "Renamed despite delete failure")
+            self.assertEqual(refreshed.title, "Renamed before storage cleanup")
             self.assertIsNone(refreshed.results_image_key)
+            self.assertIsNotNone(refreshed.result_attachments[0].removed_at)
+            self.assertIsNone(refreshed.result_attachments[0].purged_at)
 
     def test_edit_test_status_notification_failure_keeps_committed_edit(self):
         with self.app.app_context():
@@ -2684,18 +2728,22 @@ class SecurityTests(unittest.TestCase):
             db.session.add(admin)
             db.session.flush()
             db.session.add(NotificationConfig(key="telegram_status_chat_id", value="-100777"))
+            db.session.add(NotificationConfig(key="telegram_bot_token", value="42:test-token"))
             test = GroupTest(title="Notify ordering", status="recruiting", created_by=admin.id)
             db.session.add(test)
             db.session.commit()
             test_id = test.id
 
         self.client.post("/login", data={"username": "notify-admin", "password": "secret"})
-        with patch("app.routes.send_telegram_status_channel_message", side_effect=RuntimeError("telegram down")) as mock_send, \
-                patch("app.routes.send_discord_status_channel_message", return_value=False):
+        from app.telegram_worker import poll_deliveries
+        with patch("app.telegram_delivery._telegram_api_post", return_value=(False, {"error": "uncertain"})) as mock_send:
             response = self.client.post(
                 f"/admin/edit-test/{test_id}",
                 data={"title": "Notify ordering", "status": "closed", "results_link": "https://example.test/coa"},
             )
+            mock_send.assert_not_called()
+            with self.app.app_context():
+                self.assertTrue(poll_deliveries())
 
         self.assertEqual(response.status_code, 302)
         mock_send.assert_called_once()
@@ -2712,6 +2760,7 @@ class SecurityTests(unittest.TestCase):
             db.session.add(admin)
             db.session.flush()
             db.session.add(NotificationConfig(key="telegram_status_chat_id", value="-100888"))
+            db.session.add(NotificationConfig(key="telegram_bot_token", value="42:test-token"))
             test = GroupTest(title="Quick close", status="testing", created_by=admin.id)
             db.session.add(test)
             db.session.commit()
@@ -2723,14 +2772,17 @@ class SecurityTests(unittest.TestCase):
         def record_then_fail(*args, **kwargs):
             with self.app.app_context():
                 sent_before_commit.append(db.session.get(GroupTest, test_id).status)
-            raise RuntimeError("telegram down")
+            return False, {"error": "uncertain"}
 
-        with patch("app.routes.send_telegram_status_channel_message", side_effect=record_then_fail), \
-                patch("app.routes.send_discord_status_channel_message", return_value=False):
+        from app.telegram_worker import poll_deliveries
+        with patch("app.telegram_delivery._telegram_api_post", side_effect=record_then_fail):
             response = self.client.post(
                 f"/admin/set-results/{test_id}",
                 data={"results_link": "https://example.test/quick"},
             )
+            self.assertEqual(sent_before_commit, [])
+            with self.app.app_context():
+                self.assertTrue(poll_deliveries())
 
         self.assertEqual(response.status_code, 302)
         self.assertEqual(sent_before_commit, ["closed"])
@@ -2790,9 +2842,19 @@ class SecurityTests(unittest.TestCase):
             result_id = result.id
 
         self.client.post("/login", data={"username": "pr-admin", "password": "secret"})
-        with patch("app.routes.delete_result_image", side_effect=RuntimeError("storage delete exploded")):
-            with self.assertRaises(RuntimeError):
-                self.client.post(f"/admin/public-results/{result_id}/delete")
+        with patch("app.result_attachments.delete_result_image", side_effect=[False, True]) as delete:
+            response = self.client.post(f"/admin/public-results/{result_id}/delete")
+            self.assertEqual(response.status_code, 302)
+            delete.assert_not_called()
+            with self.app.app_context():
+                from app.models import ResultFileDeletion
+                from app.result_attachments import purge_removed_attachments
+                self.assertIsNone(db.session.get(PublicResult, result_id))
+                purge_removed_attachments()
+                self.assertIsNotNone(ResultFileDeletion.query.filter_by(storage_key="public-results/x.pdf").first())
+                purge_removed_attachments()
+                self.assertIsNone(ResultFileDeletion.query.filter_by(storage_key="public-results/x.pdf").first())
+            self.assertEqual([call.args for call in delete.call_args_list], [("public-results/x.pdf",)] * 2)
         with self.app.app_context():
             self.assertIsNone(db.session.get(PublicResult, result_id))
 
@@ -3081,7 +3143,7 @@ class SecurityTests(unittest.TestCase):
             gone.set_password("original")
             live = User(username="live-user", email="live-user@example.com")
             live.set_password("original")
-            db.session.add_all([gone, live])
+            db.session.add_all([gone, live, NotificationConfig(key="service_base_url", value="https://example.test")])
             db.session.commit()
             gone_id = gone.id
             gone_hash = gone.password_hash

@@ -261,12 +261,14 @@ def review_payment(part, approve):
         return 'This payment changed during review. Reopen it before making a decision.', 409
     if not approve:
         from .notifications import send_notification_message
+        from .service_urls import public_url
+        link = public_url('main.test_detail', test_id=part.group_test_id, anchor='payment-options')
         try:
             delivered = send_notification_message(
                 part.user, part.user.notification_channel or 'email',
                 f'Payment needs attention: {part.group_test.title}',
                 f'Your payment report for {part.group_test.title} was denied. Reason: {reason}\n\n'
-                f'Update and resubmit your report: {url_for("main.test_detail", test_id=part.group_test_id, _external=True)}#payment-options',
+                f'Update and resubmit your report: {link}',
             )
             if not delivered:
                 return 'Payment denied. Notification delivery failed; the reason is available in the app.', 200

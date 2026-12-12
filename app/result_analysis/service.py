@@ -4,7 +4,7 @@ from datetime import datetime
 
 from .. import db
 from ..saas import entitlement_enabled
-from ..models import GroupTest, PublicResult, ResultAnalysisFinding, ResultAnalysisRun
+from ..models import GroupTest, PublicResult, ResultAnalysisFinding, ResultAnalysisRun, ResultAttachment
 from .settings import get_analysis_settings, provider_config
 from .taxonomy import CANONICAL_ORDER, canonical_types_for_row, canonicalize_label
 from .types import SCHEMA_VERSION
@@ -28,7 +28,7 @@ def _target_filter(target):
 
 def enqueue_analysis(
         target, source_kind, requested_by_id=None, provider=None, automatic=False,
-        bypass_duplicate_check=False):
+        bypass_duplicate_check=False, attachment=None):
     if not entitlement_enabled('result_analysis'):
         raise PermissionError('Result analysis is not enabled for this tenant.')
     settings = get_analysis_settings()
@@ -36,14 +36,23 @@ def enqueue_analysis(
         return None
     if source_kind not in {'upload', 'link'}:
         raise ValueError('Unsupported analysis source.')
-    source_reference = target.results_image_key if source_kind == 'upload' else target.results_link
+    target_filter = _target_filter(target)
+    if attachment is None and source_kind == 'upload' and target.results_image_key:
+        attachment = ResultAttachment.query.filter_by(
+            **target_filter, storage_key=target.results_image_key, removed_at=None,
+        ).order_by(ResultAttachment.id).first()
+    if attachment is not None and (
+        source_kind != 'upload' or attachment.removed_at is not None
+        or any(getattr(attachment, key) != value for key, value in target_filter.items())
+    ):
+        raise ValueError('This certificate does not belong to the result or has been removed.')
+    source_reference = (attachment.storage_key if attachment else target.results_image_key) if source_kind == 'upload' else target.results_link
     source_reference = str(source_reference or '').strip()
     if not source_reference:
         raise ValueError(f'No {source_kind} source is available.')
 
     selected = provider or settings['provider']
     config = provider_config(selected)
-    target_filter = _target_filter(target)
     active = ResultAnalysisRun.query.filter_by(
         **target_filter,
         source_kind=source_kind,
@@ -55,6 +64,7 @@ def enqueue_analysis(
 
     run = ResultAnalysisRun(
         **target_filter,
+        attachment_id=attachment.id if attachment is not None else None,
         source_kind=source_kind,
         source_reference=source_reference[:500],
         provider=selected,
@@ -239,9 +249,21 @@ def _managed_description(current, metadata):
 
 
 def apply_analysis_run(run, decisions, reviewed_by_id, include_metadata=False, commit=True):
+    target = run.target
+    if target is None:
+        raise AnalysisConflict('The result no longer exists.')
+    if run.attachment_id is not None:
+        target = db.session.get(type(target), target.id, populate_existing=True, with_for_update=True)
+        if target is None:
+            raise AnalysisConflict('The result no longer exists.')
+        db.session.refresh(run, ['status', 'attachment_id'], with_for_update=True)
+        attachment = db.session.get(
+            ResultAttachment, run.attachment_id, populate_existing=True, with_for_update=True,
+        ) if run.attachment_id is not None else None
+        if attachment is None or attachment.removed_at:
+            raise AnalysisConflict('The certificate that supplied these findings was removed.')
     if run.status != 'needs_review':
         raise AnalysisConflict('Only runs awaiting review can be applied.')
-    target = run.target
     now = datetime.utcnow()
     accepted = []
     for finding in run.findings:

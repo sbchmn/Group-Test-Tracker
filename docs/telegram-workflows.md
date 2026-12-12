@@ -18,7 +18,8 @@ analysis queue and administrator review. It does not publish submissions directl
   submission reply/file, submission prompt and confirmation, and review prompts
   and user replies (including the result title). The completed review card stays.
   Failed message deletions are retried by the existing result-analysis process,
-  up to five total attempts, with failures logged. Cleanup tracks submission and
+  with a bounded number of attempts and failures logged. Provider pauses do
+  not consume attempts. Cleanup tracks submission and
   review chats separately and retains the actual review location if settings
   later change. No additional process or schema migration is required.
 - Command submissions and automatic submissions have separate chat/topic
@@ -42,6 +43,10 @@ analysis queue and administrator review. It does not publish submissions directl
   Photos/PDFs/images and HTTP/HTTPS links qualify. One message creates one COA;
   an album arrives as multiple messages and creates multiple submissions. The
   first link is used if a message contains several links.
+- Temporary Telegram download failures defer the affected update without
+  creating a draft or treating the attachment as invalid. Later messages in
+  the same chat wait for that update; other chats can continue. A confirmed
+  unsupported or oversized file is still rejected.
 - Give the bot administrator access, or disable privacy mode through BotFather,
   so it receives ordinary group messages. Channel posts without an attributable
   linked user are skipped; this feature does not assign anonymous posts to an
@@ -50,23 +55,26 @@ analysis queue and administrator review. It does not publish submissions directl
 Public-results menus default to a **300-second** timeout (configurable from 10
 to 86,400 seconds). Each menu belongs to its requesting user. Close and timeout
 attempt to delete both the menu and the command that opened it. Navigation does
-not reset the timeout. Failed edits leave the same menu in place for a retry.
+not reset the timeout. Navigation edits are queued in order and are discarded
+if the menu has closed or expired.
 Even the empty-results message is tracked and expires.
 
 Ephemeral replies default to enabled in Telegram groups/supergroups. They use
 `ephemeral_message_parameters.receiver_user_id`, with the corresponding
 `editEphemeralMessageText` and `deleteEphemeralMessage` methods. The bot needs
 administrator access for an initial ephemeral response to a normal command.
-If Telegram rejects the ephemeral response, the bot posts an ordinary public menu
+If Telegram definitively rejects ephemeral delivery, the bot can post an ordinary public menu
 in the same group/topic, with the same owner-controlled buttons, timeout, and
 cleanup of the menu and initiating command. Disable the setting to always use
 ordinary shared messages with owner-controlled buttons. Private chats retain
-their usual private messages. Discord behavior is unchanged.
+their usual private messages. A deferred or uncertain send does not trigger a
+public fallback that might duplicate a private menu. Discord behavior is unchanged.
 
 Ephemeral delivery, updates, and deletion are best-effort at the Telegram client;
 Telegram may discard ephemeral messages when a client restarts. Normal group
 command deletion requires administrator/delete-message permission. A failed
-delete is retried up to five times, with a log entry if cleanup is abandoned.
+delete with a retryable outcome is retried up to five attempts, with a log entry
+if cleanup is abandoned. Flood-control waits do not consume attempts.
 
 ## Deployment
 
@@ -76,15 +84,11 @@ Apply migrations before starting the updated web and worker processes:
 python -m flask --app app:create_app db upgrade
 ```
 
-Restart the existing web and result-analysis processes after applying migrations.
-Cleanup runs inside the existing `result-analysis-worker` polling loop; no new
-process, scheduler, hosting component, or paid worker is required. It runs even
-when the analysis queue is empty. With the existing five-second poll interval,
-idle cleanup starts on the next poll. A running analysis job can delay deletion
-until it finishes; expired menus reject navigation immediately when clicked.
-Network errors and insufficient permissions can also delay deletion. Cleanup
-errors are isolated so they do not prevent analysis jobs from running. The
-existing process must remain running for automatic deletion during quiet periods.
+Restart the existing web and result-analysis processes after applying migrations
+and **re-register the webhook from Telegram Config**. The existing worker polls
+cleanup independently of analysis. No new process, scheduler, or paid component
+is required. Expired menus reject navigation even if a cleanup task is waiting
+for capacity. Check Telegram Health for queue delays and permission errors.
 
 Ownership and expiry are stored in `telegram_interactions`, so web-worker
 restarts do not lose pending cleanup. Deletion work uses a short database lease
@@ -120,6 +124,14 @@ Pin Messages permission. The link contains a public destination code, not an
 account-link token or posting authorization. `/bst` in the topic also returns
 its application button. Private group names and vendor details are not listed
 to arbitrary users who open the bot.
+
+Posting and pinning are tracked separately: a delayed pin uses the confirmed
+card ID and never posts a second card. If permission is denied after posting,
+restore it and pin the existing card. Background Telegram notices and private
+moderation reminders require prior legitimate interaction with the bot. If a
+user blocks the bot, they must unblock it and reopen the private conversation
+before new private notices can be sent. B/S/T users who interacted only before
+this upgrade may also need to reopen the bot to establish that record.
 
 ### Applicant workflow
 

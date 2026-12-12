@@ -4,8 +4,12 @@ from unittest.mock import patch
 
 from app import create_app, db
 from app.models import NotificationConfig, PublicResult, ResultAnalysisRun, TelegramInteraction, User
-from app.telegram_interactions import cleanup_due_interactions, queue_coa_cleanup
+from app.telegram_interactions import cleanup_due_interactions, queue_message_cleanup
 from app.telegram_result_review import handle_review_callback, handle_review_reply, notify_review_ready
+from app.telegram_client import DeliveryOutcome
+
+DELETED = DeliveryOutcome(True, 'delivered')
+REJECTED = DeliveryOutcome(False, 'provider_rejected')
 
 
 class TelegramReviewCleanupTests(unittest.TestCase):
@@ -53,7 +57,7 @@ class TelegramReviewCleanupTests(unittest.TestCase):
         for action, status in [('a', 'published'), ('r', 'rejected')]:
             with self.subTest(action=action):
                 result, run, chat, thread = self.review()
-                with patch('app.telegram_result_review.delete_telegram_message', return_value=True) as delete, \
+                with patch('app.telegram_result_review.delete_telegram_message_outcome', return_value=DELETED) as delete, \
                         patch('app.telegram_result_review.edit_telegram_message', return_value=True) as edit:
                     self.assertTrue(handle_review_callback(self.admin, chat, thread, f'ra:{action}:{run.id}')[0])
                 deleted = {(str(call.args[0]), str(call.args[1])) for call in delete.call_args_list}
@@ -66,7 +70,7 @@ class TelegramReviewCleanupTests(unittest.TestCase):
 
     def test_rejection_deletes_title_reply_in_review_chat_and_command_in_submission_chat(self):
         result, run, chat, thread = self.review('-10099')
-        with patch('app.telegram_result_review.delete_telegram_message', return_value=True) as delete, \
+        with patch('app.telegram_result_review.delete_telegram_message_outcome', return_value=DELETED) as delete, \
                 patch('app.telegram_result_review.edit_telegram_message', return_value=True):
             self.assertTrue(handle_review_callback(self.admin, chat, thread, f'ra:r:{run.id}')[0])
         deleted = {(str(call.args[0]), str(call.args[1])) for call in delete.call_args_list}
@@ -78,7 +82,7 @@ class TelegramReviewCleanupTests(unittest.TestCase):
 
     def test_reject_without_setting_title_still_cleans_submission(self):
         result, run, chat, thread = self.review(named=False)
-        with patch('app.telegram_result_review.delete_telegram_message', return_value=True) as delete, \
+        with patch('app.telegram_result_review.delete_telegram_message_outcome', return_value=DELETED) as delete, \
                 patch('app.telegram_result_review.edit_telegram_message', return_value=True):
             self.assertTrue(handle_review_callback(self.admin, chat, thread, f'ra:r:{run.id}')[0])
         self.assertTrue(any(call.args == (chat, '10') for call in delete.call_args_list))
@@ -88,7 +92,7 @@ class TelegramReviewCleanupTests(unittest.TestCase):
         result, run, chat, thread = self.review('-10099')
         NotificationConfig.query.filter_by(key='telegram_coa_review_chat_id').one().value = '-10088'
         db.session.commit()
-        with patch('app.telegram_result_review.delete_telegram_message', return_value=True) as delete, \
+        with patch('app.telegram_result_review.delete_telegram_message_outcome', return_value=DELETED) as delete, \
                 patch('app.telegram_result_review.edit_telegram_message', return_value=True):
             self.assertTrue(handle_review_callback(self.admin, chat, thread, f'ra:r:{run.id}')[0])
         self.assertTrue(any(call.args == ('-10099', '30') for call in delete.call_args_list))
@@ -96,7 +100,8 @@ class TelegramReviewCleanupTests(unittest.TestCase):
 
     def test_reject_queues_only_failed_deletions_and_existing_cleanup_loop_retries(self):
         result, run, chat, thread = self.review()
-        with patch('app.telegram_result_review.delete_telegram_message', side_effect=lambda _, mid: mid not in {'1', '30'}), \
+        with patch('app.telegram_result_review.delete_telegram_message_outcome',
+                   side_effect=lambda _, mid: REJECTED if mid in {'1', '30'} else DELETED), \
                 patch('app.telegram_result_review.edit_telegram_message', return_value=True):
             self.assertTrue(handle_review_callback(self.admin, chat, thread, f'ra:r:{run.id}')[0])
         jobs = TelegramInteraction.query.filter_by(kind='coa_cleanup').all()
@@ -106,7 +111,8 @@ class TelegramReviewCleanupTests(unittest.TestCase):
         for job in jobs:
             job.next_attempt_at = datetime.utcnow() - timedelta(seconds=1)
         db.session.commit()
-        with patch('app.telegram_interactions.delete_telegram_message', return_value=True) as delete:
+        with patch('app.telegram_interactions.delete_telegram_message_outcome',
+                   return_value=DeliveryOutcome(True, 'delivered')) as delete:
             self.assertEqual(cleanup_due_interactions(), 2)
         self.assertEqual(delete.call_count, 2)
         self.assertTrue(all(job.cleanup_complete and job.menu_deleted for job in jobs))
@@ -115,9 +121,9 @@ class TelegramReviewCleanupTests(unittest.TestCase):
         result, run, chat, thread = self.review()
         def remove(_, message_id):
             if message_id == '1':
-                raise RuntimeError('Transport unavailable')
-            return True
-        with patch('app.telegram_result_review.delete_telegram_message', side_effect=remove) as delete, \
+                return DeliveryOutcome(False, 'uncertain')
+            return DELETED
+        with patch('app.telegram_result_review.delete_telegram_message_outcome', side_effect=remove) as delete, \
                 patch('app.telegram_result_review.edit_telegram_message', return_value=True) as edit:
             self.assertTrue(handle_review_callback(self.admin, chat, thread, f'ra:r:{run.id}')[0])
         self.assertEqual(delete.call_count, 6)
@@ -130,7 +136,7 @@ class TelegramReviewCleanupTests(unittest.TestCase):
         result.results_image_key = 'original.pdf'
         result.review_state_json = dict(result.review_state_json, draft_results_image_key='replacement.pdf')
         db.session.commit()
-        with patch('app.telegram_result_review.delete_telegram_message', return_value=True) as delete, \
+        with patch('app.telegram_result_review.delete_telegram_message_outcome', return_value=DELETED) as delete, \
                 patch('app.telegram_result_review.edit_telegram_message', return_value=True):
             self.assertTrue(handle_review_callback(self.admin, chat, thread, f'ra:r:{run.id}')[0])
         self.assertTrue(any(call.args == (chat, '30') for call in delete.call_args_list))
@@ -138,10 +144,11 @@ class TelegramReviewCleanupTests(unittest.TestCase):
         self.assertEqual(ResultFileDeletion.query.one().storage_key, 'replacement.pdf')
 
     def test_review_cleanup_retries_are_deduplicated_and_bounded(self):
-        queue_coa_cleanup('-10042', '10')
-        queue_coa_cleanup('-10042', '10')
+        queue_message_cleanup('-10042', '10', outcome=REJECTED)
+        queue_message_cleanup('-10042', '10', outcome=REJECTED)
         job = TelegramInteraction.query.filter_by(kind='coa_cleanup').one()
-        with patch('app.telegram_interactions.delete_telegram_message', return_value=False):
+        with patch('app.telegram_interactions.delete_telegram_message_outcome',
+                   return_value=DeliveryOutcome(False, 'provider_rejected')):
             for _ in range(4):
                 job.next_attempt_at = datetime.utcnow() - timedelta(seconds=1)
                 db.session.commit()

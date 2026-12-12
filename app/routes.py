@@ -24,6 +24,7 @@ from datetime import timedelta, timezone
 from functools import wraps
 from itertools import zip_longest
 from pathlib import PurePosixPath
+from time import perf_counter
 from urllib.parse import urlsplit
 from sqlalchemy import and_, delete, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -71,7 +72,7 @@ from .system_accounts import is_reserved_identity
 from .links import safe_http_url, validate_http_link
 from .service_urls import public_url, public_base_url
 from .password_reset import RESET_BOUND_FIELDS, read_reset_token, reset_link, reset_token_matches
-from .telegram_client import TelegramFailure
+from .telegram_client import TelegramFailure, TelegramFileReadDeferred
 from .telegram_dispatcher import HANDLED_UPDATES
 from .telegram_queue import bot_identity, enqueue_update, queue_guard
 from .saas import (
@@ -848,11 +849,19 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
         return False
     document, attachment, link = _telegram_coa_source(message)
     if not attachment and not link:
+        sender_id = message.get('from', {}).get('id')
+        workflow = {
+            'kind': 'coa_prompt', 'user': str(sender_id),
+            'thread': str(thread_id) if thread_id is not None else None,
+            'command': str(message['message_id']) if message.get('message_id') else None,
+            'timeout': 86400,
+        } if sender_id else None
         prompt_id = send_telegram_interactive_message(
             chat_id, 'Reply to this message with a PDF/image or a public HTTP/HTTPS COA link. '
             'You can also attach it to /submitcoa. This prompt expires in 24 hours.',
             message_thread_id=thread_id, reply_to_message_id=message.get('message_id'),
             reply_markup={'force_reply': True, 'selective': True},
+            continuation=workflow,
         )
         if prompt_id and message.get('from', {}).get('id'):
             db.session.add(TelegramInteraction(
@@ -880,7 +889,7 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
     db.session.flush()
     if attachment:
         max_bytes = int(get_storage_settings()['max_upload_size_mb'] * 1024 * 1024)
-        upload = download_telegram_photo(attachment.get('file_id'), max_bytes=max_bytes)
+        upload = download_telegram_photo(attachment.get('file_id'), max_bytes=max_bytes, report_unavailable=True)
         if upload is None:
             db.session.rollback()
             send_telegram_chat_message(chat_id, 'The COA could not be downloaded or exceeds the upload limit.', message_thread_id=thread_id)
@@ -900,6 +909,7 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
     run = enqueue_analysis(result, 'upload' if attachment else 'link', requested_by_id=user.id)
     confirmation_id = send_telegram_interactive_message(
         chat_id, f'COA submission #{result.id} queued as analysis run #{run.id}.', message_thread_id=thread_id,
+        continuation={'kind': 'coa_confirmation', 'result': result.id},
     )
     if confirmation_id:
         state = dict(result.review_state_json or {})
@@ -2319,6 +2329,7 @@ def _process_custom_command_template(template, linked_user, message_text, chat_i
             rendered_reply,
             image_key=template.response_image_key,
             message_thread_id=message_thread_id,
+            continuation={'kind': 'custom_command', 'template': template.id, 'image_key': template.response_image_key},
         )
         if message_id:
             db.session.add(BotCommandMessage(
@@ -2464,48 +2475,50 @@ def _process_public_results_telegram(linked_user, chat_id, chat_type, message_th
     body, keyboard = _public_results_telegram_view(tag_id=tag_id, page=page)
     if interaction is not None:
         if interaction.is_ephemeral:
-            return edit_telegram_ephemeral_message(chat_id, interaction.telegram_user_id, message_id, body, reply_markup=keyboard)
-        return edit_telegram_message(chat_id, message_id, body, reply_markup=keyboard)
+            return edit_telegram_ephemeral_message(
+                chat_id, interaction.telegram_user_id, message_id, body, reply_markup=keyboard, interaction=interaction,
+            )
+        return edit_telegram_message(chat_id, message_id, body, reply_markup=keyboard, interaction=interaction)
     if message_id is None and source_message and (source_message.get('message_id') or source_message.get('ephemeral_message_id')):
         telegram_id = str((source_message.get('from') or {}).get('id') or '')
         ephemeral = (chat_type in {'group', 'supergroup'} and bool(telegram_id)
                      and str(_builtin_config_value('builtin_publicresults_ephemeral', 'true')).lower() == 'true')
-        kwargs = {'message_thread_id': message_thread_id, 'reply_markup': keyboard}
+        try:
+            timeout = max(10, min(86400, int(_builtin_config_value('builtin_publicresults_timeout_seconds', '300'))))
+        except (ValueError, TypeError):
+            timeout = 300
+        workflow = {
+            'kind': 'publicresults', 'user': telegram_id, 'thread': str(message_thread_id) if message_thread_id is not None else None,
+            'command': str(source_message.get('ephemeral_message_id') or source_message.get('message_id')),
+            'ephemeral': ephemeral, 'command_ephemeral': bool(source_message.get('ephemeral_message_id')), 'timeout': timeout,
+        }
+        kwargs = {'message_thread_id': message_thread_id, 'reply_markup': keyboard, 'continuation': workflow,
+                  'report_deferral': True}
         if ephemeral:
             kwargs['receiver_user_id'] = telegram_id
             if source_message.get('ephemeral_message_id'):
                 kwargs['reply_to_ephemeral_message_id'] = source_message['ephemeral_message_id']
         try:
             sent_id = send_telegram_interactive_message(chat_id, body, **kwargs)
-        except TelegramFailure:
-            return False
+        except TelegramFailure as exc:
+            return exc.code == 'deferred'
         if sent_id is None and ephemeral:
             # Fall back to the shared browser in the invoking group/topic.
             # Its record must use ordinary edit/delete methods afterwards.
             ephemeral = False
-            sent_id = send_telegram_interactive_message(
-                chat_id, body, message_thread_id=message_thread_id, reply_markup=keyboard,
-            )
-        if sent_id is not None:
-            if ephemeral:
-                # Telegram may reuse an expired ephemeral ID. Retire any older
-                # record before it can delete this newly delivered menu.
-                TelegramInteraction.query.filter_by(
-                    kind='publicresults', chat_id=str(chat_id), telegram_user_id=telegram_id,
-                    bot_message_id=str(sent_id), is_ephemeral=True,
-                ).update({'menu_deleted': True, 'closed_at': datetime.utcnow()}, synchronize_session=False)
+            workflow['ephemeral'] = False
             try:
-                timeout = max(10, min(86400, int(_builtin_config_value('builtin_publicresults_timeout_seconds', '300'))))
-            except (ValueError, TypeError):
-                timeout = 300
-            db.session.add(TelegramInteraction(
-                kind='publicresults', chat_id=str(chat_id),
-                thread_id=str(message_thread_id) if message_thread_id is not None else None,
-                telegram_user_id=telegram_id, bot_message_id=str(sent_id),
-                command_message_id=str(source_message.get('ephemeral_message_id') or source_message.get('message_id')),
-                is_ephemeral=ephemeral, command_is_ephemeral=bool(source_message.get('ephemeral_message_id')),
-                expires_at=datetime.utcnow() + timedelta(seconds=timeout),
-            ))
+                sent_id = send_telegram_interactive_message(
+                    chat_id, body, message_thread_id=message_thread_id, reply_markup=keyboard, continuation=workflow,
+                    report_deferral=True,
+                )
+            except TelegramFailure as exc:
+                if exc.code != 'deferred':
+                    raise
+                return True
+        if sent_id is not None:
+            from .telegram_response_workflows import track_interaction
+            track_interaction(workflow, str(chat_id), str(sent_id))
             db.session.commit()
         return sent_id is not None
     if message_id is None:
@@ -2576,7 +2589,7 @@ def _process_telegram_admin_command_update(message, chat_id, telegram_user_id, m
     old_image_key = template.response_image_key
     try:
         if media and media.get('file_id'):
-            uploaded_file = download_telegram_photo(media['file_id'])
+            uploaded_file = download_telegram_photo(media['file_id'], report_unavailable=True)
             if uploaded_file is None:
                 raise StorageUploadError('Telegram image download failed.')
             if animation and media is animation:
@@ -2792,6 +2805,7 @@ def _telegram_join_test_for_user(user, test):
 @main_bp.route('/telegram/webhook', methods=['POST'])
 @csrf.exempt
 def telegram_webhook():
+    started = perf_counter()
     try:
         config_map = _config_values_map()
     except SQLAlchemyError as exc:
@@ -2842,13 +2856,48 @@ def telegram_webhook():
         return jsonify({'ok': False}), 503, {'Retry-After': '5'}
     if result == 'full':
         return jsonify({'ok': False}), 503, {'Retry-After': '5'}
+    from .telegram_health import measure
+    token = config_map.get('telegram_bot_token')
+    measure(token, 'webhook', elapsed=perf_counter() - started)
     if result == 'duplicate':
+        measure(token, 'duplicate')
         append_notification_log("telegram: duplicate webhook update ignored", debug=True)
     return jsonify({'ok': True})
 
 
 def _handle_telegram_update(dispatched, config_map):
     event = dispatched.event.model_dump(mode='json', by_alias=True, exclude_none=True)
+    from .telegram_limits import observe_chat
+    from .telegram_responses import inbound_received
+    token = str(config_map.get('telegram_bot_token') or '').strip()
+    bot_id = bot_identity(token)
+    if dispatched.kind == 'membership' and str((event.get('new_chat_member', {}).get('user') or {}).get('id')) != bot_id:
+        current_app.logger.warning('Ignoring Telegram membership update for a different bot')
+        return jsonify({'ok': True})
+    if bot_id and dispatched.kind in {'membership', 'message', 'callback'}:
+        message = (event.get('message') or {}) if dispatched.kind == 'callback' else event
+        chat = message.get('chat') or {}
+        sender = event.get('from') or {}
+        if chat.get('id') is not None:
+            private_interaction = (dispatched.kind != 'membership' and chat.get('type') == 'private'
+                                   and sender.get('id') == chat['id'] and not sender.get('is_bot'))
+            moved = event.get('migrate_to_chat_id') if dispatched.kind == 'message' else None
+            moved_from = event.get('migrate_from_chat_id') if dispatched.kind == 'message' else None
+            if private_interaction or moved or dispatched.kind == 'membership':
+                received = inbound_received.get()
+                observe_chat(token, chat['id'], chat.get('type'), private_interaction=private_interaction,
+                             membership=event.get('new_chat_member'), old_membership=event.get('old_chat_member'),
+                             migrate_to=moved,
+                             observed_at=received.replace(tzinfo=timezone.utc).timestamp() if received else None)
+            if moved or moved_from:
+                from .telegram_migration import migrate_configured_chat
+                old_chat, new_chat = (chat['id'], moved) if moved else (moved_from, chat['id'])
+                if moved_from:
+                    observe_chat(token, old_chat, 'group', migrate_to=new_chat)
+                migrate_configured_chat(old_chat, new_chat)
+                return jsonify({'ok': True})
+    if dispatched.kind == 'membership':
+        return jsonify({'ok': True})
     if dispatched.kind == 'edited':
         from .bst_moderation import moderate
         moderate(event)
@@ -2908,6 +2957,7 @@ def _handle_telegram_update(dispatched, config_map):
                     if interaction.closed_at or interaction.expires_at <= datetime.utcnow():
                         close_public_results(interaction)
                         answer_telegram_callback_query(callback_query.get('id'), 'This menu has expired. Send /publicresults again.')
+                        db.session.commit()
                         return jsonify({'ok': True})
                 parts = callback_data.split(':')
                 if parts[1] == 'close' and len(parts) == 2:
@@ -2933,18 +2983,22 @@ def _handle_telegram_update(dispatched, config_map):
                         callback_notice = 'Configure an HTTPS service base URL to open this certificate from Telegram.'
                 if not handled:
                     callback_notice = 'Unable to load that Public Results page. Check the bot log.'
+        except TelegramFailure as exc:
+            if exc.code != 'deferred':
+                raise
+            handled = True
+            callback_notice = 'Telegram delivery is delayed. Wait for the message instead of trying again.'
         except (IndexError, TypeError, ValueError):
             handled = False
             callback_notice = 'Invalid Public Results navigation request.'
             current_app.logger.warning('Telegram callback parsing failed')
+        if not handled:
+            db.session.rollback()
         if callback_notice:
             answer_telegram_callback_query(callback_query.get('id'), callback_notice)
         else:
             answer_telegram_callback_query(callback_query.get('id'))
-        if handled:
-            db.session.commit()
-        else:
-            db.session.rollback()
+        db.session.commit()
         return jsonify({'ok': True})
 
     message = event
@@ -3007,7 +3061,13 @@ def _handle_telegram_update(dispatched, config_map):
             ).values(next_attempt_at=now + timedelta(minutes=2)))
             db.session.commit()
             if claimed.rowcount:
-                _submit_telegram_coa(message, potential_user, chat_id, chat_type, message_thread_id, assumed=True, prompt=prompt)
+                try:
+                    _submit_telegram_coa(message, potential_user, chat_id, chat_type, message_thread_id, assumed=True, prompt=prompt)
+                except TelegramFileReadDeferred:
+                    db.session.rollback()
+                    prompt.next_attempt_at = None
+                    db.session.commit()
+                    raise
                 prompt.next_attempt_at = None
         db.session.commit()
         return jsonify({'ok': True})
@@ -5476,6 +5536,8 @@ def notification_config():
 @login_required
 @admin_required
 def telegram_config():
+    from .telegram_health import dashboard
+
     form = TelegramConfigForm()
     configs = {cfg.key: cfg.value for cfg in NotificationConfig.query.all()}
     existing_webhook_secret = str(configs.get('telegram_webhook_secret') or '').strip()
@@ -5560,6 +5622,7 @@ def telegram_config():
         form=form,
         webhook_secret_mask=mask_secret(existing_webhook_secret),
         effective_telegram_webhook_url=_resolve_telegram_webhook_url(configs),
+        telegram_health=dashboard(existing_telegram_bot_token),
     )
 
 
@@ -5567,6 +5630,8 @@ def telegram_config():
 @login_required
 @admin_required
 def register_telegram_webhook_action():
+    from .telegram_ownership import SETTING, owned_webhook_url
+
     configs = _config_values_map()
     bot_token = str(configs.get('telegram_bot_token') or '').strip()
     if not bot_token:
@@ -5585,9 +5650,13 @@ def register_telegram_webhook_action():
     if re.fullmatch(r'[A-Za-z0-9_-]{1,256}', secret) is None:
         flash('Telegram webhook secret may contain only letters, numbers, underscores, and hyphens.', 'danger')
         return redirect(url_for('main.telegram_config'))
-    ok, response = register_telegram_webhook(webhook_url, secret_token=secret, drop_pending_updates=False)
+    owned_url = owned_webhook_url(webhook_url, secrets.token_hex(16)) if not current_app.testing else webhook_url
+    ok, response = register_telegram_webhook(owned_url, secret_token=secret, drop_pending_updates=False)
     description = str((response or {}).get('description') or '')
     if ok:
+        if not current_app.testing:
+            _save_notification_config_values({SETTING: owned_url})
+            db.session.commit()
         append_notification_log(f'telegram: webhook registered url={webhook_url}')
         menu_results = _sync_telegram_command_menus()
         failed_scopes = [scope for scope, menu_ok, _ in menu_results if not menu_ok]
@@ -5608,6 +5677,8 @@ def register_telegram_webhook_action():
 @login_required
 @admin_required
 def unregister_telegram_webhook_action():
+    from .telegram_ownership import SETTING
+
     configs = _config_values_map()
     bot_token = str(configs.get('telegram_bot_token') or '').strip()
     if not bot_token:
@@ -5617,11 +5688,38 @@ def unregister_telegram_webhook_action():
     ok, response = unregister_telegram_webhook(drop_pending_updates=False)
     description = str((response or {}).get('description') or '')
     if ok:
+        _save_notification_config_values({SETTING: None})
+        db.session.commit()
         append_notification_log('telegram: webhook unregistered')
         flash('Telegram webhook unregistered successfully.', 'success')
     else:
         append_notification_log(f'telegram: webhook unregister failed detail={description}')
         flash(f'Telegram webhook removal failed: {description or "Unknown error"}', 'danger')
+    return redirect(url_for('main.telegram_config'))
+
+
+@main_bp.post('/admin/telegram-config/webhook/status')
+@login_required
+@admin_required
+def telegram_webhook_status():
+    from .notifications import _telegram_api_post
+    from .telegram_ownership import SETTING
+
+    configs = _config_values_map()
+    ok, info = _telegram_api_post('getMe', {}, settings=configs)
+    if ok:
+        ok, info = _telegram_api_post('getWebhookInfo', {}, settings=configs)
+    if not ok:
+        flash(f'Telegram webhook could not be checked ({info.get("error", "provider_rejected")}).', 'warning')
+    else:
+        webhook = info.get('result') or {}
+        pending = webhook.get('pending_update_count', 0)
+        if not webhook.get('url'):
+            flash('Telegram webhook is not registered.', 'warning')
+        elif configs.get(SETTING) != webhook['url']:
+            flash('Telegram reports a webhook owned by a different or unverified deployment.', 'danger')
+        else:
+            flash(f'Telegram webhook is registered to this deployment. Provider backlog: {pending}.', 'success')
     return redirect(url_for('main.telegram_config'))
 
 

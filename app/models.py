@@ -703,6 +703,8 @@ class BSTNotice(db.Model):
     body = db.Column(db.Text, nullable=False)
     attempts = db.Column(db.Integer, default=0, nullable=False)
     next_attempt_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    started_at = db.Column(db.DateTime)
+    delivery_error = db.Column(db.String(60))
     complete = db.Column(db.Boolean, default=False, nullable=False)
     __table_args__ = (db.UniqueConstraint('event_id', 'recipient', name='uq_bst_notice_event_recipient'),)
 

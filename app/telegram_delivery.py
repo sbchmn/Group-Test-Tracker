@@ -17,15 +17,12 @@ from .notifications import (
 )
 from .root_bridge import BRIDGE_STATUS_CHANNEL_KEY
 from .telegram_batching import batch_announcement, plain_html
+from .telegram_client import DeliveryOutcome, TelegramFailure
+from .telegram_limits import canonical_chat
 from .telegram_queue import _ACTIVE, begin, bot_identity, claim, finish, queue_guard
 
 
 _TTL = timedelta(hours=24)
-_RETRYABLE = frozenset({
-    'busy', 'flood_control', 'locally_rate_limited', 'rate_storage_unavailable', 'runtime_unavailable', 'suspended',
-})
-
-
 def _setting(config, name):
     return str(config.get(name) or '').strip()
 
@@ -44,6 +41,23 @@ def status_targets(config):
     if root:
         result['root'] = root
     return result
+
+
+def _unchanged_target(row, configured, config):
+    if configured == row.destination:
+        return True
+    if not configured or row.provider != 'telegram':
+        return False
+    old_bot, old_dest = row.destination.split(':', 1)
+    new_bot, new_dest = configured.split(':', 1)
+    old, old_topic = _parse_telegram_channel_target(old_dest)
+    new, new_topic = _parse_telegram_channel_target(new_dest)
+    if old_bot != new_bot or old_topic is not None or new_topic is not None:
+        return False
+    try:
+        return canonical_chat(config['telegram_bot_token'], old) == canonical_chat(config['telegram_bot_token'], new)
+    except TelegramFailure:
+        return False
 
 
 def add_broadcast(key, targets, lines, mentions, participant_line, buttons, created_at, *, plain=False):
@@ -136,6 +150,7 @@ def process_next_delivery():
         earlier.part < TelegramDelivery.part, earlier.state.in_(_ACTIVE),
     ).exists()
     row = claim(TelegramDelivery, select(TelegramDelivery.id).where(
+        TelegramDelivery.provider.in_(('telegram', 'discord', 'root')),
         TelegramDelivery.state.in_(('pending', 'preparing')), TelegramDelivery.available_at <= now,
         TelegramDelivery.expires_at > now, ~blocked,
     ).order_by(TelegramDelivery.id), now)
@@ -143,7 +158,7 @@ def process_next_delivery():
         return False
     config = _config_values_map()
     db.session.rollback()
-    if status_targets(config).get(row.provider) != row.destination:
+    if not _unchanged_target(row, status_targets(config).get(row.provider), config):
         finish(TelegramDelivery, row.id, row.attempts, 'suppressed', error='destination_changed')
         return True
     if row.provider == 'root':
@@ -158,7 +173,11 @@ def process_next_delivery():
     if not begin(TelegramDelivery, row.id, row.attempts, datetime.utcnow()):
         return True
     if row.provider == 'telegram':
-        ok, info = _telegram_api_post('sendMessage', row.payload, settings=config)
+        if str(row.payload.get('chat_id') or '').isdigit():
+            ok, info = _telegram_api_post('sendMessage', row.payload, personal=True,
+                                          require_private_interaction=True, settings=config)
+        else:
+            ok, info = _telegram_api_post('sendMessage', row.payload, settings=config)
     else:
         channel = row.destination.split(':', 1)[1]
         ok, info = _discord_api_post(f'channels/{channel}/messages', row.payload,
@@ -169,7 +188,7 @@ def process_next_delivery():
                message_id=str(message_id)[:40] if message_id is not None else None)
     else:
         code = info.get('error', 'provider_rejected')
-        if code in _RETRYABLE:
+        if DeliveryOutcome.from_response(False, info).deferred:
             requested = info.get('retry_after')
             retry = requested if isinstance(requested, (int, float)) and math.isfinite(requested) else 0
             now = datetime.utcnow()

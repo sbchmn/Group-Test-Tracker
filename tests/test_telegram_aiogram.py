@@ -17,7 +17,7 @@ from app.notifications import (
     edit_telegram_ephemeral_message, send_telegram_interactive_message,
 )
 from app.telegram_client import TelegramFailure, _Runtime
-from app.telegram_limits import record_telegram_failure, reserve_telegram_call
+from app.telegram_limits import observe_chat, record_telegram_failure, reserve_telegram_call
 from tests.telegram_fixtures import api_message, telegram_update
 
 
@@ -184,8 +184,81 @@ def test_recent_credential_error_does_not_suspend_a_rotated_token(apps):
         record_telegram_failure(TOKEN, {}, TelegramFailure('credentials_invalid', 'test'))
     with second.app_context():
         with pytest.raises(TelegramFailure, match='credentials are suspended'):
-            reserve_telegram_call(TOKEN, 'getMe', {})
-        reserve_telegram_call('123456:rotated', 'getMe', {})
+            reserve_telegram_call(TOKEN, 'sendMessage', {'chat_id': '42'})
+        reserve_telegram_call(TOKEN, 'getMe', {})
+        reserve_telegram_call('123456:rotated', 'sendMessage', {'chat_id': '42'})
+
+
+def test_private_reminder_requires_interaction_and_block_does_not_expire(apps):
+    first, second = apps
+    with first.app_context(), patch('app.telegram_client.AiohttpSession.make_request',
+                                   return_value=api_message(42, 17)) as api:
+        assert send_telegram_interactive_message('42', 'notice', background=True) is None
+        api.assert_not_called()
+        observe_chat(TOKEN, 42, 'private', private_interaction=True)
+        assert send_telegram_interactive_message('42', 'notice', background=True) == '17'
+        record_telegram_failure(TOKEN, {'chat_id': 42}, TelegramFailure('destination_blocked', 'blocked'))
+    with second.app_context(), patch('app.telegram_limits.time', return_value=10**10), patch(
+        'app.telegram_client.AiohttpSession.make_request', return_value=api_message(42, 18),
+    ) as api:
+        assert send_telegram_interactive_message('42', 'notice', background=True) is None
+        observe_chat(TOKEN, 42, 'private', membership={'status': 'member'})
+        assert send_telegram_interactive_message('42', 'notice', background=True) is None
+        api.assert_not_called()
+        observe_chat(TOKEN, 42, 'private', private_interaction=True)
+        assert send_telegram_interactive_message('42', 'notice', background=True) == '18'
+
+
+def test_alias_and_numeric_group_share_rate_slot_and_topics(apps):
+    first, second = apps
+    with first.app_context(), patch('app.telegram_limits.time', return_value=100), patch(
+        'app.telegram_client.AiohttpSession.make_request', autospec=True,
+        side_effect=[{'id': -10042, 'type': 'supergroup'}, api_message(-10042, 17)],
+    ) as api:
+        assert _telegram_api_post('sendMessage', {'chat_id': '@MyGroup', 'message_thread_id': 7, 'text': 'one'})[0]
+        assert api.call_args.args[2].chat_id == '-10042'
+    with second.app_context(), patch('app.telegram_limits.time', return_value=100), patch(
+        'app.telegram_limits.monotonic', side_effect=[0, 10],
+    ), patch('app.telegram_client.AiohttpSession.make_request') as api:
+        ok, info = _telegram_api_post('sendMessage', {'chat_id': '-10042', 'message_thread_id': 8, 'text': 'two'})
+        assert not ok and info['error'] == 'locally_rate_limited'
+        api.assert_not_called()
+
+
+def test_group_permission_recovers_on_membership_change(apps):
+    first, _ = apps
+    payload = {'chat_id': '-10042', 'message_id': 12}
+    with first.app_context(), patch('app.telegram_client.AiohttpSession.make_request', return_value=True) as api:
+        record_telegram_failure(TOKEN, payload, TelegramFailure('permission_denied', 'denied'), method='deleteMessage')
+        assert _telegram_api_post('deleteMessage', payload)[1]['error'] == 'permission_denied'
+        api.assert_not_called()
+        observe_chat(TOKEN, -10042, 'supergroup', old_membership={'status': 'member'},
+                     membership={'status': 'administrator', 'can_delete_messages': True})
+        assert _telegram_api_post('deleteMessage', payload)[0]
+        api.assert_called_once()
+
+
+def test_foreign_webhook_owner_is_fenced_across_databases(apps):
+    first, _ = apps
+    independent = create_app({'TESTING': True, 'SQLALCHEMY_DATABASE_URI': 'sqlite:///:memory:'})
+    local = 'https://one.example/telegram/webhook?gtt_instance=one'
+    foreign = 'https://two.example/telegram/webhook?gtt_instance=two'
+    with patch('app.telegram_client.AiohttpSession.make_request', autospec=True,
+               side_effect=[{'url': local}, api_message(42, 1), {'url': local}]) as api:
+        for app, owner in ((first, local), (independent, foreign)):
+            with app.app_context():
+                db.create_all()
+                ok, info = _telegram_api_post('sendMessage', {'chat_id': '42', 'text': 'one'}, settings={
+                    'telegram_bot_token': TOKEN, 'telegram_registered_webhook_owner': owner,
+                })
+                if owner == local:
+                    assert ok
+                else:
+                    assert not ok and info['error'] == 'webhook_owner_unverified'
+        assert [call.args[2].__api_method__ for call in api.call_args_list] == ['getWebhookInfo', 'sendMessage', 'getWebhookInfo']
+    with independent.app_context():
+        independent.extensions['telegram_rate_engine'].dispose()
+        db.engine.dispose()
 
 
 def test_outbound_suspension_applies_to_messages_and_files(apps):

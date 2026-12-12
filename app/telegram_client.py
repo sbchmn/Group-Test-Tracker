@@ -4,6 +4,7 @@ import asyncio
 import atexit
 from collections import OrderedDict
 from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass
 import io
 import os
 import sys
@@ -36,7 +37,8 @@ _METHODS = {
     for method in (
         methods.AnswerCallbackQuery, methods.DeleteEphemeralMessage, methods.DeleteMessage,
         methods.DeleteWebhook, methods.EditEphemeralMessageText, methods.EditMessageText,
-        methods.GetChatAdministrators, methods.GetChatMember, methods.GetMe, methods.PinChatMessage,
+        methods.GetChat, methods.GetChatAdministrators, methods.GetChatMember, methods.GetMe,
+        methods.GetWebhookInfo, methods.PinChatMessage,
         methods.SendAnimation, methods.SendMessage, methods.SendPhoto, methods.SetMyCommands,
         methods.SetWebhook,
     )
@@ -63,6 +65,37 @@ class TelegramFailure(Exception):
         if self.migrate_to_chat_id is not None:
             response['migrate_to_chat_id'] = self.migrate_to_chat_id
         return response
+
+
+class TelegramFileReadDeferred(TelegramFailure):
+    """A read-only operation can be retried before the workflow changes state."""
+
+
+_DEFERRED = frozenset({
+    'busy', 'flood_control', 'locally_rate_limited', 'rate_storage_unavailable', 'runtime_unavailable', 'suspended',
+    'webhook_owner_unverified',
+})
+
+
+@dataclass(frozen=True)
+class DeliveryOutcome:
+    delivered: bool
+    code: str
+    retry_after: int | None = None
+
+    @classmethod
+    def from_response(cls, ok, info):
+        delay = info.get('retry_after')
+        return cls(ok, 'delivered' if ok else info.get('error', 'provider_rejected'),
+                   delay if isinstance(delay, int) and delay > 0 else None)
+
+    @property
+    def deferred(self):
+        return self.code in _DEFERRED
+
+    @property
+    def uncertain(self):
+        return self.code == 'uncertain'
 
 
 class TelegramUpload(io.BytesIO):
@@ -186,11 +219,14 @@ def _failure(exc: Exception) -> TelegramFailure:
         for part, code, description in (
             ('blocked by the user', 'destination_blocked', 'The user blocked the Telegram bot.'),
             ("can't initiate conversation", 'destination_not_started', 'The user has not started the Telegram bot.'),
+            ('user is deactivated', 'destination_unavailable', 'Telegram could not find the destination.'),
             ('chat not found', 'destination_unavailable', 'Telegram could not find the destination.'),
             ('bot was kicked', 'bot_removed', 'The Telegram bot was removed from the destination.'),
             ('bot is not a member', 'bot_removed', 'The Telegram bot is not in the destination.'),
             ('not enough rights', 'permission_denied', 'The Telegram bot lacks the required permission.'),
             ('have no rights', 'permission_denied', 'The Telegram bot lacks the required permission.'),
+            ('not enough permissions', 'permission_denied', 'The Telegram bot lacks the required permission.'),
+            ('chat_write_forbidden', 'permission_denied', 'The Telegram bot lacks the required permission.'),
         ):
             if part in message:
                 return TelegramFailure(code, description)

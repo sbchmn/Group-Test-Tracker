@@ -15,7 +15,7 @@ from sqlalchemy.orm import aliased
 
 from . import db
 from .models import TelegramDelivery, TelegramInbox, TelegramRateSlot, TelegramWebhookUpdate
-from .telegram_client import TelegramFailure
+from .telegram_client import TelegramFailure, TelegramFileReadDeferred
 from .telegram_dispatcher import dispatch_update
 
 
@@ -154,19 +154,24 @@ def finish(model, row_id, attempt, state, *, error=None, available_at=None, comm
     return result.rowcount == 1
 
 
-def process_next_update():
+def process_next_update(*, callbacks_only=False):
     from .routes import _config_values_map, _handle_telegram_update
+    from .telegram_responses import inbound_received, inbound_response
 
     now = datetime.utcnow()
     earlier = aliased(TelegramInbox)
     blocked = select(earlier.id).where(
         earlier.bot_id == TelegramInbox.bot_id, earlier.lane == TelegramInbox.lane,
         earlier.state.in_(_ACTIVE), earlier.id < TelegramInbox.id,
+        (earlier.state == 'processing') | (earlier.expires_at > now),
     ).exists()
-    row = claim(TelegramInbox, select(TelegramInbox.id).where(
+    selection = select(TelegramInbox.id).where(
         TelegramInbox.state.in_(('pending', 'preparing')), TelegramInbox.available_at <= now,
         TelegramInbox.expires_at > now, ~blocked,
-    ).order_by(TelegramInbox.priority, TelegramInbox.id), now)
+    )
+    if callbacks_only:
+        selection = selection.where(TelegramInbox.priority == 0)
+    row = claim(TelegramInbox, selection.order_by(TelegramInbox.priority, TelegramInbox.id), now)
     if row is None:
         return False
     row_id, attempt, origin = row.id, row.attempts, row.origin
@@ -197,15 +202,24 @@ def process_next_update():
 
     if not begin(TelegramInbox, row_id, attempt, datetime.utcnow()):
         return True
+    response_context = inbound_response.set(True)
+    received_context = inbound_received.set(row.expires_at - timedelta(hours=24))
     try:
         # URL builders need the authenticated ingress origin, not user cookies.
         with current_app.test_request_context('/telegram/webhook', base_url=origin, method='POST'):
             _handle_telegram_update(dispatched, config)
+    except TelegramFileReadDeferred as exc:
+        db.session.rollback()
+        delay = max(exc.retry_after or 0, min(60, 2 ** min(attempt, 6)))
+        finish(TelegramInbox, row_id, attempt, 'pending', error=exc.code,
+               available_at=datetime.utcnow() + timedelta(seconds=delay))
     except Exception as exc:
         db.session.rollback()
         finish(TelegramInbox, row_id, attempt, 'uncertain', error='handler_interrupted')
         current_app.logger.error('Telegram inbox handler interrupted: id=%s type=%s', row_id, type(exc).__name__)
     else:
-        db.session.rollback()
         finish(TelegramInbox, row_id, attempt, 'delivered')
+    finally:
+        inbound_response.reset(response_context)
+        inbound_received.reset(received_context)
     return True

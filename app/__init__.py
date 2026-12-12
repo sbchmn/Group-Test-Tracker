@@ -315,23 +315,24 @@ def create_app(config_overrides=None):
         from threading import Event, Thread
         from sqlalchemy.exc import SQLAlchemyError
         from .result_analysis.jobs import process_next_run
-        from .telegram_interactions import cleanup_due_interactions
-        from .bst_moderation import maintain_messages
-        from .bst_service import deliver_notices
-        from .telegram_worker import poll_deliveries, poll_inbox, run_queue
+        from .telegram_worker import poll_callbacks, poll_deliveries, poll_inbox, poll_interactions, poll_responses, run_queue
         from .result_attachments import purge_removed_attachments
         from .storage import StorageConfigurationError
 
         stopped = Event()
         threads = []
+        polls = (poll_inbox, poll_responses, poll_deliveries, poll_interactions)
         if not once:
-            for poll in (poll_inbox, poll_deliveries):
-                thread = Thread(target=run_queue, args=(app, poll, stopped), name=poll.__name__, daemon=True)
-                thread.start()
-                threads.append(thread)
+            for poll in (*polls, poll_callbacks):
+                for index in range(3 if poll is poll_inbox else 1):
+                    thread = Thread(target=run_queue, args=(app, poll, stopped),
+                                    kwargs={'maintains': index == 0, 'interval': 1 if poll is poll_interactions else 0.25},
+                                    name=f'{poll.__name__}-{index}', daemon=True)
+                    thread.start()
+                    threads.append(thread)
         try:
             if once:
-                for poll in (poll_inbox, poll_deliveries):
+                for poll in polls:
                     with app.app_context():
                         poll(maintenance=True)
             with app.app_context():
@@ -341,17 +342,6 @@ def create_app(config_overrides=None):
                 click.echo(f'Result analysis worker started; polling every {poll_seconds} seconds.')
                 while True:
                     try:
-                        try:
-                            cleanup_due_interactions()
-                        except Exception:
-                            db.session.rollback()
-                            app.logger.exception('Telegram cleanup failed; retrying on the next analysis poll')
-                        for maintain in (maintain_messages, deliver_notices):
-                            try:
-                                maintain()
-                            except Exception:
-                                db.session.rollback()
-                                app.logger.exception('BST maintenance failed; retrying on the next analysis poll')
                         try:
                             purge_removed_attachments()
                         except (SQLAlchemyError, StorageConfigurationError):

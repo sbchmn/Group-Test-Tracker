@@ -566,6 +566,10 @@ Deactivation behavior:
 Telegram uses Aiogram 3.34 and requires Python 3.11 or newer (below 3.16).
 See the [Telegram transport and rollout guide](docs/telegram-aiogram.md) for
 migration steps, rate limits, troubleshooting, and deployment limitations.
+After upgrading, re-register the webhook from **Telegram Config** to establish
+ownership and receive membership updates. Use one bot per shared database,
+keep the SQLite `.telegram-rate` sidecar if applicable, and check **Telegram
+Health** to verify worker and queue activity.
 Automated AI retorts were removed; COA analysis still uses the configured provider.
 
 1. Open Admin -> Telegram Config.

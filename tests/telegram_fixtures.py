@@ -71,7 +71,10 @@ class TelegramWorkflowClient(FlaskClient):
         response = super().post(path, *args, **kwargs)
         if path == '/telegram/webhook' and response.status_code == 200:
             from app.telegram_queue import process_next_update
+            from app.telegram_responses import process_next_response
 
             with self.application.app_context():
                 process_next_update()
+                while process_next_response():
+                    pass
         return response

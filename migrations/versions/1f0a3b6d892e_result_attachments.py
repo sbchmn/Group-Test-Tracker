@@ -59,9 +59,9 @@ def upgrade():
 
 
 def downgrade():
-    op.drop_table('result_file_deletions')
     with op.batch_alter_table('result_analysis_runs') as batch:
-        batch.drop_index('ix_result_analysis_runs_attachment_id')
         batch.drop_constraint('fk_analysis_attachment', type_='foreignkey')
+        batch.drop_index('ix_result_analysis_runs_attachment_id')
         batch.drop_column('attachment_id')
+    op.drop_table('result_file_deletions')
     op.drop_table('result_attachments')

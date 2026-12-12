@@ -5,7 +5,7 @@ from . import db
 from .models import BSTTopic, BSTVendor, User
 from . import bst_service as bst
 from .notifications import (
-    send_telegram_interactive_message, delete_telegram_message, _telegram_api_post,
+    send_telegram_interactive_message, delete_telegram_message_outcome, _telegram_api_post,
 )
 
 
@@ -14,8 +14,17 @@ def button(text, data):
 
 
 def send(uid, text, rows=None):
-    message_id = send_telegram_interactive_message(uid, text[:4096], reply_markup={'inline_keyboard': rows} if rows else None)
     state = bst.conversation(uid)
+    if state:
+        message_id = send_telegram_interactive_message(
+            uid, text[:4096], reply_markup={'inline_keyboard': rows} if rows else None,
+            continuation={'kind': 'bst_prompt', 'user': str(uid), 'state': state},
+        )
+    else:
+        message_id = send_telegram_interactive_message(
+            uid, text[:4096], reply_markup={'inline_keyboard': rows} if rows else None,
+            continuation={'kind': 'plain'},
+        )
     if message_id and state:
         bst.conversation(uid, dict(state, prompt_message_id=str(message_id)))
     return message_id
@@ -172,11 +181,16 @@ def handle_message(message, command, args):
                 if topic is None:
                     return False
                 if topic.enabled:
-                    delete_telegram_message(str(chat['id']), message.get('message_id'))
+                    from .telegram_interactions import queue_message_cleanup
+                    deletion = delete_telegram_message_outcome(str(chat['id']), message.get('message_id'))
+                    if deletion.deferred or deletion.uncertain:
+                        queue_message_cleanup(chat['id'], message.get('message_id'), outcome=deletion)
                 link = bst.topic_link(topic, admin=command == '/bstadmin')
                 if link:
                     sent = send_telegram_interactive_message(str(chat['id']), 'Open the bot privately to manage BST.' if command == '/bstadmin' else 'Apply or check your BST application in the bot.',
-                        message_thread_id=message.get('message_thread_id'), reply_markup={'inline_keyboard': [[{'text': 'B/S/T Admin' if command == '/bstadmin' else 'Apply to Sell / My Application', 'url': link}]]})
+                        message_thread_id=message.get('message_thread_id'), reply_markup={'inline_keyboard': [[{'text': 'B/S/T Admin' if command == '/bstadmin' else 'Apply to Sell / My Application', 'url': link}]]},
+                        continuation={'kind': 'bst_command_reminder', 'topic': topic.id, 'chat': str(chat['id']),
+                                      'thread': topic.thread_id, 'user': uid})
                     if sent:
                         from .bst_moderation import remember
                         from datetime import timedelta
@@ -215,7 +229,9 @@ def handle_message(message, command, args):
             if private:
                 send(uid, str(exc))
             elif command == '/bstadmin' and bst.can_manage(uid, str(chat.get('id'))):
-                send_telegram_interactive_message(str(chat.get('id')), str(exc), message_thread_id=message.get('message_thread_id'))
+                send_telegram_interactive_message(str(chat.get('id')), str(exc),
+                                                  message_thread_id=message.get('message_thread_id'),
+                                                  continuation={'kind': 'plain'})
         return True
     if not private or command:
         return False
@@ -407,15 +423,18 @@ def handle_callback(query):
                 sent = send_telegram_interactive_message(topic.chat_id,
                     f'{topic.name}: vendor listings only. Apply and wait for approval before posting. Approval lasts until revoked.\n'
                     + '\n'.join(enabled), message_thread_id=topic.thread_id,
-                    reply_markup={'inline_keyboard': [[{'text': 'Apply to Sell / My Application', 'url': link}]]})
+                    reply_markup={'inline_keyboard': [[{'text': 'Apply to Sell / My Application', 'url': link}]]},
+                    continuation={'kind': 'bst_onboarding', 'topic': topic.id, 'chat': str(topic.chat_id),
+                                  'thread': topic.thread_id, 'user': str(uid), 'pin': action == 'pin'},
+                    report_deferral=True)
                 if not sent:
                     raise bst.BSTError('Unable to post the onboarding card. Check bot permissions.')
-                if action == 'pin':
-                    ok, _ = _telegram_api_post('pinChatMessage', {'chat_id': topic.chat_id, 'message_id': int(sent), 'disable_notification': True})
-                    if not ok:
-                        return 'Card posted, but pinning failed. Check the bot’s Pin Messages permission.'
-                bst.event(topic, 'onboarding', uid=uid, details={'message_id': sent, 'pinned': action == 'pin'})
+                from .telegram_response_workflows import record_onboarding
+                from .telegram_responses import enqueue_response
+                recorded = record_onboarding(topic, sent, str(uid), action == 'pin', enqueue_response)
                 db.session.commit()
+                if action == 'pin':
+                    return 'Card posted. Pinning queued.' if recorded else 'Card posted, but pinning could not be queued.'
         else:
             raise bst.BSTError('Unknown BST action.')
         return 'Updated.'

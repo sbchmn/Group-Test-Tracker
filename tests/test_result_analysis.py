@@ -11,6 +11,7 @@ from openpyxl import load_workbook
 from pypdf import PdfWriter
 
 from app import create_app, db
+from app.telegram_client import DeliveryOutcome
 from app.models import (
     GroupTest, NotificationConfig, Participation, PublicResult, ResultAnalysisRun, Tag, User,
 )
@@ -406,7 +407,7 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertIn('Analysis metadata:', result.summary)
 
     @patch('app.telegram_result_review.edit_telegram_message', return_value=True)
-    @patch('app.telegram_result_review.delete_telegram_message', return_value=True)
+    @patch('app.telegram_result_review.delete_telegram_message_outcome', return_value=DeliveryOutcome(True, 'delivered'))
     @patch('app.telegram_result_review.send_telegram_interactive_message')
     def test_telegram_public_result_review_names_edits_and_publishes_in_thread(
             self, send_message, delete_message, edit_message):

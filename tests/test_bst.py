@@ -7,15 +7,17 @@ from unittest.mock import patch
 from PIL import Image
 
 from app import create_app, db
-from app.models import (BSTTopic, BSTVendor, BSTEvent, BSTNotice, BSTMessage, User, NotificationConfig,
+from app.models import (BSTTopic, BSTVendor, BSTEvent, BSTNotice, BSTMessage, User, NotificationConfig, TelegramDelivery,
                         GroupTest, Participation, ResultAnalysisRun)
 from app import bst_service as bst
 from app.bst_moderation import moderate, maintain_messages
+from app.telegram_client import DeliveryOutcome
 from tests.telegram_fixtures import TelegramWorkflowClient
 
 
 DATA = {'vendor_name': 'Vendor One', 'email': 'vendor@example.com', 'guarantees': 'Replacement for damaged goods.',
         'dispute_contact': '@vendor_support', 'dispute_process': 'Contact support within 14 days.'}
+DELETED = DeliveryOutcome(True, 'delivered')
 
 
 class BSTTests(unittest.TestCase):
@@ -39,7 +41,7 @@ class BSTTests(unittest.TestCase):
         self.next_id = 500
         self.group_admins = {'7'}
 
-        def api(method, payload, *, personal=False):
+        def api(method, payload, *, personal=False, require_private_interaction=False):
             self.calls.append((method, payload))
             if method == 'getMe':
                 return True, {'result': {'id': 900, 'username': 'OurBot'}}
@@ -59,7 +61,7 @@ class BSTTests(unittest.TestCase):
                         patch('app.notifications._telegram_api_post', side_effect=api),
                         patch('app.bst_service.send_notification_message', return_value=True),
                         patch('app.bst_service.send_mailjet_message', return_value=True),
-                        patch('app.bst_moderation.delete_telegram_message', return_value=True)]
+                        patch('app.bst_moderation.delete_telegram_message_outcome', return_value=DELETED)]
         for item in self.patches:
             item.start()
 
@@ -117,6 +119,31 @@ class BSTTests(unittest.TestCase):
         self.callback(f'submit:{vendor.id}:{vendor.version}')
         self.assertEqual(vendor.status, 'pending')
         self.assertEqual(BSTNotice.query.filter_by(recipient=f'gtm:{self.admin.id}').count(), 1)
+
+    def test_deferred_onboarding_pins_only_the_confirmed_card(self):
+        from app.telegram_responses import process_next_response
+
+        db.session.add(NotificationConfig(key='telegram_bot_token', value='900:fixture'))
+        db.session.commit()
+        with patch('app.notifications._telegram_api_post', side_effect=[
+                (False, {'error': 'flood_control', 'retry_after': 10}), (True, {'result': True}),
+        ]):
+            self.callback(f'pin:{self.topic.id}', uid=99)
+        job = TelegramDelivery.query.filter_by(provider='response', state='pending').one()
+        self.assertEqual(BSTEvent.query.filter_by(action='onboarding').count(), 0)
+        job.available_at = datetime.utcnow()
+        db.session.commit()
+        with patch('app.notifications._telegram_api_post', side_effect=[
+                (True, {'result': {'message_id': 740, 'chat': {'id': -1001}}}),
+                (True, {'result': True}),
+        ]) as api:
+            self.assertTrue(process_next_response())
+            event = BSTEvent.query.filter_by(action='onboarding').one()
+            self.assertEqual(event.details, {'message_id': '740', 'pinned': False})
+            self.assertTrue(process_next_response())
+            self.assertEqual(event.details, {'message_id': '740', 'pinned': True})
+        self.assertEqual([call.args[0] for call in api.call_args_list], ['sendMessage', 'pinChatMessage'])
+        self.assertEqual(api.call_args.args[1]['message_id'], 740)
 
     def test_reopening_link_resumes_draft_and_does_not_duplicate_pending(self):
         self.dm('/start bst_code')
@@ -259,7 +286,7 @@ class BSTTests(unittest.TestCase):
         self.assertTrue(BSTNotice.query.one().complete)
 
     def test_every_unapproved_sender_is_removed_in_exact_topic_only(self):
-        with patch('app.bst_moderation.delete_telegram_message', return_value=True) as delete:
+        with patch('app.bst_moderation.delete_telegram_message_outcome', return_value=DELETED) as delete:
             self.assertTrue(moderate(self.listing(uid=7)))
             delete.assert_called_once_with('-1001', 100)
             self.assertFalse(moderate(self.listing(message_thread_id=8)))
@@ -268,7 +295,7 @@ class BSTTests(unittest.TestCase):
 
     def test_approved_vendor_posts_compliant_content_without_account_link(self):
         self.vendor(approved=True)
-        with patch('app.bst_moderation.delete_telegram_message') as delete:
+        with patch('app.bst_moderation.delete_telegram_message_outcome') as delete:
             self.assertTrue(moderate(self.listing()))
             moderate(self.listing(text=None, photo=[{'file_id': 'photo'}], caption='A listing'))
         delete.assert_not_called()
@@ -284,7 +311,7 @@ class BSTTests(unittest.TestCase):
             with self.subTest(message=message, override=override):
                 self.topic.options = {key: default for key, (_, default) in bst.OPTIONS.items()} | override
                 db.session.commit()
-                with patch('app.bst_moderation.delete_telegram_message', return_value=True) as delete:
+                with patch('app.bst_moderation.delete_telegram_message_outcome', return_value=DELETED) as delete:
                     moderate(self.listing(**message))
                     self.assertTrue(delete.called)
 
@@ -296,7 +323,7 @@ class BSTTests(unittest.TestCase):
         Image.new('RGB', (2, 2)).save(image, format='PNG')
         for raw, allowed in [(image.getvalue(), True), (b'not an image', False)]:
             with patch('app.bst_moderation.download_telegram_photo', return_value=io.BytesIO(raw)), \
-                    patch('app.bst_moderation.delete_telegram_message', return_value=True) as delete:
+                    patch('app.bst_moderation.delete_telegram_message_outcome', return_value=DELETED) as delete:
                 moderate(self.listing(text=None, document={'file_id': 'doc', 'mime_type': 'image/png'}))
                 self.assertEqual(delete.called, not allowed)
 
@@ -315,20 +342,21 @@ class BSTTests(unittest.TestCase):
         db.session.commit()
         maintain_messages()
         self.assertEqual(BSTMessage.query.filter_by(action='delete').count(), 2)
-        with patch('app.bst_moderation.delete_telegram_message', return_value=True) as delete:
+        with patch('app.bst_moderation.delete_telegram_message_outcome', return_value=DELETED) as delete:
             maintain_messages()
         self.assertEqual(delete.call_count, 2)
 
     def test_edited_message_is_moderated_without_replaying_commands(self):
         self.vendor(approved=True)
-        with patch('app.bst_moderation.delete_telegram_message', return_value=True) as delete, \
+        with patch('app.bst_moderation.delete_telegram_message_outcome', return_value=DELETED) as delete, \
                 patch('app.routes._submit_telegram_coa') as submit:
             self.post(self.listing(text='/submitcoa https://example.com/coa.pdf'), edited=True)
         delete.assert_called_once()
         submit.assert_not_called()
 
     def test_failed_deletion_retries_without_falsely_sending_removal_notice(self):
-        with patch('app.bst_moderation.delete_telegram_message', return_value=False):
+        with patch('app.bst_moderation.delete_telegram_message_outcome',
+                   return_value=DeliveryOutcome(False, 'provider_rejected')):
             moderate(self.listing())
         self.assertEqual(BSTMessage.query.filter_by(action='delete').count(), 1)
         self.assertEqual(BSTEvent.query.filter_by(action='reminder').count(), 0)
@@ -485,7 +513,7 @@ class BSTTests(unittest.TestCase):
 
     def test_anonymous_posts_are_not_attributed_to_an_approved_admin(self):
         self.vendor(uid='7', approved=True)
-        with patch('app.bst_moderation.delete_telegram_message', return_value=True) as delete:
+        with patch('app.bst_moderation.delete_telegram_message_outcome', return_value=DELETED) as delete:
             moderate(self.listing(uid=7, sender_chat={'id': -1001}))
         delete.assert_called_once()
 
@@ -520,6 +548,42 @@ class BSTTests(unittest.TestCase):
                 bst.deliver_notices()
         self.assertTrue(row.complete)
         self.assertEqual(row.attempts, 5)
+
+    def test_vendor_notice_respects_flood_pause_and_stops_on_permanent_failure(self):
+        notice_event = bst.event(self.topic, 'decision')
+        row = BSTNotice(event_id=notice_event.id, recipient='tg:42', subject='Decision', body='Approved')
+        db.session.add(row)
+        db.session.commit()
+        with patch('app.bst_service._telegram_api_post', side_effect=[
+            (False, {'error': 'flood_control', 'retry_after': 600}),
+            (False, {'error': 'destination_blocked'}),
+        ]) as api:
+            bst.deliver_notices()
+            self.assertFalse(row.complete)
+            self.assertEqual(row.attempts, 0)
+            self.assertGreater(row.next_attempt_at, datetime.utcnow() + timedelta(seconds=590))
+            self.assertEqual(row.delivery_error, 'flood_control')
+            bst.deliver_notices()
+            api.assert_called_once()
+            row.next_attempt_at = datetime.utcnow()
+            db.session.commit()
+            bst.deliver_notices()
+            self.assertTrue(row.complete)
+            self.assertEqual(row.attempts, 1)
+            self.assertEqual(row.delivery_error, 'destination_blocked')
+            self.assertTrue(api.call_args.kwargs['personal'])
+            self.assertTrue(api.call_args.kwargs['require_private_interaction'])
+
+    def test_interrupted_vendor_notice_is_not_replayed(self):
+        row = BSTNotice(event_id=bst.event(self.topic, 'decision').id, recipient='tg:42',
+                        subject='Decision', body='Approved', started_at=datetime.utcnow() - timedelta(minutes=11))
+        db.session.add(row)
+        db.session.commit()
+        with patch('app.bst_service._telegram_api_post') as api:
+            bst.deliver_notices()
+        api.assert_not_called()
+        self.assertTrue(row.complete)
+        self.assertEqual(row.delivery_error, 'worker_interrupted')
 
     def test_linked_group_admin_receives_configured_channel_without_gtm_admin_promotion(self):
         group_admin = User(username='group-admin', email='group-admin@example.com', password_hash='unused',

@@ -1742,7 +1742,7 @@ class SecurityTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 200)
-        mock_download.assert_called_once_with("anim-file-id")
+        mock_download.assert_called_once_with("anim-file-id", report_unavailable=True)
         mock_upload.assert_called_once()
         self.assertIn("Command response updated", mock_send.call_args.args[1])
         with self.app.app_context():
@@ -2515,6 +2515,39 @@ class SecurityTests(unittest.TestCase):
 
         self.assertEqual(register_response.status_code, 404)
         self.assertEqual(unregister_response.status_code, 404)
+
+    def test_telegram_health_reports_aggregate_counts_without_remote_webhook_url(self):
+        from app.telegram_health import heartbeat, measure
+        from app.telegram_ownership import SETTING
+
+        token = "123456:fixture-secret"
+        owner = "https://example.test/telegram/webhook?owner=fixture-marker"
+        with self.app.app_context():
+            db.create_all()
+            admin = User(username="admin", email="admin@example.com", is_admin=True)
+            admin.set_password("secret")
+            db.session.add_all([admin, NotificationConfig(key="telegram_bot_token", value=token),
+                                NotificationConfig(key=SETTING, value=owner)])
+            db.session.commit()
+            heartbeat(token, "poll_inbox")
+            measure(token, "duplicate")
+            measure(token, "webhook", elapsed=0.125)
+        path = "/admin/telegram-config/webhook/status"
+        self.assertNotEqual(self.client.post(path).status_code, 200)
+        self.client.post("/login", data={"username": "admin", "password": "secret"}, follow_redirects=True)
+        with patch("app.notifications._telegram_api_post", side_effect=[
+                (True, {"result": {"id": 123456}}),
+                (True, {"result": {"url": owner, "pending_update_count": 3}}),
+        ]) as api:
+            response = self.client.post(path, follow_redirects=True)
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["getMe", "getWebhookInfo"])
+        self.assertEqual(response.status_code, 200)
+        body = response.get_data(as_text=True)
+        self.assertIn("Telegram Health", body)
+        self.assertIn("Duplicate updates suppressed</dt><dd class=\"mb-1\">1", body)
+        self.assertIn("125.0 ms", body)
+        self.assertNotIn(token, body)
+        self.assertNotIn("fixture-marker", body)
 
     def test_notification_config_preserves_telegram_token_when_masked_value_submitted(self):
         from app.routes import mask_secret

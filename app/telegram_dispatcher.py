@@ -7,15 +7,15 @@ from typing import Literal
 from aiogram import Dispatcher, Router
 from aiogram.filters import Command
 from aiogram.filters.command import CommandObject
-from aiogram.types import CallbackQuery, Message, Update
+from aiogram.types import CallbackQuery, ChatMemberUpdated, Message, Update
 
 from .telegram_client import TelegramFailure, _Runtime, _process_runtime
 
 
 @dataclass(frozen=True)
 class WebhookDispatch:
-    kind: Literal['message', 'edited', 'callback']
-    event: Message | CallbackQuery
+    kind: Literal['message', 'edited', 'callback', 'membership']
+    event: Message | CallbackQuery | ChatMemberUpdated
     command: str = ''
     args: str = ''
     addressed_elsewhere: bool = False
@@ -50,6 +50,11 @@ async def _edited(event: Message):
 @_router.callback_query()
 async def _callback(event: CallbackQuery):
     return WebhookDispatch('callback', event)
+
+
+@_router.my_chat_member()
+async def _membership(event: ChatMemberUpdated):
+    return WebhookDispatch('membership', event)
 
 
 _dispatcher = Dispatcher(disable_fsm=True)

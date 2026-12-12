@@ -5,7 +5,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from app import create_app, db
-from app.models import NotificationConfig, PublicResult, ResultAnalysisRun, TelegramInteraction, User
+from app.models import NotificationConfig, PublicResult, ResultAnalysisRun, TelegramDelivery, TelegramInteraction, User
+from app.telegram_client import DeliveryOutcome
 from app.telegram_interactions import cleanup_due_interactions
 from tests.telegram_fixtures import TelegramWorkflowClient, telegram_update
 
@@ -19,7 +20,7 @@ class TelegramInteractionTests(unittest.TestCase):
         db.create_all()
         db.session.add(User(username='submitter', email='submitter@example.test', password_hash='unused',
                             telegram_user_id='42', telegram_chat_id='42'))
-        self.config(telegram_webhook_secret='secret', telegram_bot_username='OurBot',
+        self.config(telegram_webhook_secret='secret', telegram_bot_username='OurBot', telegram_bot_token='900:fixture',
                     builtin_submitcoa_enabled='true', builtin_submitcoa_allow_non_private='true',
                     builtin_submitcoa_allowed_chat_ids='-1001', builtin_submitcoa_allowed_thread_ids='7',
                     builtin_submitcoa_watch_chat_ids='-1001', builtin_submitcoa_watch_thread_ids='7',
@@ -29,7 +30,7 @@ class TelegramInteractionTests(unittest.TestCase):
         self.api_calls = []
         self.next_id = 100
 
-        def api(method, payload, *, personal=False):
+        def api(method, payload, **_):
             self.api_calls.append((method, payload))
             self.next_id += 1
             if method == 'sendMessage':
@@ -275,14 +276,16 @@ class TelegramInteractionTests(unittest.TestCase):
         self.assertEqual(cleanup_due_interactions(), 0)
         row.expires_at = datetime.utcnow() - timedelta(seconds=1)
         db.session.commit()
-        with patch('app.telegram_interactions.delete_telegram_message', side_effect=[True, False]) as delete:
+        with patch('app.telegram_interactions.delete_telegram_message_outcome', side_effect=[
+                DeliveryOutcome(True, 'delivered'), DeliveryOutcome(False, 'provider_rejected')]) as delete:
             self.assertEqual(cleanup_due_interactions(), 1)
         self.assertEqual(delete.call_count, 2)
         self.assertTrue(row.menu_deleted)
         self.assertFalse(row.cleanup_complete)
         row.next_attempt_at = datetime.utcnow() - timedelta(seconds=1)
         db.session.commit()
-        with patch('app.telegram_interactions.delete_telegram_message', return_value=True) as delete:
+        with patch('app.telegram_interactions.delete_telegram_message_outcome',
+                   return_value=DeliveryOutcome(True, 'delivered')) as delete:
             self.assertEqual(cleanup_due_interactions(), 1)
         delete.assert_called_once_with('-1001', row.command_message_id)
         self.assertTrue(row.cleanup_complete)
@@ -377,6 +380,50 @@ class TelegramInteractionTests(unittest.TestCase):
         self.assertTrue(row.cleanup_complete)
         self.assertEqual(sum(method == 'deleteMessage' for method, _ in self.api_calls), 2)
 
+    def test_cleanup_honors_provider_pause_without_consuming_attempt(self):
+        self.message('/publicresults')
+        row = TelegramInteraction.query.one()
+        with patch('app.telegram_interactions.delete_telegram_ephemeral_message_outcome',
+                   return_value=DeliveryOutcome(False, 'flood_control', 600)) as delete:
+            self.callback(row)
+            cleanup_due_interactions()
+            delete.assert_called_once()
+        self.assertGreater(row.next_attempt_at, datetime.utcnow() + timedelta(seconds=590))
+        self.assertEqual(row.cleanup_attempts, 0)
+        self.assertFalse(row.cleanup_complete)
+        self.assertFalse(any(method == 'deleteMessage' for method, _ in self.api_calls))
+
+    def test_menu_edits_do_not_overtake_deferred_edits_and_expire_with_menu(self):
+        from app.notifications import edit_telegram_ephemeral_message
+        from app.telegram_responses import inbound_response, process_next_response
+
+        self.message('/publicresults')
+        row = TelegramInteraction.query.one()
+        context = inbound_response.set(True)
+        try:
+            for text in ('first page', 'second page', 'expired page'):
+                self.assertTrue(edit_telegram_ephemeral_message(
+                    row.chat_id, row.telegram_user_id, row.bot_message_id, text, interaction=row,
+                ))
+        finally:
+            inbound_response.reset(context)
+        db.session.commit()
+        with patch('app.notifications._telegram_api_post', return_value=(
+                False, {'error': 'flood_control', 'retry_after': 120})) as api:
+            self.assertTrue(process_next_response())
+            self.assertFalse(process_next_response())
+            api.assert_called_once()
+        first = TelegramDelivery.query.filter_by(provider='response', state='pending').order_by(TelegramDelivery.id).first()
+        first.available_at = datetime.utcnow()
+        db.session.commit()
+        self.assertTrue(process_next_response())
+        self.assertTrue(process_next_response())
+        row.closed_at = datetime.utcnow()
+        db.session.commit()
+        self.assertTrue(process_next_response())
+        edits = [payload['text'] for method, payload in self.api_calls if method == 'editEphemeralMessageText']
+        self.assertEqual(edits, ['first page', 'second page'])
+
     def test_ephemeral_command_is_replied_to_and_deleted_as_ephemeral(self):
         self.message('/publicresults', ephemeral_message_id=999, message_id=0)
         row = TelegramInteraction.query.one()
@@ -402,8 +449,9 @@ class TelegramInteractionTests(unittest.TestCase):
         row = TelegramInteraction.query.one()
         row.expires_at = datetime.utcnow() - timedelta(seconds=1)
         db.session.commit()
-        with patch('app.telegram_interactions.delete_telegram_message', return_value=False), \
-                patch('app.telegram_interactions.delete_telegram_ephemeral_message', return_value=False):
+        refused = DeliveryOutcome(False, 'provider_rejected')
+        with patch('app.telegram_interactions.delete_telegram_message_outcome', return_value=refused), \
+                patch('app.telegram_interactions.delete_telegram_ephemeral_message_outcome', return_value=refused):
             for _ in range(5):
                 row.next_attempt_at = None
                 db.session.commit()

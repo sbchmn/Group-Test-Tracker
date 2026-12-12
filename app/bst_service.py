@@ -18,9 +18,10 @@ from . import db
 from .models import BSTTopic, BSTVendor, BSTEvent, BSTNotice, BSTConversation, User
 from .notifications import (
     _telegram_api_post, _get_config, append_notification_log,
-    send_telegram_chat_message, send_notification_message, send_mailjet_message,
+    send_notification_message, send_mailjet_message, telegram_private_destination,
 )
 from .service_urls import public_url
+from .telegram_client import DeliveryOutcome
 
 FIELDS = {
     'vendor_name': 'Vendor name', 'email': 'Email', 'guarantees': 'Vendor guarantees',
@@ -374,40 +375,76 @@ def conversation(uid, state=None):
 
 def deliver_notices():
     now = datetime.utcnow()
-    rows = BSTNotice.query.filter(BSTNotice.complete.is_(False), BSTNotice.next_attempt_at <= now).order_by(BSTNotice.id).limit(30).all()
+    BSTNotice.query.filter(
+        BSTNotice.complete.is_(False), BSTNotice.started_at.isnot(None), BSTNotice.next_attempt_at <= now,
+    ).update({'complete': True, 'delivery_error': 'worker_interrupted'}, synchronize_session=False)
+    db.session.commit()
+    rows = BSTNotice.query.filter(
+        BSTNotice.complete.is_(False), BSTNotice.started_at.is_(None), BSTNotice.next_attempt_at <= now,
+    ).order_by(BSTNotice.id).limit(30).all()
     for row in rows:
         claimed = db.session.execute(update(BSTNotice).where(BSTNotice.id == row.id, BSTNotice.complete.is_(False),
-            BSTNotice.next_attempt_at <= now).values(next_attempt_at=now + timedelta(minutes=2), attempts=BSTNotice.attempts + 1))
+            BSTNotice.started_at.is_(None), BSTNotice.next_attempt_at <= now).values(
+                started_at=datetime.utcnow(), next_attempt_at=datetime.utcnow() + timedelta(minutes=10)))
         db.session.commit()
         if not claimed.rowcount:
             continue
         db.session.refresh(row)
+        result = DeliveryOutcome(False, 'provider_rejected')
         try:
             kind, recipient = row.recipient.split(':', 1)
-            if kind == 'gtm':
+            source_event = db.session.get(BSTEvent, row.event_id)
+            if not source_event or source_event.created_at < now - timedelta(days=1):
+                result = DeliveryOutcome(False, 'expired')
+            elif kind == 'gtm':
                 admin = db.session.get(User, int(recipient))
-                source_event = db.session.get(BSTEvent, row.event_id)
-                topic = db.session.get(BSTTopic, source_event.topic_id) if source_event else None
-                if not admin or not admin.is_active or not admin.telegram_user_id or not topic or not can_manage(admin.telegram_user_id, topic.chat_id):
-                    row.complete = True
-                    db.session.commit()
-                    continue
-                # Existing email renderer accepts HTML; escape all applicant input.
-                email_body = html.escape(row.body).replace('\n', '<br>')
-                sent = send_notification_message(admin, admin.notification_channel or 'email', row.subject,
-                                                 row.body, email_body=email_body)
+                topic = db.session.get(BSTTopic, source_event.topic_id)
+                if not admin or not admin.is_active or not admin.telegram_user_id or not topic:
+                    result = DeliveryOutcome(False, 'recipient_not_authorized')
+                else:
+                    allowed = bool(admin.is_admin)
+                    if not allowed:
+                        ok, response = _telegram_api_post('getChatMember', {
+                            'chat_id': topic.chat_id, 'user_id': int(admin.telegram_user_id),
+                        })
+                        result = DeliveryOutcome.from_response(ok, response)
+                        if ok:
+                            allowed = (response.get('result') or {}).get('status') in {'creator', 'administrator'}
+                            if not allowed:
+                                result = DeliveryOutcome(False, 'recipient_not_authorized')
+                        elif result.uncertain:
+                            result = DeliveryOutcome(False, 'busy')
+                    if allowed:
+                        email_body = html.escape(row.body).replace('\n', '<br>')
+                        channel = admin.notification_channel or 'email'
+                        if channel == 'telegram':
+                            chat_id = telegram_private_destination(admin)
+                            result = (DeliveryOutcome.from_response(*_telegram_api_post(
+                                'sendMessage', {'chat_id': chat_id, 'text': row.body}, personal=True,
+                            )) if chat_id else DeliveryOutcome(False, 'destination_not_started'))
+                            if not (result.delivered or result.deferred or result.uncertain):
+                                sent = send_notification_message(admin, 'email', row.subject, row.body, email_body=email_body)
+                                result = DeliveryOutcome(sent, 'email_fallback' if sent else 'provider_rejected')
+                        else:
+                            sent = send_notification_message(admin, channel, row.subject, row.body, email_body=email_body)
+                            result = DeliveryOutcome(sent, 'delivered' if sent else 'provider_rejected')
+            elif kind == 'tg' and recipient.isascii() and recipient.isdigit() and int(recipient) > 0:
+                result = DeliveryOutcome.from_response(*_telegram_api_post(
+                    'sendMessage', {'chat_id': recipient, 'text': row.body}, personal=True, require_private_interaction=True,
+                ))
             else:
-                sent = send_telegram_chat_message(recipient, row.body)
-            row.complete = bool(sent) or row.attempts >= 5
-            if not sent and row.complete:
-                append_notification_log(f'bst: notification abandoned notice={row.id}; applicant/admin can use /bst or /bstadmin')
-            row.next_attempt_at = now + timedelta(seconds=60)
-            db.session.commit()
+                result = DeliveryOutcome(False, 'recipient_not_authorized')
         except Exception:
             db.session.rollback()
             current_app.logger.exception('BST notification delivery failed notice=%s', row.id)
-            row.complete = row.attempts >= 5
-            row.next_attempt_at = now + timedelta(seconds=60)
-            db.session.commit()
+        if not result.deferred:
+            row.attempts += 1
+        row.complete = not result.deferred and (result.code != 'provider_rejected' or row.attempts >= 5)
+        row.started_at = None
+        row.delivery_error = None if result.delivered else result.code
+        if not result.delivered and row.complete:
+            append_notification_log(f'bst: notification ended notice={row.id} category={result.code}')
+        row.next_attempt_at = datetime.utcnow() + timedelta(seconds=max(1, result.retry_after or 60))
+        db.session.commit()
     BSTConversation.query.filter(BSTConversation.expires_at < now).delete(synchronize_session=False)
     db.session.commit()

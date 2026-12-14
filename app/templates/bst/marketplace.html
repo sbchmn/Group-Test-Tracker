@@ -1,0 +1,42 @@
+{% extends 'base.html' %}
+{% block title %}Marketplace{% endblock %}
+{% block content %}
+<h3 class="text-break">Marketplace: {{ topic.name }}</h3>
+<div class="d-flex flex-wrap gap-2 my-3" aria-label="Marketplace views">
+  {% if topic.group.show_directory %}
+    <a class="btn btn-outline-primary" href="{{ url_for('bst.marketplace', code=topic.code, view='directory') }}">Seller directory</a>
+    <a class="btn btn-outline-primary" href="{{ url_for('bst.marketplace', code=topic.code, view='newest') }}">Newest sellers</a>
+  {% endif %}
+  {% if topic.group.show_leaderboard %}
+    <a class="btn btn-outline-primary" href="{{ url_for('bst.marketplace', code=topic.code, view='leaderboard') }}">Reputation leaderboard</a>
+  {% endif %}
+  {% if telegram_url %}<a class="btn btn-outline-secondary" href="{{ telegram_url }}">Open in Telegram</a>{% endif %}
+</div>
+{% if view != 'leaderboard' %}
+<form class="mb-3" method="GET">
+  <input type="hidden" name="view" value="{{ view }}">
+  <label class="form-label" for="seller-search">Search by seller name</label>
+  <div class="input-group">
+    <input class="form-control" id="seller-search" name="q" value="{{ search }}" maxlength="80">
+    <button class="btn btn-primary" type="submit">Search</button>
+  </div>
+</form>
+{% endif %}
+{% if entries %}
+<ul class="list-group mb-3">
+  {% for id, name, rank, count in entries %}
+    <li class="list-group-item text-break">
+      {% if view == 'leaderboard' %}{{ (page - 1) * 8 + loop.index }}. {% endif %}
+      <a href="{{ url_for('bst.seller_profile', code=topic.code, vendor_id=id) }}">{{ name }}</a>
+      <div class="text-muted">{{ rank }} · {{ count }} active vouches</div>
+    </li>
+  {% endfor %}
+</ul>
+{% else %}<p>No sellers match this view.</p>{% endif %}
+{% if page > 1 or has_next %}
+<nav class="d-flex flex-wrap gap-2" aria-label="Seller pages">
+  {% if page > 1 %}<a class="btn btn-outline-secondary" href="{{ url_for('bst.marketplace', code=topic.code, view=view, q=search, page=page-1) }}">Previous</a>{% endif %}
+  {% if has_next %}<a class="btn btn-outline-secondary" href="{{ url_for('bst.marketplace', code=topic.code, view=view, q=search, page=page+1) }}">Next</a>{% endif %}
+</nav>
+{% endif %}
+{% endblock %}

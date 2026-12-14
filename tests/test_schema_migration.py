@@ -216,6 +216,45 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertEqual({event.details['legacy_vendor']['status'] for event in events
                               if event.action == 'migration_snapshot'}, {'approved', 'revoked'})
 
+    def test_bst_conformance_upgrade_preserves_existing_suspension_grant_and_notice(self):
+        from datetime import datetime, timedelta
+        from sqlalchemy import MetaData, Table
+        from app.models import BSTGroupDelegate, BSTNotice, BSTSuspension, BSTVendor
+
+        migration_dir = str(Path(__file__).resolve().parent.parent / 'migrations')
+        now = datetime.utcnow().replace(microsecond=0)
+        with self.app.app_context():
+            upgrade(directory=migration_dir, revision='8bc2d49e1f30')
+            with db.engine.begin() as conn:
+                metadata = MetaData()
+                groups = Table('bst_groups', metadata, autoload_with=conn)
+                topics = Table('bst_topics', metadata, autoload_with=conn)
+                sellers = Table('bst_vendors', metadata, autoload_with=conn)
+                events = Table('bst_events', metadata, autoload_with=conn)
+                notices = Table('bst_notices', metadata, autoload_with=conn)
+                delegates = Table('bst_group_delegates', metadata, autoload_with=conn)
+                gid = conn.execute(groups.insert().values(chat_id='-10042')).inserted_primary_key[0]
+                tid = conn.execute(topics.insert().values(group_id=gid, chat_id='-10042', thread_id=7, name='Test',
+                                                        code='legacy-posting', enabled=True, options={}, version=1)).inserted_primary_key[0]
+                sid = conn.execute(sellers.insert().values(
+                    group_id=gid, topic_id=tid, telegram_user_id='42', status='approved', is_approved=True,
+                    draft={}, approved={'vendor_name': 'Vendor'}, verification={}, created_at=now, version=1,
+                    suspended=True, suspended_until=now + timedelta(days=1), tag_applied='Suspended',
+                )).inserted_primary_key[0]
+                conn.execute(events.insert().values(topic_id=tid, vendor_id=sid, action='approve', details={}, created_at=now))
+                eid = conn.execute(events.insert().values(topic_id=tid, vendor_id=sid, action='suspend',
+                    details={'reason': 'Existing restriction'}, created_at=now)).inserted_primary_key[0]
+                conn.execute(notices.insert().values(event_id=eid, recipient='tg:42', subject='Legacy', body='Body',
+                                                    attempts=1, complete=False, next_attempt_at=now))
+                conn.execute(delegates.insert().values(group_id=gid, telegram_user_id='43', permissions=['sellers']))
+            upgrade(directory=migration_dir)
+            seller = db.session.get(BSTVendor, sid)
+            self.assertEqual(seller.approved_at, now)
+            self.assertEqual(seller.tag_confirmed, 'Suspended')
+            self.assertEqual(BSTSuspension.query.one().ends_at, now + timedelta(days=1))
+            self.assertEqual(BSTNotice.query.one().attempts, 1)
+            self.assertEqual(db.session.get(BSTGroupDelegate, (gid, '43')).permissions, ['sellers'])
+
     def test_alembic_upgrade_adds_payment_review_fields(self):
         migration_dir = Path(__file__).resolve().parent.parent / 'migrations'
         with self.app.app_context():

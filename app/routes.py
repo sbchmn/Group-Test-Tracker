@@ -72,7 +72,7 @@ from .system_accounts import is_reserved_identity
 from .links import safe_http_url, validate_http_link
 from .service_urls import public_url, public_base_url
 from .password_reset import RESET_BOUND_FIELDS, read_reset_token, reset_link, reset_token_matches
-from .telegram_client import TelegramFailure, TelegramFileReadDeferred
+from .telegram_client import TelegramFailure, TelegramFileReadDeferred, telegram_wire_dict
 from .telegram_dispatcher import HANDLED_UPDATES
 from .telegram_queue import bot_identity, enqueue_update, queue_guard
 from .saas import (
@@ -2128,8 +2128,11 @@ TELEGRAM_RESERVED_COMMANDS = {
     '/submitcoa',
     '/bst',
     '/bstadmin',
+    '/bstsetup',
     '/vouch',
     '/report',
+    '/reports',
+    '/cooldown',
 }
 
 TELEGRAM_RESERVED_PREFIXES = (
@@ -2873,7 +2876,7 @@ def telegram_webhook():
 
 
 def _handle_telegram_update(dispatched, config_map):
-    event = dispatched.event.model_dump(mode='json', by_alias=True, exclude_none=True)
+    event = telegram_wire_dict(dispatched.event)
     from .telegram_limits import observe_chat
     from .telegram_responses import inbound_received
     token = str(config_map.get('telegram_bot_token') or '').strip()
@@ -2904,6 +2907,10 @@ def _handle_telegram_update(dispatched, config_map):
                 migrate_configured_chat(old_chat, new_chat)
                 return jsonify({'ok': True})
     if dispatched.kind == 'membership':
+        return jsonify({'ok': True})
+    if dispatched.kind == 'group_member':
+        from .bst_reputation import observe_member
+        observe_member(event)
         return jsonify({'ok': True})
     if dispatched.kind == 'edited':
         from .bst_moderation import moderate

@@ -16,7 +16,7 @@ from werkzeug.serving import make_server, WSGIRequestHandler
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from app import create_app, db
-from app.models import BSTGroup, BSTTopic, BSTVendor, GroupTest, Participation, ResultAnalysisRun, User
+from app.models import BSTGroup, BSTTopic, BSTVendor, GroupTest, NotificationConfig, Participation, ResultAnalysisRun, User
 from app import bst_service as bst
 
 
@@ -27,11 +27,18 @@ artifacts.mkdir(parents=True, exist_ok=True)
 app = create_app({'TESTING': True, 'WTF_CSRF_ENABLED': False, 'SECRET_KEY': 'browser-test-only',
                   'SQLALCHEMY_DATABASE_URI': 'sqlite:///' + str(folder / 'browser.db'),
                   'NOTIFICATION_LOG_PATH': str(folder / 'notifications.log')})
-bst._telegram_api_post = lambda method, payload: (True, {'result': {'id': 900, 'status': 'administrator', 'can_delete_messages': True}})
+def telegram(method, payload):
+    uid = payload.get('user_id', 900)
+    return True, {'result': {'id': uid, 'status': 'administrator', 'can_delete_messages': True,
+                             'user': {'id': uid, 'is_bot': uid == 900}}}
+
+
+bst._telegram_api_post = telegram
 bst.send_notification_message = lambda *args, **kwargs: True
 bst.send_mailjet_message = lambda *args, **kwargs: True
 with app.app_context():
     db.create_all()
+    db.session.add(NotificationConfig(key='telegram_bot_username', value='BSTBrowserTestBot'))
     admin = User(username='browser-admin', email='admin@example.com', is_admin=True, telegram_user_id='99')
     admin.set_password('secret')
     db.session.add(admin)
@@ -130,6 +137,7 @@ try:
         assert js('document.querySelector(' + json.dumps(selector) + ').value') == content, field + ' did not accept typing'
     js('document.querySelector("button[type=submit], form button").click()')
     wait('location.pathname.startsWith("/admin/bst/topics/") && !location.pathname.endsWith("new") && document.readyState === "complete"')
+    second_topic_path = js('location.pathname')
     assert js('document.querySelector("[name=name]").value') == 'Keyboard-created topic'
     assert js('!document.querySelector("[name=name]").readOnly && document.querySelector("[name=chat_id]").readOnly && document.querySelector("[name=thread_id]").readOnly')
     navigate(f'/admin/bst/topics/{topic_id}')
@@ -144,12 +152,35 @@ try:
     value('#pool-minutes', '60')
     value('#pool-allowance', '2')
     js('document.querySelector("#pool-name").form.submit()')
+    wait('document.querySelector("h3").textContent === "Review cooldown change"')
+    assert js('document.body.textContent.includes("Browser pool: 2 listings per 60 minutes")')
+    js('document.querySelector("input[name=expected]").form.submit()')
     wait('document.body.textContent.includes("Cooldown settings saved.")')
     assert js('document.querySelector("#cooldown-pool").selectedOptions[0].text.includes("Browser pool")')
+    pool_id = js('document.querySelector("#cooldown-pool").value')
+    navigate(second_topic_path)
+    value('#cooldown-pool', pool_id)
+    js('document.querySelector("#cooldown-pool").form.submit()')
+    wait('document.querySelector("h3").textContent === "Review cooldown change"')
+    assert js('document.body.textContent.includes("Locations under the proposed policy: Keyboard-created topic, Community BST Listings")')
+    js('document.querySelector("input[name=expected]").form.submit()')
+    wait('document.body.textContent.includes("Cooldown settings saved.")')
+    assert js('document.body.textContent.includes("Review saved settings before activation")')
+    js('document.querySelector("form[action$=\'/activate\']").requestSubmit()')
+    wait('document.body.textContent.includes("B/S/T moderation is active for this location.")')
+    navigate(f'/admin/bst/topics/{topic_id}')
     value('#delegate-id', '43')
-    js('document.querySelector("#delegate-sellers").click()')
+    js('document.querySelector("#delegate-role-moderator").click()')
     js('document.querySelector("#delegate-id").form.submit()')
     wait('document.body.textContent.includes("Group permissions saved.")')
+    questions = js('document.querySelector("#application-questions").value')
+    value('#application-questions', questions + '\nregion | optional | Service region')
+    js('document.querySelector("#application-questions").form.submit()')
+    wait('document.body.textContent.includes("Application questions saved.")')
+    assert 'Service region' in js('document.querySelector("#application-questions").value')
+    navigate(f'/admin/bst/topics/{topic_id}/health')
+    assert js('document.body.textContent.includes("Pending message deletions") && document.body.textContent.includes("Delete Messages verified") && document.body.textContent.includes("Manage Tags permission missing")')
+    navigate(f'/admin/bst/topics/{topic_id}')
     value('#reputation-levels', '0 | Starter | 🌱 | Starter\n2 | Regular | ⭐ | Regular')
     js('document.querySelector("#reputation-levels").form.submit()')
     wait('document.body.textContent.includes("Group reputation settings saved.")')
@@ -177,6 +208,7 @@ try:
     wait('location.pathname === "/admin/action-queue" && document.readyState === "complete"')
     assert js('!document.body.textContent.includes("BST Application")')
     navigate(f'/admin/bst/vendors/{vendor_id}')
+    assert js('document.querySelector("#strike-summary") && document.body.textContent.includes("Private reports")')
     assert js('document.body.textContent.includes("Please clarify your dispute process.")')
     navigate('/admin/bst/vendors/new')
     for field, content in {'topic_id': str(topic_id), 'telegram_user_id': '12345', 'vendor_name': 'Preapproved vendor',
@@ -186,9 +218,27 @@ try:
     js('document.querySelector("form").submit()')
     wait('location.pathname.startsWith("/admin/bst/vendors/") && !location.pathname.endsWith("new") && document.readyState === "complete"')
     assert js('document.body.textContent.includes("Posting: Approved")')
+    navigate(f'/admin/bst/topics/{topic_id}')
+    js('document.querySelector("#show-directory").click()')
+    js('document.querySelector("#show-directory").form.submit()')
+    wait('document.body.textContent.includes("Group marketplace visibility saved.")')
+    navigate('/bst/market/testcode')
+    value('#seller-search', 'Preapproved')
+    js('document.querySelector("#seller-search").form.submit()')
+    wait('Array.from(document.querySelectorAll("a")).some(link => link.textContent === "Preapproved vendor")')
+    js('Array.from(document.querySelectorAll("a")).find(link => link.textContent === "Preapproved vendor").click()')
+    wait('location.pathname.includes("/bst/market/testcode/sellers/") && document.readyState === "complete"')
+    assert js('document.body.textContent.includes("Approved seller") && document.body.textContent.includes("0 active vouches")')
+    assert js('!document.body.textContent.includes("preapproved@example.com")')
+    profile_path = js('location.pathname')
+    for width in [320, 390, 820, 1440]:
+        call('Emulation.setDeviceMetricsOverride', {'width': width, 'height': 1000, 'deviceScaleFactor': 1, 'mobile': width < 500})
+        for path in ('/bst/market/testcode', profile_path):
+            navigate(path)
+            assert js('document.documentElement.scrollWidth') <= width + 1, (path, width)
     assert not exceptions, exceptions
-    print('BST browser checks passed: topic creation, group approval mode, cooldown pool, delegation, '
-          '20 responsive views, mixed queue, change-request return, and admin preapproval.')
+    print('BST browser checks passed: setup settings, role grants, application definition, health, '
+          '28 responsive views, mixed queue, change-request return, admin preapproval, and member marketplace.')
     print('Screenshots: ' + str(artifacts))
 finally:
     if ws:

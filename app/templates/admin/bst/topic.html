@@ -5,12 +5,30 @@
 <form method="POST" class="card"><div class="card-body">{{ form.hidden_tag() }}
 {% for field in [form.name, form.chat_id, form.thread_id] %}<div class="mb-3">{{ field.label(class='form-label') }}{{ field(class='form-control', readonly=(topic is not none and field.name in ['chat_id','thread_id'])) }}{% for error in field.errors %}<div class="small text-danger">{{ error }}</div>{% endfor %}</div>{% endfor %}
 <div class="alert alert-info">Only approved vendors may post in this topic. This includes human admins posting listings. The bot must be a group admin with Delete Messages permission before enforcement can be enabled.</div>
+{% if topic and topic.enabled %}
 <div class="form-check mb-4">{{ form.enabled(class='form-check-input') }}{{ form.enabled.label(class='form-check-label fw-semibold') }}</div>
+{% else %}
+<p>Moderation is off until you review the saved settings and confirm activation.</p>
+{% endif %}
 <h5>Posting rules</h5><div class="row g-2 mb-4">{% for key in bst.OPTIONS if key != 'verify_email' %}<div class="col-md-6"><div class="form-check">{{ form[key](class='form-check-input') }}{{ form[key].label(class='form-check-label') }}</div></div>{% endfor %}</div>
 <h5>Email verification</h5><div class="form-check mb-2">{{ form.verify_email(class='form-check-input') }}{{ form.verify_email.label(class='form-check-label') }}</div><p class="small text-muted">Uses GTM's existing email service. Applicants enter the emailed code in the bot. Admin-created vendors must also verify before posting when this is enabled. Existing unverified approvals become ineligible to post until verified.</p>
-<button class="btn btn-primary">Save topic settings</button>
+<button class="btn btn-primary">{{ 'Save topic settings' if topic else 'Save draft location' }}</button>
 </div></form>
 {% if topic %}
+<p class="mt-4"><a href="{{ url_for('bst.integration_health', topic_id=topic.id) }}">Group integration health</a></p>
+{% if not topic.enabled %}
+<form class="card mt-4" method="POST" action="{{ url_for('bst.activate_topic', topic_id=topic.id) }}">
+  <div class="card-body">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="version" value="{{ topic.version }}">
+    <h5>Review saved settings before activation</h5>
+    <p>{{ topic.name }} · {{ 'Formal application' if topic.group.approval_mode == 'formal' else 'Direct approval' }}</p>
+    <p>Cooldown: {% if pool %}{{ pool.name }} · {{ pool.allowance }} per {{ pool.interval_minutes }} minutes{% else %}None{% endif %}</p>
+    <p>The bot will recheck Delete Messages permission before enforcement starts. Save any changes to the rules above first.</p>
+    <button class="btn btn-primary" type="submit">Confirm activation</button>
+  </div>
+</form>
+{% endif %}
 <form class="card mt-4" method="POST" action="{{ url_for('bst.approval_mode', topic_id=topic.id) }}">
   <div class="card-body">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -20,6 +38,22 @@
       <option value="simple" {{ 'selected' if topic.group.approval_mode == 'simple' }}>Direct administrator approval</option>
     </select>
     <button class="btn btn-primary">Save group approval mode</button>
+  </div>
+</form>
+<form class="card mt-4" method="POST" action="{{ url_for('bst.application_definition', topic_id=topic.id) }}">
+  <div class="card-body">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input type="hidden" name="revision" value="{{ topic.group.application_revision }}">
+    <h5>Group application definition</h5>
+    <label for="application-questions" class="form-label">Questions in key | required or optional | label format</label>
+    <textarea class="form-control mb-3" id="application-questions" name="questions" rows="6" required>{{ app_questions }}</textarea>
+    <label for="application-rules" class="form-label">Rules to acknowledge</label>
+    <textarea class="form-control mb-3" id="application-rules" name="rules" maxlength="1500">{{ app_config.rules }}</textarea>
+    <div class="form-check mb-3">
+      <input class="form-check-input" type="checkbox" id="application-verify-email" name="verify_application_email" value="1" {{ 'checked' if app_config.verify_email }}>
+      <label class="form-check-label" for="application-verify-email">Require verified email before application review</label>
+    </div>
+    <button class="btn btn-primary">Save application definition</button>
   </div>
 </form>
 <form class="card mt-4" method="POST" action="{{ url_for('bst.cooldown', topic_id=topic.id) }}">
@@ -44,7 +78,7 @@
       <div class="col-md-3"><label class="form-label" for="pool-minutes">Interval in minutes</label><input class="form-control" id="pool-minutes" name="minutes" type="number" min="1" max="43200"></div>
       <div class="col-md-3"><label class="form-label" for="pool-allowance">Listings per interval</label><input class="form-control" id="pool-allowance" name="allowance" type="number" min="1" max="100"></div>
     </div>
-    <button class="btn btn-primary">Save cooldown</button>
+    <button class="btn btn-primary">Preview cooldown change</button>
   </div>
 </form>
 {% if topic.cooldown_pool_id %}
@@ -67,13 +101,21 @@
     {% endfor %}
     <label class="form-label" for="delegate-id">Numeric Telegram user ID</label>
     <input class="form-control mb-3" id="delegate-id" name="telegram_user_id" required maxlength="20">
+    {% for role in bst.ROLES %}
+    <div class="form-check">
+      <input class="form-check-input" type="checkbox" id="delegate-role-{{ role }}" name="permission" value="{{ role }}">
+      <label class="form-check-label" for="delegate-role-{{ role }}">{{ role | replace('_', ' ') | title }}</label>
+    </div>
+    {% endfor %}
+    <details class="mb-3"><summary>Individual permissions</summary>
     {% for key, label in bst.DELEGATED_PERMISSIONS.items() %}
     <div class="form-check">
       <input class="form-check-input" type="checkbox" id="delegate-{{ key }}" name="permission" value="{{ key }}">
       <label class="form-check-label" for="delegate-{{ key }}">{{ label }}</label>
     </div>
     {% endfor %}
-    <p class="small text-muted mt-2">Clear both permissions to revoke an existing grant.</p>
+    </details>
+    <p class="small text-muted mt-2">Submit with no permissions selected to revoke an existing grant.</p>
     <button class="btn btn-primary">Save delegation</button>
   </div>
 </form>
@@ -100,7 +142,24 @@
       </div>
     </div>
     <p class="small text-muted">Zero disables the corresponding limit.</p>
+    <label class="form-label" for="vouch-observed-days">Minimum days of observed membership</label>
+    <input class="form-control mb-3" id="vouch-observed-days" name="vouch_observed_days" type="number" min="0" max="365" value="{{ topic.group.vouch_observed_days }}">
+    <div class="form-check mb-3">
+      <input class="form-check-input" type="checkbox" id="vouch-allow-unknown" name="vouch_allow_unknown" value="1" {{ 'checked' if topic.group.vouch_allow_unknown }}>
+      <label class="form-check-label" for="vouch-allow-unknown">Allow members whose join history the bot has not observed</label>
+    </div>
     <button class="btn btn-primary">Save reputation settings</button>
+  </div>
+</form>
+<form class="card mt-4" method="POST" action="{{ url_for('bst.tag_sync', topic_id=topic.id) }}">
+  <div class="card-body">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label for="tag-conflict" class="form-label">Existing manual tags</label>
+    <select class="form-select mb-3" id="tag-conflict" name="conflict">
+      <option value="preserve" {{ 'selected' if topic.group.tag_conflict_policy == 'preserve' }}>Preserve manual tags</option>
+      <option value="replace" {{ 'selected' if topic.group.tag_conflict_policy == 'replace' }}>Replace manual tags when assigning a B/S/T tag</option>
+    </select>
+    <button class="btn btn-primary">Save and resynchronize tags</button>
   </div>
 </form>
 <form class="card mt-4" method="POST" action="{{ url_for('bst.marketplace_visibility', topic_id=topic.id) }}">
@@ -118,6 +177,10 @@
     <div class="form-check mb-3">
       <input class="form-check-input" type="checkbox" id="show-strike-count" name="strike_count" value="1" {{ 'checked' if topic.group.show_strike_count }}>
       <label class="form-check-label" for="show-strike-count">Show active strike counts on seller profiles</label>
+    </div>
+    <div class="form-check mb-3">
+      <input class="form-check-input" type="checkbox" id="show-strike-summaries" name="strike_summaries" value="1" {{ 'checked' if topic.group.show_strike_summaries }}>
+      <label class="form-check-label" for="show-strike-summaries">Also show explicitly approved summaries</label>
     </div>
     <button class="btn btn-primary">Save marketplace visibility</button>
   </div>

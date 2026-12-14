@@ -41,17 +41,23 @@
     <input type="hidden" name="version" value="{{ vendor.version }}">
     <label class="form-label" for="suspension-reason">Reason shared with seller</label>
     <textarea class="form-control mb-3" id="suspension-reason" name="reason" required maxlength="2000"></textarea>
-    {% if vendor.suspension_active %}
-      <button class="btn btn-outline-primary" name="action" value="reinstate">Lift suspension</button>
-    {% else %}
-      <label class="form-label" for="suspension-hours">Duration in hours</label>
-      <input class="form-control mb-3" id="suspension-hours" name="suspension_hours" type="number" min="1" max="8760" placeholder="Leave blank for no expiration">
-      <button class="btn btn-outline-danger" name="action" value="suspend">Suspend seller</button>
+    <label class="form-label" for="suspension-hours">New suspension duration in hours</label>
+    <input class="form-control mb-3" id="suspension-hours" name="suspension_hours" type="number" min="1" max="8760" placeholder="Leave blank for no expiration">
+    <button class="btn btn-outline-danger" name="action" value="suspend">Add suspension</button>
+    {% if suspensions %}
+      <label class="form-label mt-3" for="suspension-id">Active suspension to lift</label>
+      <select class="form-select mb-3" id="suspension-id" name="suspension_id">
+        {% for suspension in suspensions %}
+        <option value="{{ suspension.id }}">#{{ suspension.id }} · {{ suspension.ends_at.strftime('%Y-%m-%d %H:%M UTC') if suspension.ends_at else 'Indefinite' }}</option>
+        {% endfor %}
+      </select>
+      <button class="btn btn-outline-primary" name="action" value="reinstate">Lift selected suspension</button>
     {% endif %}
   </div>
 </form>
 <h5 class="mt-4">Community reputation</h5>
 <p>{{ reputation[1] }} · {{ reputation[0] }} active vouches</p>
+<p class="small text-muted">{{ indicators[0] }} reciprocal active vouches · {{ indicators[1] }} endorsements issued in the last 24 hours</p>
 {% for vouch in vouches.items %}
 <form class="row g-2 align-items-end mb-3" method="POST" action="{{ url_for('bst.invalidate_vouch', vendor_id=vendor.id, voucher_id=vouch.voucher_id) }}">
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -104,13 +110,37 @@
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <label class="form-label" for="discipline-reason">Reason shared with the seller</label>
     <textarea class="form-control mb-2" name="moderation_reason" id="discipline-reason" maxlength="1500" required></textarea>
+    <div class="row g-2 mb-3">
+      <div class="col-md-4"><label class="form-label" for="strike-category">Category</label>
+        <select class="form-select" name="category" id="strike-category">
+          {% for category in ['other', 'listing', 'transaction', 'conduct', 'safety'] %}
+          <option value="{{ category }}">{{ category|title }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="col-md-4"><label class="form-label" for="strike-severity">Severity</label>
+        <select class="form-select" name="severity" id="strike-severity">
+          {% for severity in ['standard', 'minor', 'serious'] %}<option value="{{ severity }}">{{ severity|title }}</option>{% endfor %}
+        </select>
+      </div>
+      <div class="col-md-4"><label class="form-label" for="strike-expiry">Expires in days</label>
+        <input class="form-control" name="expiry_days" id="strike-expiry" type="number" min="0" max="365" placeholder="Group default">
+      </div>
+    </div>
+    <label class="form-label" for="strike-evidence">Private evidence reference</label>
+    <textarea class="form-control mb-2" name="evidence" id="strike-evidence" maxlength="1500"></textarea>
+    <label class="form-label" for="strike-summary">Approved public strike summary</label>
+    <textarea class="form-control mb-2" name="public_summary" id="strike-summary" maxlength="300"></textarea>
+    <p class="small text-muted">Only complete this field for wording approved for public display. Keep reporter identities, evidence, and moderator notes private.</p>
     <button class="btn btn-outline-warning" name="action" value="warning">Issue warning</button>
     <button class="btn btn-outline-danger" name="action" value="strike">Issue strike</button>
   </form>
   {% for record in strikes.items %}
     <details class="border rounded p-3 mb-2">
-      <summary>{{ record.kind|title }} · {{ record.created_at.strftime('%Y-%m-%d') }} · {{ 'Removed' if record.removed_at else 'Active' }}</summary>
+      <summary>{{ record.kind|title }} · {{ record.category }} · {{ record.severity }} · {{ record.created_at.strftime('%Y-%m-%d') }}{% if record.removed_at %} · Removed{% endif %}</summary>
       <p class="text-break">{{ record.reason }}</p>
+      {% if record.expires_at %}<p>Expiration {{ record.expires_at.strftime('%Y-%m-%d %H:%M UTC') }}</p>{% endif %}
+      {% if record.evidence %}<p class="text-break">{{ record.evidence }}</p>{% endif %}
       {% if not record.removed_at %}
       <form method="POST" action="{{ url_for('bst.seller_discipline', vendor_id=vendor.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -129,16 +159,27 @@
   <h5>Private reports</h5>
   {% for report in reports.items %}
     <details class="border rounded p-3 mb-2">
-      <summary>Report {{ report.id }} · {{ report.created_at.strftime('%Y-%m-%d') }} · {{ 'Closed' if report.closed_at else 'Open' }}</summary>
+      <summary>Report {{ report.id }} · {{ report.category|title }} · {{ report.state|replace('_', ' ')|title }}</summary>
       <p>Reporter Telegram ID {{ report.reporter_id }}</p>
       <p class="text-break" style="white-space: pre-wrap">{{ report.description }}</p>
+      {% if report.evidence %}<p class="text-break">Evidence reference {{ report.evidence }}</p>{% endif %}
+      {% if report.information_request %}<p>Question {{ report.information_request }}</p>{% endif %}
+      {% if report.information_response %}<p>Response {{ report.information_response }}</p>{% endif %}
+      {% if report.resolution %}<p>Resolution {{ report.resolution|replace('_', ' ') }}</p>{% endif %}
       {% if not report.closed_at %}
       <form method="POST" action="{{ url_for('bst.seller_discipline', vendor_id=vendor.id) }}">
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input type="hidden" name="record_id" value="{{ report.id }}">
-        <label class="form-label" for="close-report-{{ report.id }}">Resolution reason</label>
+        <label class="form-label" for="close-report-{{ report.id }}">Resolution reason or question to the reporter</label>
         <input class="form-control mb-2" id="close-report-{{ report.id }}" name="moderation_reason" maxlength="1500" required>
+        <label class="form-label" for="report-resolution-{{ report.id }}">Resolution</label>
+        <select class="form-select mb-2" id="report-resolution-{{ report.id }}" name="resolution">
+          {% for outcome in ['resolved', 'no_action', 'moderation', 'duplicate'] %}
+          <option value="{{ outcome }}">{{ outcome|replace('_', ' ')|title }}</option>
+          {% endfor %}
+        </select>
         <button class="btn btn-outline-secondary" name="action" value="close_report">Close report</button>
+        <button class="btn btn-outline-primary" name="action" value="request_information">Request information</button>
       </form>
       {% endif %}
     </details>

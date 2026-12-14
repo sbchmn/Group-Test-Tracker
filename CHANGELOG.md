@@ -11,6 +11,8 @@ identified explicitly below.
 
 - Seller approvals now apply across a Telegram group’s configured selling topics. Each topic retains its own listing rules and email-verification requirement.
 - Added direct approval alongside formal applications, community vouches, group suspensions, and configurable rolling cooldown pools.
+- Preview cooldown changes in Telegram and web administration. Moving a topic preserves recent listing usage in the former pool while enforcing the destination pool's rules. Migration `ca1c55ce78df` records the departure without rewriting listing history.
+- Web setup saves a disabled location until activation is confirmed. Linked group members can browse sellers and view profiles on the web, and Telegram reporters review and confirm reports before submission.
 - The migration preserves historical application snapshots and queues conflicting records for administrator review.
 
 ### 4.3 — Application worker

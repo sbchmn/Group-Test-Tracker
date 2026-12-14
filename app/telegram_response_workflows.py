@@ -18,11 +18,25 @@ def response_is_current(workflow):
         conversation = db.session.get(BSTConversation, workflow['user'])
         return bool(conversation and conversation.expires_at > datetime.utcnow()
                     and conversation.state == workflow['state'])
+    if kind == 'bst_admin_notice':
+        from .bst_service import can_manage
+        topic = db.session.get(BSTTopic, workflow['topic'])
+        return bool(topic and topic.group_id == workflow['group'] and can_manage(
+            workflow['user'], topic.chat_id, permission=workflow['permission']))
     if kind in {'bst_reminder', 'bst_private_reminder', 'bst_command_reminder', 'bst_onboarding', 'bst_pin'}:
         topic = db.session.get(BSTTopic, workflow['topic'])
         requires_enabled = kind in {'bst_reminder', 'bst_private_reminder'}
-        return bool(topic and (topic.enabled or not requires_enabled) and topic.chat_id == workflow['chat']
-                    and ('thread' not in workflow or topic.thread_id == workflow['thread']))
+        if not (topic and (topic.enabled or not requires_enabled) and topic.chat_id == workflow['chat']
+                and ('thread' not in workflow or topic.thread_id == workflow['thread'])):
+            return False
+        if kind in {'bst_pin', 'bst_onboarding'}:
+            from .bst_service import can_manage
+            uid = workflow.get('user')
+            if not uid and kind == 'bst_pin':
+                item = db.session.get(BSTEvent, workflow['event'])
+                uid = item.actor_telegram_id if item else None
+            return can_manage(uid, topic.chat_id, permission='manage_topics')
+        return True
     if kind in {'coa_review', 'coa_review_prompt'}:
         run = db.session.get(ResultAnalysisRun, workflow['run'])
         result = run.public_result if run else None
@@ -68,7 +82,7 @@ def track_interaction(workflow, chat, message_id):
 
 def complete_response(workflow, args, message_id, result):
     kind = workflow['kind']
-    if kind in {'personal', 'plain', 'interaction_edit', 'bst_private_reminder'}:
+    if kind in {'personal', 'plain', 'interaction_edit', 'bst_private_reminder', 'bst_admin_notice'}:
         return
     if kind == 'bst_pin':
         event = db.session.get(BSTEvent, workflow['event'])
@@ -126,4 +140,4 @@ def record_onboarding(topic, message_id, uid, pin, enqueue):
     return enqueue('pinChatMessage', {
         'chat_id': str(topic.chat_id), 'message_id': int(message_id), 'disable_notification': True,
     }, continuation={'kind': 'bst_pin', 'topic': topic.id, 'chat': str(topic.chat_id),
-                     'thread': topic.thread_id, 'event': record.id})
+                     'thread': topic.thread_id, 'event': record.id, 'user': uid})

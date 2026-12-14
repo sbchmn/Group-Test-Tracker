@@ -26,6 +26,7 @@ from aiogram.exceptions import (
     TelegramServerError,
     TelegramUnauthorizedError,
 )
+from aiogram.utils.serialization import deserialize_telegram_object_to_python
 from aiogram.utils.token import TokenValidationError
 from pydantic import BaseModel, ValidationError
 
@@ -110,9 +111,15 @@ class TelegramUpload(io.BytesIO):
         return super().write(data)
 
 
+def telegram_wire_dict(model: BaseModel) -> dict[str, Any]:
+    """Keep Bot API field names and let aiogram omit its unset defaults."""
+    data = model.model_dump(mode='python', by_alias=True, exclude_none=True)
+    return deserialize_telegram_object_to_python(data)
+
+
 def _wire_result(result: Any) -> Any:
     if isinstance(result, BaseModel):
-        return result.model_dump(mode='json', by_alias=True, exclude_none=True)
+        return telegram_wire_dict(result)
     if isinstance(result, list):
         return [_wire_result(item) for item in result]
     return result

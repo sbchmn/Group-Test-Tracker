@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from aiogram.exceptions import TelegramNetworkError, TelegramRetryAfter
 from aiogram.methods import DeleteEphemeralMessage, EditEphemeralMessageText, SendMessage
-from aiogram.types import File
+from aiogram.types import File, Message
 import pytest
 
 from app import create_app, db
@@ -71,6 +71,22 @@ def test_native_ephemeral_methods_share_one_bot_and_session(apps):
     assert message.ephemeral_message_parameters.receiver_user_id == 42
     assert message.reply_parameters.ephemeral_message_id == 12
     assert message.message_thread_id == 7
+
+
+def test_send_message_result_preserves_link_preview_options(apps):
+    first, _ = apps
+    preview = {'url': 'https://example.test', 'is_disabled': False}
+    message = telegram_update({'message': {
+        'from': {'id': 123456, 'is_bot': True},
+        'text': preview['url'],
+        'link_preview_options': preview,
+    }})['message']
+    with first.app_context(), patch(
+        'app.telegram_client.AiohttpSession.make_request', return_value=Message.model_validate(message),
+    ):
+        ok, response = _telegram_api_post('sendMessage', {'chat_id': '42', 'text': preview['url']})
+    assert ok
+    assert response['result'] == message
 
 
 def test_bot_pause_is_shared_and_never_blindly_retries(apps):

@@ -106,6 +106,26 @@ def test_ingress_retries_when_write_fails_or_queue_is_full(app):
         assert TelegramInbox.query.filter_by(update_id=1233).count() == 0
 
 
+def test_link_preview_update_survives_ingress_and_worker_dispatch(app):
+    preview = {'url': 'https://example.test', 'is_disabled': False}
+    update = telegram_update({'update_id': 1232, 'edited_message': {
+        'chat': {'id': -10052, 'type': 'supergroup'},
+        'from': {'id': 52},
+        'text': 'Updated post',
+        'reply_to_message': {'text': preview['url'], 'link_preview_options': preview},
+    }})
+    with patch('app.bst_moderation.moderate') as moderate:
+        response = app.test_client().post('/telegram/webhook', json=update, headers=HEADERS)
+        assert (response.status_code, response.json) == (200, {'ok': True})
+        moderate.assert_not_called()
+        with app.app_context():
+            row = TelegramInbox.query.filter_by(update_id=1232).one()
+            assert (row.state, row.lane) == ('pending', 'chat:-10052')
+            assert process_next_update()
+            assert (row.state, row.payload) == ('delivered', None)
+        moderate.assert_called_once_with(update['edited_message'], edited=True)
+
+
 def test_stale_preparation_recovers_and_processing_is_not_replayed(app):
     client = app.test_client()
     for update_id in (1235, 1236, 1237):

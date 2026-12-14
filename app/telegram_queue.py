@@ -15,7 +15,7 @@ from sqlalchemy.orm import aliased
 
 from . import db
 from .models import TelegramDelivery, TelegramInbox, TelegramRateSlot, TelegramWebhookUpdate
-from .telegram_client import TelegramFailure, TelegramFileReadDeferred
+from .telegram_client import TelegramFailure, TelegramFileReadDeferred, telegram_wire_dict
 from .telegram_dispatcher import dispatch_update
 
 
@@ -59,7 +59,7 @@ def _lane(kind, payload):
     return f'chat:{event["chat"]["id"]}'
 
 
-def enqueue_update(typed, kind, origin, bot_id):
+def enqueue_update(typed: Update, kind, origin, bot_id):
     now = datetime.utcnow()
     db.session.rollback()
     queue_guard('inbox')
@@ -80,7 +80,7 @@ def enqueue_update(typed, kind, origin, bot_id):
     if count >= _INBOX_LIMIT:
         db.session.rollback()
         return 'full'
-    wire = typed.model_dump(mode='json', by_alias=True, exclude_none=True)
+    wire = telegram_wire_dict(typed)
     encrypted = _cipher(current_app.secret_key).encrypt(json.dumps(wire, ensure_ascii=False).encode())
     if size + len(encrypted) > _INBOX_BYTES:
         db.session.rollback()

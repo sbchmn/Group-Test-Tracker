@@ -81,6 +81,9 @@ API file downloads are limited to 20 MiB or the lower workflow limit.
   `Retry-After`. The inbox deduplicates by bot ID and update ID; for the first
   24 hours it also checks the previous deployment-wide replay ledger. It
   preserves receipt order within a chat and prioritizes callbacks across chats.
+  Validated updates retain Bot API field names and explicit values (including
+  `false`); aiogram's internal defaults, such as omitted link-preview flags,
+  are not stored or passed to the workflow handlers.
 - The worker can recover a job interrupted before it starts processing.
   Once processing starts, an interruption might have produced side effects.
   After the 10-minute lease, the worker marks it `uncertain` rather than replaying
@@ -217,7 +220,7 @@ for worker, CLI, and external task ownership.
 | Webhook secret and replay defense | `app/routes.py` verifies the secret and caps the body at 1 MiB; `app/telegram_queue.py` records the encrypted update before acknowledgment | `test_security.py`, `test_telegram_aiogram.py`, `test_telegram_queues.py` | Keep the worker running and the current and fallback secrets available |
 | Private message eligibility | `app/notifications.py` checks linked-account identity; `app/telegram_limits.py` persists suppression and authenticated private interaction | `test_telegram_aiogram.py`, `test_notifications.py`, `test_bst.py` | Notification preferences still apply; users must reopen the bot after a block |
 | Credentials and chat privacy | `app/telegram_client.py` returns safe error categories; `app/password_reset.py` binds the link to current account state | `test_telegram_aiogram.py`, `test_notifications.py` | Review historic debug logs, proxy configuration, and provider retention |
-| B/S/T, COA, public results, and group mentions | Existing workflows run from the inbox; digests use independently tracked batches | `test_bst.py`, `test_telegram_interactions.py`, `test_telegram_review_cleanup.py`, `test_notifications.py`, `test_telegram_queues.py` | Live operator checks still needed |
+| B/S/T, COA, public results, and group mentions | Existing workflows run from the inbox; B/S/T uses database reservations to enforce cooldowns across topic changes; digests use independently tracked batches | `test_bst.py`, `test_telegram_interactions.py`, `test_telegram_review_cleanup.py`, `test_notifications.py`, `test_telegram_queues.py` | Live operator checks still needed |
 | Queue outcomes and health | `app/telegram_responses.py` stores encrypted response work; `app/telegram_health.py` stores aggregate API and queue health | `test_telegram_queues.py`, `test_telegram_interactions.py`, `test_security.py` | No universal exactly-once send guarantee; investigate uncertain jobs before resending |
 | Core worker and notice maintenance | `app/worker.py` supervises independent queues; `app/telegram_worker.py` backs off notice errors and identifies missing notice columns | `test_worker.py` | Verify migration and heartbeat in the worker's own environment |
 | Independent Discord delivery | `app/discord_delivery.py` defers explicit rate limits, encrypts DM jobs, and never replays uncertain sends | `test_notifications.py`, `test_telegram_queues.py` | Live delivery, Discord permissions, and deployment overlap require staging validation |

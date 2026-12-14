@@ -1,0 +1,19 @@
+{% extends 'base.html' %}
+{% block title %}Review B/S/T Cooldown Change{% endblock %}
+{% block content %}
+<h3>Review cooldown change</h3>
+<p class="text-break" style="white-space: pre-line;">{{ change.summary }}</p>
+<form method="POST" action="{{ url_for('bst.cooldown', topic_id=topic.id) }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <input type="hidden" name="action" value="confirm">
+  <input type="hidden" name="expected" value="{{ change.token }}">
+  <input type="hidden" name="pool_id" value="{{ pool_id }}">
+  {% if change.settings %}
+    <input type="hidden" name="name" value="{{ change.settings[0] }}">
+    <input type="hidden" name="minutes" value="{{ change.settings[1] }}">
+    <input type="hidden" name="allowance" value="{{ change.settings[2] }}">
+  {% endif %}
+  <button class="btn btn-primary" type="submit">Confirm cooldown change</button>
+  <a class="btn btn-outline-secondary" href="{{ url_for('bst.topic_settings', topic_id=topic.id) }}">Cancel</a>
+</form>
+{% endblock %}

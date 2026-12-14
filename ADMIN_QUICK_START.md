@@ -300,6 +300,6 @@ python -m unittest
 
 ## B/S/T seller approvals in 5.0
 
-Open **B/S/T Vendors** to add or configure a selling topic. Use **Group seller approval** on the topic page to choose formal applications or direct administrator approval. That setting applies to every configured topic in the group.
+Open **B/S/T Vendors** to add or configure a selling topic. Save it as a draft, review the saved rules, and select **Confirm activation** when ready to enforce moderation. Use **Group seller approval** on the topic page to choose formal applications or direct administrator approval. That setting applies to every configured topic in the group.
 
-Choose a separate cooldown pool for each independent topic, or assign multiple topics to the same pool to share an allowance. Use the vendor detail page to review migration history, suspend a seller, or invalidate a vouch with a reason. See the [B/S/T upgrade and operations guide](docs/bst-group-sellers.md).
+Choose a separate cooldown pool for each independent topic, or assign multiple topics to the same pool to share an allowance. Review the current and proposed policy and the affected locations before confirming a move. A move does not refund recent listings in the former pool. Use the vendor detail page to review migration history, suspend a seller, or invalidate a vouch with a reason. See the [B/S/T upgrade and operations guide](docs/bst-group-sellers.md).

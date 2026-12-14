@@ -5,6 +5,13 @@ in the [Aiogram migration guide](docs/telegram-aiogram.md).
 
 This document is the maintained current-state map for Group Test Tracker. Keep it concise and update it whenever implementation changes architecture, behavior, risks, priorities, or validation status. Historical implementation notes belong in [`docs/project-history.md`](docs/project-history.md).
 
+## Browser-free report-link resolution (2026-12-14)
+
+- **Before:** HTML analysis selected the first same-host PDF/image, including logos; JavaScript portals returned only page shells.
+- **Changes:** `app/result_analysis/sources.py` recognizes identifiable report downloads and embeds across public hosts, prefers readable report text over inline images, and supports a single unambiguous image. ILS and SteriGenix public verification data are normalized only for supported visible result sections; Nexora uses its designated verification endpoint to obtain a PDF.
+- **Security and reliability:** Existing public-address checks and bounded downloads remain in force; verification requests cannot follow redirects, and access denials and unsupported or ambiguous reports fail explicitly. Nexora verification codes are sent to its designated service. No browser, CAPTCHA bypass, or new service is required.
+- **Risks and validation:** Third-party markup and portal APIs can change, and other JavaScript-only or protected sites may remain inaccessible. The result-analysis suite passed 48 tests, followed by 10 focused adapter/security tests. Live acquisition succeeded for AccuMark, three direct PDFs, the ILS portal, and SteriGenix. Nexora's invalid-code response was checked with synthetic data; its successful verification path is fixture-tested but not live-verified. Janoshik and BT Lab remained protected in the test environment.
+
 ## Open issue planning (2026-11-16)
 
 The [open-issues implementation plan](docs/plans/2026-11-16-open-issues-implementation-plan.md)

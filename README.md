@@ -562,6 +562,9 @@ Workflow:
 - Automatic analysis queues each eligible new Group Test or Public Result certificate separately after the upload commits.
 - Saving or changing a result link does not queue it automatically.
 - On an edit page, choose a certificate and use Analyze Uploaded File, or use Analyze Linked Result for an external link. A manual run can explicitly use any enabled provider.
+- Public links can point directly to a PDF/image or to a page with readable report text, an identifiable report download, or an unambiguous report image. Linked files may be on another public host; every request and redirect is subject to public-address, size, and timeout checks. ILS and SteriGenix public verification links also support structured results with supported sections.
+- Nexora verification links are submitted to its designated verification service to obtain the report PDF; treat links containing verification codes as sensitive. Replaced, withdrawn, and under-correction reports are rejected.
+- Other JavaScript-only pages, ambiguous images, private downloads, and browser/CAPTCHA challenges may not be accessible to the worker. Unsupported structured report sections are rejected rather than silently omitted. In these cases use an accessible certificate file or ask the laboratory for approved access; the worker does not run a browser or bypass verification.
 - Open Review Findings when processing completes. Accept or reject individual suggestions, edit accepted values if necessary, and optionally append report metadata to the description/summary.
 - Group Test analysis fills only blank existing lab-test rows. It never creates a Group Test row or overwrites a non-empty result.
 - Public Result analysis proposes canonical rows and does not replace an existing canonical result.

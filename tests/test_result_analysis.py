@@ -4,7 +4,9 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 from PIL import Image
 from openpyxl import load_workbook
@@ -20,7 +22,9 @@ from app.result_analysis.service import AnalysisConflict, apply_analysis_run, en
 from app.result_analysis.jobs import process_next_run, process_run
 from app.result_analysis.diagnostics import append_provider_diagnostic, read_provider_diagnostics
 from app.result_analysis.providers.base import classify_sdk_error
-from app.result_analysis.sources import SourceError, _safe_public_url, prepare_document
+from app.result_analysis.sources import (
+    SourceError, TransientSourceError, _fetch_url, _safe_public_url, acquire_run_source, prepare_document,
+)
 from app.result_analysis.taxonomy import canonical_types_for_row, canonicalize_label
 from app.result_analysis.types import (
     SCHEMA_VERSION, AnalysisDocument, AnalysisExtraction, ProviderCapabilities, validate_extraction,
@@ -54,6 +58,20 @@ def finding(label, canonical, value, aggregate=False, confidence=0.98):
         'is_reported_aggregate': aggregate,
         'vial_identifier': None,
     }
+
+
+def seroval_fixture(value):
+    if isinstance(value, str):
+        return {'t': 1, 's': value}
+    if value is None or isinstance(value, bool):
+        return {'t': 2, 's': 0 if value is None else 2 if value else 3}
+    if isinstance(value, list):
+        return {'t': 9, 'i': 0, 'a': [seroval_fixture(item) for item in value], 'o': 0}
+    if isinstance(value, dict):
+        return {'t': 10, 'i': 0, 'p': {
+            'k': list(value), 'v': [seroval_fixture(item) for item in value.values()],
+        }, 'o': 0}
+    raise TypeError('Unsupported fixture value')
 
 
 class ResultAnalysisTests(unittest.TestCase):
@@ -573,6 +591,316 @@ class ResultAnalysisTests(unittest.TestCase):
             _safe_public_url('https://example.test/report.pdf')
         with self.assertRaises(SourceError):
             _safe_public_url('file:///etc/passwd')
+        with self.assertRaises(SourceError):
+            _safe_public_url('https://example.test:0/report')
+        with self.assertRaises(SourceError):
+            _safe_public_url('https://example.test:bad/report')
+
+    def _acquire_link(self, url):
+        return acquire_run_source(
+            SimpleNamespace(source_kind='link', source_reference=url),
+            ProviderCapabilities(direct_pdf=True, image_media_types=('image/png', 'image/jpeg')),
+            {'max_document_mb': 20, 'max_pdf_pages': 25, 'download_timeout_seconds': 20},
+        )
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_report_page_prefers_explicit_cross_host_download_over_logo(self, fetch):
+        page = 'https://lab.example/verify/123'
+        pdf_url = 'https://files.example/download?id=123'
+        pdf = io.BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.write(pdf)
+        html = (
+            b'<html><img src="/logo.png"><p>Purity: 99.7%</p>'
+            b'<a href="https://files.example/download?id=123">Download report</a></html>'
+        )
+        fetch.side_effect = [(html, 'text/html', page), (pdf.getvalue(), 'application/pdf', pdf_url)]
+
+        document = self._acquire_link(page)
+
+        self.assertEqual(document.content_type, 'application/pdf')
+        self.assertEqual(document.raw_bytes, pdf.getvalue())
+        self.assertEqual(fetch.call_args_list[1].args[0], pdf_url)
+        self.assertEqual(fetch.call_count, 2)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_report_page_uses_text_when_download_fails_without_selecting_logo(self, fetch):
+        page = 'https://lab.example/verify/123'
+        html = (
+            b'<html><img src="/logo.png"><p>Purity: 99.7%</p>'
+            b'<a href="https://files.example/report.pdf">Download PDF</a></html>'
+        )
+        fetch.side_effect = [(html, 'text/html', page), TransientSourceError('Download unavailable.')]
+
+        document = self._acquire_link(page)
+
+        self.assertEqual(document.content_type, 'text/html')
+        self.assertIn('Purity: 99.7%', document.source_text)
+        self.assertEqual(fetch.call_count, 2)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_readable_report_is_not_replaced_by_inline_report_image(self, fetch):
+        page = 'https://lab.example/coa/123'
+        html = b'<html><p>Purity: 99.7%</p><img src="/coa/report.png"></html>'
+        fetch.return_value = (html, 'text/html', page)
+
+        document = self._acquire_link(page)
+
+        self.assertEqual(document.content_type, 'text/html')
+        self.assertIn('Purity: 99.7%', document.source_text)
+        self.assertEqual(fetch.call_count, 1)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_image_only_page_ignores_logo_and_finds_single_report_image(self, fetch):
+        page = 'https://lab.example/verify/123'
+        image_url = 'https://lab.example/tests/img/123.png'
+        image = io.BytesIO()
+        Image.new('RGB', (2, 2), 'white').save(image, format='PNG')
+        html = b'<html><img src="/logo.png"><img src="/tests/img/123.png"></html>'
+        fetch.side_effect = [(html, 'text/html', page), (image.getvalue(), 'image/png', image_url)]
+
+        document = self._acquire_link(page)
+
+        self.assertEqual(document.raw_bytes, image.getvalue())
+        self.assertEqual(fetch.call_args_list[1].args[0], image_url)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_unidentifiable_page_does_not_analyze_a_random_image(self, fetch):
+        page = 'https://lab.example/verify/123'
+        html = b'<html><title>Certificate</title><img src="/one.png"><img src="/two.png"></html>'
+        fetch.return_value = (html, 'text/html', page)
+
+        with self.assertRaisesRegex(SourceError, 'does not expose a readable report'):
+            self._acquire_link(page)
+
+        self.assertEqual(fetch.call_count, 1)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_embedded_report_can_use_extensionless_cross_host_url(self, fetch):
+        page = 'https://lab.example/verify/123'
+        document_url = 'https://files.example/document?id=123'
+        pdf = io.BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.write(pdf)
+        html = b'<html><iframe title="Certificate of Analysis" src="https://files.example/document?id=123"></iframe></html>'
+        fetch.side_effect = [(html, 'text/html', page), (pdf.getvalue(), 'application/pdf', document_url)]
+
+        self.assertEqual(self._acquire_link(page).raw_bytes, pdf.getvalue())
+
+    @patch('app.result_analysis.sources._assert_public_peer')
+    @patch('app.result_analysis.sources.socket.getaddrinfo')
+    @patch('app.result_analysis.sources.build_opener')
+    def test_external_report_candidate_cannot_fetch_private_address(self, build_opener, getaddrinfo, _peer):
+        page = 'https://lab.example/verify/123'
+        html = b'<html><a href="https://internal.example/report.pdf">Download report</a></html>'
+        response = Mock()
+        response.headers = Mock()
+        response.headers.get.return_value = None
+        response.headers.get_content_type.return_value = 'text/html'
+        response.read.return_value = html
+        response.geturl.return_value = page
+        build_opener.return_value.open.return_value = response
+        getaddrinfo.side_effect = lambda host, *_args, **_kwargs: [
+            (2, 1, 6, '', ('127.0.0.1' if host == 'internal.example' else '8.8.8.8', 443))
+        ]
+
+        with self.assertRaisesRegex(SourceError, 'does not resolve to a public address'):
+            self._acquire_link(page)
+
+        self.assertEqual(build_opener.return_value.open.call_count, 1)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_ils_public_verification_uses_visible_report_data(self, fetch):
+        page = 'https://portal.ils-lab.com/verify/abc123'
+        data = {
+            'product': 'Example', 'lotNumber': 'LOT-1', 'accessCode': 'private-code',
+            'testResults': [
+                {'analyte': 'Purity', 'result': '99.7', 'unit': '%', 'hiddenOnCertificate': False},
+                {'analyte': 'Hidden test', 'result': '42', 'hiddenOnCertificate': True},
+            ],
+        }
+        response = json.dumps({'result': {'data': {'json': data}}}).encode()
+        fetch.side_effect = [(b'<html>Portal</html>', 'text/html', page),
+                             (response, 'application/json', 'https://portal.ils-lab.com/api')]
+
+        document = self._acquire_link(page)
+
+        self.assertEqual(document.content_type, 'text/plain')
+        self.assertIn('99.7', document.source_text)
+        self.assertNotIn('Hidden test', document.source_text)
+        self.assertNotIn('private-code', document.source_text)
+        self.assertTrue(fetch.call_args_list[1].args[0].startswith(
+            'https://portal.ils-lab.com/api/trpc/publicCoa.getByQrCode?'
+        ))
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_ils_additional_sections_are_not_silently_discarded(self, fetch):
+        page = 'https://portal.ils-lab.com/verify/abc123'
+        data = {'testResults': [{'analyte': 'Purity', 'result': '99%'}],
+                'endotoxinResults': [{'result': 'Pass'}]}
+        fetch.side_effect = [(b'<html>Portal</html>', 'text/html', page),
+                             (json.dumps({'result': {'data': {'json': data}}}).encode(),
+                              'application/json', page)]
+
+        with self.assertRaisesRegex(SourceError, 'additional sections'):
+            self._acquire_link(page)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_nexora_verification_fetches_report_pdf(self, fetch):
+        page = 'https://nexoralaboratories.net/pages/coa?coa=NXL-2099-000001&code=ABCD-EFGH-IJKL'
+        report_url = 'https://files.example/signed-report'
+        pdf = io.BytesIO()
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.write(pdf)
+        response = {'verified': True, 'status': 'active', 'view': {'available': True, 'url': report_url}}
+        fetch.side_effect = [(b'<html>Portal</html>', 'text/html', page),
+                             (json.dumps(response).encode(), 'application/json', 'https://example.test/api'),
+                             (pdf.getvalue(), 'application/pdf', report_url)]
+
+        document = self._acquire_link(page)
+
+        self.assertEqual(document.raw_bytes, pdf.getvalue())
+        verification_call = fetch.call_args_list[1]
+        self.assertEqual(verification_call.args[0],
+                         'https://yybhaobzcdgspmvybyaz.supabase.co/functions/v1/verify-coa')
+        self.assertEqual(json.loads(verification_call.kwargs['data']),
+                         {'coa_number': 'NXL-2099-000001', 'verification_code': 'ABCD-EFGH-IJKL'})
+        self.assertFalse(verification_call.kwargs['allow_redirects'])
+        self.assertEqual(fetch.call_args_list[2].args[0], report_url)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_nexora_rejects_revoked_or_unverified_reports(self, fetch):
+        page = 'https://nexoralaboratories.net/pages/coa?coa=NXL-2099-000001&code=ABCD-EFGH-IJKL'
+        for response in (
+            {'verified': False, 'view': {'available': True, 'url': 'https://files.example/report.pdf'}},
+            {'verified': True, 'status': 'revoked', 'view': {'available': True, 'url': 'https://files.example/report.pdf'}},
+            {'verified': True, 'status': 'superseded', 'view': {'available': True, 'url': 'https://files.example/report.pdf'}},
+            {'verified': True, 'status': 'under_correction', 'view': {'available': True, 'url': 'https://files.example/report.pdf'}},
+        ):
+            with self.subTest(response=response):
+                fetch.reset_mock()
+                fetch.side_effect = [(b'<html>Portal</html>', 'text/html', page),
+                                     (json.dumps(response).encode(), 'application/json', page)]
+                with self.assertRaises(SourceError) as error:
+                    self._acquire_link(page)
+                self.assertNotIn('ABCD-EFGH-IJKL', str(error.exception))
+                self.assertEqual(fetch.call_count, 2)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_nexora_rejects_ambiguous_verification_parameters(self, fetch):
+        page = 'https://nexoralaboratories.net/pages/coa?coa=NXL-2099-000001&code=ABCD-EFGH-IJKL&code=OTHER'
+        fetch.return_value = (b'<html>Portal</html>', 'text/html', page)
+        with self.assertRaisesRegex(SourceError, 'incomplete'):
+            self._acquire_link(page)
+        self.assertEqual(fetch.call_count, 1)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_nexora_rejects_non_pdf_verification_result(self, fetch):
+        page = 'https://nexoralaboratories.net/pages/coa?coa=NXL-2099-000001&code=ABCD-EFGH-IJKL'
+        report_url = 'https://files.example/report'
+        response = {'verified': True, 'view': {'available': True, 'url': report_url}}
+        fetch.side_effect = [(b'<html>Portal</html>', 'text/html', page),
+                             (json.dumps(response).encode(), 'application/json', page),
+                             (b'<html>Not a report</html>', 'text/html', report_url)]
+        with self.assertRaisesRegex(SourceError, 'not a PDF'):
+            self._acquire_link(page)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_sterigenix_uses_published_public_report(self, fetch):
+        page = 'https://sterigenixanalytical.com/verify/RPT-2099-123'
+        html = b'<html><link rel="modulepreload" href="/assets/public-coa.functions-NEW.js"></html>'
+        function_id = 'a' * 64
+        module = f'const c=e({{method:"GET"}}).handler(a("{function_id}"));'.encode()
+        report = {
+            'is_published': True, 'status': 'released', 'product_name': 'Example',
+            'report_number': 'RPT-2099-123', 'analyst_name': 'Private name',
+            'sections': [{
+                'key': 'one', 'title': 'Test Results', 'method': [], 'summary': '',
+                'identity': [], 'page_label': '', 'report_label': '',
+                'tables': [{'title': 'Results', 'columns': ['Test', 'Result'],
+                            'rows': [{'cells': ['Purity', '99.7%'], 'status': 'PASS'}]}],
+            }],
+        }
+        response = json.dumps(seroval_fixture({'result': report, 'error': None, 'context': {}})).encode()
+        fetch.side_effect = [(html, 'text/html', page), (module, 'text/javascript', page),
+                             (response, 'application/json', page)]
+
+        document = self._acquire_link(page)
+
+        self.assertEqual(document.content_type, 'text/plain')
+        self.assertIn('99.7%', document.source_text)
+        self.assertNotIn('Private name', document.source_text)
+        self.assertIn('/_serverFn/' + function_id + '?', fetch.call_args_list[2].args[0])
+        self.assertFalse(fetch.call_args_list[2].kwargs['allow_redirects'])
+        self.assertEqual(fetch.call_args_list[2].kwargs['headers']['x-tsr-serverFn'], 'true')
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_sterigenix_rejects_unpublished_report(self, fetch):
+        page = 'https://sterigenixanalytical.com/verify/RPT-2099-123'
+        html = b'<html><link rel="modulepreload" href="/assets/public-coa.functions-NEW.js"></html>'
+        module = f'const c=e({{method:"GET"}}).handler(a("{"b" * 64}"));'.encode()
+        response = json.dumps(seroval_fixture({
+            'result': {'is_published': False, 'status': 'draft'}, 'error': None, 'context': {},
+        })).encode()
+        fetch.side_effect = [(html, 'text/html', page), (module, 'text/javascript', page),
+                             (response, 'application/json', page)]
+        with self.assertRaisesRegex(SourceError, 'not available for public analysis'):
+            self._acquire_link(page)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_sterigenix_rejects_non_displayed_sections(self, fetch):
+        page = 'https://sterigenixanalytical.com/verify/RPT-2099-123'
+        html = b'<html><link rel="modulepreload" href="/assets/public-coa.functions-NEW.js"></html>'
+        module = f'const c=e({{method:"GET"}}).handler(a("{"b" * 64}"));'.encode()
+        report = {
+            'is_published': True, 'status': 'released',
+            'sections': [{'key': 'one', 'title': 'Internal Details', 'method': [], 'summary': '',
+                          'identity': [], 'tables': [], 'page_label': '', 'report_label': ''}],
+        }
+        response = json.dumps(seroval_fixture({'result': report, 'error': None, 'context': {}})).encode()
+        fetch.side_effect = [(html, 'text/html', page), (module, 'text/javascript', page),
+                             (response, 'application/json', page)]
+        with self.assertRaisesRegex(SourceError, 'unsupported sections'):
+            self._acquire_link(page)
+
+    @patch('app.result_analysis.sources._fetch_url')
+    def test_sterigenix_does_not_fetch_untrusted_module_host(self, fetch):
+        page = 'https://sterigenixanalytical.com/verify/RPT-2099-123'
+        html = b'<html><link rel="modulepreload" href="https://other.example/assets/public-coa.functions-X.js"></html>'
+        fetch.return_value = (html, 'text/html', page)
+        with self.assertRaisesRegex(SourceError, 'unsupported format'):
+            self._acquire_link(page)
+        self.assertEqual(fetch.call_count, 1)
+
+    @patch('app.result_analysis.sources._safe_public_url')
+    @patch('app.result_analysis.sources.build_opener')
+    def test_verification_post_does_not_follow_redirects(self, build_opener, _safe_url):
+        url = 'https://lab.example/verify'
+        build_opener.return_value.open.side_effect = HTTPError(
+            url, 307, 'Redirect', {'Location': 'https://other.example/'}, None,
+        )
+        with self.assertRaisesRegex(SourceError, 'redirected unexpectedly'):
+            _fetch_url(url, 1024, 5, data=b'example-verification', allow_redirects=False)
+        self.assertEqual(build_opener.return_value.open.call_count, 1)
+
+    @patch('app.result_analysis.sources._safe_public_url')
+    @patch('app.result_analysis.sources.build_opener')
+    def test_verification_rate_limit_is_retryable(self, build_opener, _safe_url):
+        url = 'https://lab.example/verify'
+        build_opener.return_value.open.side_effect = HTTPError(url, 429, 'Too Many Requests', {}, None)
+        with self.assertRaises(TransientSourceError):
+            _fetch_url(url, 1024, 5, data=b'example-verification', allow_redirects=False)
+
+    @patch('app.result_analysis.sources._safe_public_url')
+    @patch('app.result_analysis.sources.build_opener')
+    def test_access_denial_reports_browser_verification(self, build_opener, _safe_url):
+        url = 'https://lab.example/report'
+        build_opener.return_value.open.side_effect = HTTPError(url, 403, 'Forbidden', {}, None)
+        with self.assertRaisesRegex(SourceError, 'denied access or requires browser verification'):
+            _fetch_url(url, 1024, 5)
 
     def test_gif_analysis_uses_first_frame_and_storage_allowlist(self):
         output = io.BytesIO()

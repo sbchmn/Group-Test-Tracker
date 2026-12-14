@@ -2,20 +2,18 @@ import base64
 import json
 import os
 import re
-import time
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
-from urllib.error import URLError, HTTPError
+from urllib.error import HTTPError
 from flask import current_app
 from sqlalchemy.exc import SQLAlchemyError
 
 from .branding import brand_text
 from . import db
 from .models import NotificationConfig, NotificationTemplate, RootOutbox, User, UserDigestEvent
-from .bot_dispatch import post_json
 from .root_bridge import bridge_status_channel_id
 from .service_urls import public_url
 from .telegram_client import DeliveryOutcome, TelegramFailure, TelegramFileReadDeferred, call_telegram, download_telegram_file
@@ -200,32 +198,53 @@ def template_bodies(template, context=None):
     }
 
 
-def send_notification_message(user, channel, subject, body, email_body=None):
+def send_notification_message(user, channel, subject, body, email_body=None, *, report_outcome=False,
+                              discord_event_key=None, group_test_id=None):
+    def result(code):
+        return code if report_outcome else code in {'accepted', 'delivered', 'queued'}
+
+    def email():
+        return _deliver_email(user, subject, email_body if email_body is not None else body,
+                              report_outcome=report_outcome)
+
     deliver = _CHANNEL_SENDERS.get(channel)
     if deliver is None or deliver is _deliver_email:
-        return _deliver_email(user, subject, email_body if email_body is not None else body)
+        return email()
 
-    if deliver(user, subject, body):
-        return True
+    if deliver is _deliver_telegram:
+        outcome = deliver(user, subject, body, group_test_id=group_test_id)
+        if outcome.delivered or outcome.code == 'queued' or outcome.uncertain:
+            return result(outcome.code)
+        if outcome.deferred:
+            return result('deferred')
+    else:
+        kwargs = {}
+        if deliver is _deliver_discord and (discord_event_key is not None or group_test_id is not None):
+            kwargs = {'event_key': discord_event_key, 'group_test_id': group_test_id}
+        if deliver(user, subject, body, **kwargs):
+            return result('queued')
 
     append_notification_log(
         f"{channel}: falling back to email for {getattr(user, 'username', 'unknown')}"
     )
-    return _deliver_email(user, subject, email_body if email_body is not None else body)
+    return email()
 
 
-def send_mailjet_message(user, subject, body):
+def send_mailjet_message(user, subject, body, *, report_outcome=False):
+    def result(code):
+        return code if report_outcome else code == 'accepted'
+
     append_notification_log(f"mailjet: queued for {getattr(user, 'username', 'unknown')}")
     api_key = _get_config("mailjet_api_key")
     secret_key = _get_config("mailjet_secret_key")
     sender_email = _get_config("mailjet_sender_email")
     if not api_key or not secret_key or not sender_email:
-        return False
+        return result('rejected')
 
     recipient_email = _get_user_attr(user, "email", None)
     recipient_name = _get_user_attr(user, "username", None)
     if not recipient_email:
-        return False
+        return result('rejected')
 
     from .branding import effective_settings, email_parts
     branding = effective_settings()
@@ -291,21 +310,29 @@ def send_mailjet_message(user, subject, body):
                         )
                     detail = "; ".join(errors) if errors else "Mailjet returned per-message errors"
                     append_notification_log(f"mailjet: failed for {recipient_email}: {_provider_detail(detail)}")
-                    return False
+                    return result('rejected')
 
         append_notification_log(f"mailjet: sent to {recipient_email}")
-        return True
-    except (HTTPError, URLError, TimeoutError, ValueError) as exc:
-        append_notification_log(f"mailjet: failed for {recipient_email}: {_provider_detail(exc)}")
-        return False
+        return result('accepted')
+    except HTTPError as exc:
+        current_app.logger.warning('Mailjet send failed: status=%s', exc.code)
+        if exc.code == 429:
+            return result('deferred')
+        return result('uncertain' if exc.code == 408 or exc.code >= 500 else 'rejected')
+    except (OSError, ValueError) as exc:
+        current_app.logger.warning('Mailjet send outcome unknown: type=%s', type(exc).__name__)
+        return result('uncertain')
 
 
 def _send_telegram_bot_message(chat_id, body, parse_mode=None, message_thread_id=None, reply_markup=None, *,
-                               personal=False, background=False, continuation=None):
+                               personal=False, background=False, continuation=None, report_outcome=False):
+    def result(outcome):
+        return outcome if report_outcome else outcome.delivered or outcome.code == 'queued'
+
     chat_id = str(chat_id or "").strip()
     if not chat_id:
         append_notification_log("telegram: sendMessage rejected (missing destination)")
-        return False
+        return result(DeliveryOutcome(False, 'invalid_destination'))
 
     payload = {"chat_id": chat_id, "text": body}
     if parse_mode:
@@ -322,10 +349,10 @@ def _send_telegram_bot_message(chat_id, body, parse_mode=None, message_thread_id
     if require_interaction:
         options['require_private_interaction'] = True
     ok, info = _telegram_api_post("sendMessage", payload, **options)
-    if ok:
-        return True
-    return _defer_telegram_response('sendMessage', payload, info, continuation=continuation,
-                                    personal=options['personal'], require_interaction=require_interaction)
+    if not ok and _defer_telegram_response('sendMessage', payload, info, continuation=continuation,
+                                           personal=options['personal'], require_interaction=require_interaction):
+        return result(DeliveryOutcome(False, 'queued'))
+    return result(DeliveryOutcome.from_response(ok, info))
 
 
 def send_telegram_command_response(chat_id, body, image_key=None, message_thread_id=None, *, continuation=None):
@@ -379,105 +406,6 @@ def download_telegram_photo(file_id, max_bytes=None, *, report_unavailable=False
         return None
 
 
-def _discord_api_post(method_name, payload, *, queued_token=None):
-    bot_token = queued_token if queued_token is not None else str(_get_config("discord_bot_token") or "").strip()
-    if not bot_token:
-        return False, {"description": "Discord bot token is not configured."}
-
-    safe_token = quote(bot_token, safe="")
-    url = f"https://discord.com/api/v10/{method_name.lstrip('/')}"
-    debug_url = url.replace(bot_token, safe_token)
-    max_rate_limit_retries = int(current_app.config.get("DISCORD_RATE_LIMIT_RETRIES", 1))
-    max_retry_wait_seconds = float(current_app.config.get("DISCORD_RATE_LIMIT_MAX_WAIT_SECONDS", 2.0))
-    attempt = 0
-
-    while True:
-        request = Request(
-            url,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bot {bot_token}",
-            },
-            method="POST",
-        )
-
-        try:
-            with urlopen(request, context=None, timeout=OUTBOUND_HTTP_TIMEOUT_SECONDS) as response:
-                response_body = response.read().decode("utf-8", errors="replace")
-            try:
-                parsed_response = json.loads(response_body) if response_body else {}
-            except ValueError:
-                parsed_response = {}
-
-            if isinstance(parsed_response, dict):
-                append_notification_log(
-                    f"discord: response for {method_name}: {_provider_detail(json.dumps(parsed_response, ensure_ascii=False))}",
-                    debug=True,
-                )
-            elif response_body:
-                append_notification_log(f"discord: response for {method_name}: {_provider_detail(response_body)}", debug=True)
-
-            status_code = getattr(response, "status", None)
-            if status_code is None:
-                try:
-                    status_code = response.getcode()
-                except Exception:
-                    status_code = 200
-            try:
-                status_code_int = int(status_code or 0)
-            except (TypeError, ValueError):
-                status_code_int = 200
-            ok = 200 <= status_code_int < 300
-            return ok, parsed_response if isinstance(parsed_response, dict) else {"description": response_body}
-        except HTTPError as exc:
-            error_body = ""
-            try:
-                error_body = exc.read().decode("utf-8", errors="replace")
-            except Exception:
-                error_body = ""
-
-            if exc.code == 429:
-                retry_after = None
-                header_retry_after = exc.headers.get("Retry-After") if getattr(exc, "headers", None) else None
-                if header_retry_after:
-                    try:
-                        retry_after = float(header_retry_after)
-                    except (TypeError, ValueError):
-                        retry_after = None
-
-                if retry_after is None and error_body:
-                    try:
-                        parsed_error = json.loads(error_body)
-                    except ValueError:
-                        parsed_error = {}
-                    if isinstance(parsed_error, dict) and parsed_error.get("retry_after") is not None:
-                        try:
-                            retry_after = float(parsed_error.get("retry_after"))
-                        except (TypeError, ValueError):
-                            retry_after = None
-
-                if queued_token is not None:
-                    return False, {'error': 'flood_control', 'retry_after': retry_after}
-                if retry_after is not None and 0 <= retry_after <= max_retry_wait_seconds and attempt < max_rate_limit_retries:
-                    attempt += 1
-                    append_notification_log(
-                        f"discord: rate limited on {method_name}, retrying in {retry_after:.2f}s (attempt {attempt}/{max_rate_limit_retries})"
-                    )
-                    time.sleep(max(retry_after, 0.0))
-                    continue
-
-            detail = error_body or str(exc)
-            append_notification_log(f"discord: failed for {method_name}: {_provider_detail(detail)}")
-            append_notification_log(f"discord: request url={debug_url} detail={_provider_detail(detail)}", debug=True)
-            return False, {"description": detail, "error": 'uncertain' if exc.code >= 500 else 'provider_rejected'}
-        except (URLError, TimeoutError, ValueError) as exc:
-            detail = str(exc)
-            append_notification_log(f"discord: failed for {method_name}: {_provider_detail(detail)}")
-            append_notification_log(f"discord: request url={debug_url} detail={_provider_detail(detail)}", debug=True)
-            return False, {"description": detail, "error": 'uncertain'}
-
-
 def _build_discord_message_payloads(body, limit=2000):
     # Discord Create Message limits content to 2000 characters.
     text = str(body or "")
@@ -508,32 +436,6 @@ def _build_discord_message_payloads(body, limit=2000):
     return payloads
 
 
-def _send_discord_dm_message(discord_user_id, body):
-    discord_user_id = str(discord_user_id or "").strip()
-    if not discord_user_id:
-        return False
-
-    channel_ok, channel_response = _discord_api_post("users/@me/channels", {"recipient_id": discord_user_id})
-    if not channel_ok:
-        return False
-
-    channel_id = str(channel_response.get("id") or "").strip()
-    if not channel_id:
-        return False
-
-    payloads = _build_discord_message_payloads(body)
-    if not payloads:
-        return False
-
-    for payload in payloads:
-        message_ok, _ = _discord_api_post(f"channels/{channel_id}/messages", payload)
-        if not message_ok:
-            return False
-
-    append_notification_log(f"discord: sent to user {discord_user_id}")
-    return True
-
-
 def telegram_private_destination(user):
     chat_id = str(_get_user_attr(user, "telegram_chat_id", None) or "").strip()
     user_id = str(_get_user_attr(user, "telegram_user_id", None) or "").strip()
@@ -542,26 +444,31 @@ def telegram_private_destination(user):
     return None
 
 
-def send_telegram_message(user, body):
+def send_telegram_message(user, body, *, report_outcome=False, group_test_id=None):
     chat_id = telegram_private_destination(user)
     if chat_id is None:
         append_notification_log("telegram: personal delivery suppressed (no active verified private destination)")
-        return False
+        return DeliveryOutcome(False, 'destination_not_started') if report_outcome else False
     user_id = _get_user_attr(user, 'id', None)
     continuation = {'kind': 'personal', 'user': user_id, 'chat': chat_id} if user_id and not _account_security_delivery.get() else None
-    if not continuation:
-        return _send_telegram_bot_message(chat_id, body, personal=True)
-    return _send_telegram_bot_message(chat_id, body, personal=True, continuation=continuation)
+    if continuation and group_test_id is not None:
+        continuation['group_test_id'] = group_test_id
+    return _send_telegram_bot_message(chat_id, body, personal=True, continuation=continuation,
+                                      report_outcome=report_outcome)
 
 
-def send_discord_message(user, body):
-    append_notification_log(f"discord: queued for {getattr(user, 'username', 'unknown')}")
-    discord_user_id = str(_get_user_attr(user, "discord_user_id", None) or "").strip()
-    if not discord_user_id:
-        # The shared webhook posts to one org-wide channel, so using it as a
-        # per-user fallback publishes this member's private body to everyone.
+def send_discord_message(user, body, *, event_key=None, group_test_id=None):
+    from .discord_delivery import enqueue_discord
+
+    discord_user_id = str(_get_user_attr(user, 'discord_user_id') or '').strip()
+    user_id = _get_user_attr(user, 'id')
+    if (_account_security_delivery.get() or not user_id or not _get_user_attr(user, 'is_active', False)
+            or not re.fullmatch(r'[1-9][0-9]{0,19}', discord_user_id)):
+        append_notification_log('discord: personal delivery not queued (ineligible or account-security message)')
         return False
-    return _send_discord_dm_message(discord_user_id, body)
+    return enqueue_discord(str(_get_config('discord_bot_token') or '').strip(), discord_user_id,
+                           _build_discord_message_payloads(body), user_id=user_id, event_key=event_key,
+                           group_test_id=group_test_id)
 
 
 def _parse_telegram_channel_target(raw_target):
@@ -602,31 +509,30 @@ def send_telegram_status_channel_message(body, parse_mode=None, buttons=None):
 
 def send_discord_status_channel_message(body, buttons=None):
     configured_channel_id = str(_get_config("discord_status_channel_id") or "").strip()
+    token = str(_get_config('discord_bot_token') or '').strip()
+    if not token:
+        return _send_discord_webhook_message(_root_status_text(body, buttons))
     if not configured_channel_id:
         return False
 
-    append_notification_log(f"discord: queued status channel message to {configured_channel_id}")
-    payloads = _build_discord_message_payloads(body)
+    actions = [button for button in buttons or [] if button.get('label') and button.get('url')]
+    overflow = [f"{button['label']}: {button['url']}" for button in actions[25:]]
+    payloads = _build_discord_message_payloads('\n'.join([body or '', *overflow]))
     if not payloads:
         return False
 
-    if buttons:
-        components = [{
+    if actions:
+        payloads[-1]['components'] = [{
             'type': 1,
             'components': [
                 {'type': 2, 'style': 5, 'label': str(button['label'])[:80], 'url': str(button['url'])}
-                for button in buttons
-                if button.get('label') and button.get('url')
+                for button in actions[i:min(i + 5, 25)]
             ],
-        }]
-        if components[0]['components']:
-            payloads[-1]['components'] = components
+        } for i in range(0, min(len(actions), 25), 5)]
 
-    for payload in payloads:
-        message_ok, _ = _discord_api_post(f"channels/{configured_channel_id}/messages", payload)
-        if not message_ok:
-            return False
-    return True
+    from .discord_delivery import enqueue_discord
+
+    return enqueue_discord(token, configured_channel_id, payloads)
 
 
 def send_telegram_chat_message(chat_id, body, parse_mode=None, message_thread_id=None, reply_markup=None):
@@ -774,35 +680,24 @@ def _defer_telegram_response(method, payload, info, **kwargs):
     return queued
 
 
-def _queue_bot_webhook_message(provider_name, webhook_url, payload):
-    webhook_url = str(webhook_url or "").strip()
-    if not webhook_url:
-        return False
-
-    delivered, response_body = post_json(webhook_url, payload, timeout=10)
-    if delivered:
-        append_notification_log(f"{provider_name}: delivered webhook message")
-        return True
-
-    append_notification_log(
-        f"{provider_name}: webhook delivery failed: {response_body}",
-    )
-    return False
-
-
 def _send_discord_webhook_message(body):
-    webhook_url = _get_config("discord_webhook_url")
-    username = str(_get_config("discord_webhook_username") or brand_text("Group Test Manager")).strip() or brand_text("Group Test Manager")
+    from .discord_delivery import enqueue_discord, webhook_config, webhook_destination
+
+    url = webhook_config(_get_config('discord_webhook_url'))
+    if not url:
+        return False
+    username = discord_webhook_username()
     payloads = [
         {**payload, "username": username}
         for payload in _build_discord_message_payloads(body)
     ]
 
-    for payload in payloads:
-        if not _queue_bot_webhook_message("discord", webhook_url, payload):
-            return False
+    return enqueue_discord(url, webhook_destination(url), payloads, webhook=True)
 
-    return bool(payloads)
+
+def discord_webhook_username():
+    default = brand_text('Group Test Manager')
+    return (str(_get_config('discord_webhook_username') or default).strip() or default)[:80]
 
 
 def root_plain_text(body):
@@ -893,19 +788,18 @@ def _root_status_text(body, buttons):
     return text
 
 
-# Uniform transport seam: every adapter accepts (user, subject, body) and returns a
-# truthy delivery result. Chat providers have no message subject, so they accept and
-# ignore it rather than forcing callers to special-case by channel.
-def _deliver_email(user, subject, body):
+def _deliver_email(user, subject, body, *, report_outcome=False):
+    if report_outcome:
+        return send_mailjet_message(user, subject, body, report_outcome=True)
     return send_mailjet_message(user, subject, body)
 
 
-def _deliver_telegram(user, subject, body):
-    return send_telegram_message(user, body)
+def _deliver_telegram(user, subject, body, *, group_test_id=None):
+    return send_telegram_message(user, body, report_outcome=True, group_test_id=group_test_id)
 
 
-def _deliver_discord(user, subject, body):
-    return send_discord_message(user, body)
+def _deliver_discord(user, subject, body, **kwargs):
+    return send_discord_message(user, body, **kwargs)
 
 
 def _deliver_root(user, subject, body):
@@ -929,9 +823,10 @@ _CHANNEL_SENDERS = {
 
 
 def _with_telegram_admission(bot_token, method_name, payload, operation, *, personal=False,
-                             require_private_interaction=False, settings=None):
+                             require_private_interaction=False, settings=None, read_only_diagnostic=False):
     get_setting = _get_config if settings is None else settings.get
-    if str(get_setting('telegram_outbound_suspended') or '').lower() == 'true':
+    diagnostic = read_only_diagnostic and method_name in {'getMe', 'getWebhookInfo'}
+    if not diagnostic and str(get_setting('telegram_outbound_suspended') or '').lower() == 'true':
         raise TelegramFailure('suspended', 'Telegram outbound activity is suspended.')
     if method_name not in {'getMe', 'getWebhookInfo', 'setWebhook'}:
         from .telegram_ownership import SETTING, verify_webhook_owner
@@ -972,7 +867,8 @@ def _with_telegram_admission(bot_token, method_name, payload, operation, *, pers
         raise
 
 
-def _telegram_api_post(method_name, payload, *, personal=False, require_private_interaction=False, settings=None):
+def _telegram_api_post(method_name, payload, *, personal=False, require_private_interaction=False, settings=None,
+                       read_only_diagnostic=False):
     from .telegram_health import measure
 
     get_setting = _get_config if settings is None else settings.get
@@ -1001,6 +897,7 @@ def _telegram_api_post(method_name, payload, *, personal=False, require_private_
             return _with_telegram_admission(
                 bot_token, method_name, payload, lambda: call_telegram(bot_token, method_name, payload),
                 personal=personal, require_private_interaction=require_private_interaction, settings=settings,
+                read_only_diagnostic=read_only_diagnostic,
             )
 
         try:
@@ -1024,7 +921,7 @@ def _telegram_api_post(method_name, payload, *, personal=False, require_private_
         if outcome.deferred:
             measure(bot_token, 'deferred')
         category = exc.code if exc.code != 'flood_control' else None
-        if category not in {None, 'uncertain', 'credentials_invalid', 'permission_denied'}:
+        if category not in {None, 'uncertain', 'credentials_invalid', 'permission_denied', 'webhook_owner_unverified'}:
             category = 'permanent_failure' if not outcome.deferred else None
         if category:
             measure(bot_token, category)
@@ -1115,7 +1012,7 @@ def send_password_reset(user, link, *, channel):
         _account_security_delivery.reset(mark_sensitive)
 
 
-def send_group_test_notification(test, user, template, amount_owed=None):
+def send_group_test_notification(test, user, template, amount_owed=None, *, report_outcome=False):
     context = {
         "username": user.username,
         "amount_owed": f"{amount_owed:.2f}" if amount_owed is not None else "",
@@ -1127,6 +1024,9 @@ def send_group_test_notification(test, user, template, amount_owed=None):
     bodies = template_bodies(template, context)
 
     channel = user.notification_channel or "email"
+    if report_outcome or channel in {'discord', 'telegram'}:
+        return send_notification_message(user, channel, email_subject, select_template_body(bodies, channel),
+                                         email_body=bodies['email'], report_outcome=report_outcome, group_test_id=test.id)
     return send_notification_message(user, channel, email_subject, select_template_body(bodies, channel))
 
 

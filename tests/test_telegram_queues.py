@@ -11,7 +11,8 @@ import pytest
 from sqlalchemy.exc import OperationalError
 
 from app import create_app, db
-from app.models import GroupTest, NotificationConfig, RootOutbox, TelegramDelivery, TelegramInbox, TelegramInteraction, TelegramStatusDigestEvent, User
+from app.discord_delivery import complete_delivery, next_delivery
+from app.models import GroupTest, NotificationConfig, Participation, RootOutbox, TelegramDelivery, TelegramInbox, TelegramInteraction, TelegramStatusDigestEvent, User
 from app.routes import _queue_status_update
 from app.telegram_batching import batch_announcement, plain_html
 from app.telegram_delivery import add_broadcast, plan_next_digest, process_next_delivery, reconcile_digests, status_targets
@@ -145,10 +146,12 @@ def test_solitary_digest_and_provider_retry_do_not_resend_success(app):
         with patch('app.telegram_delivery._telegram_api_post', side_effect=[
             (False, {'error': 'flood_control', 'retry_after': 600}),
             (True, {'result': {'message_id': 123}}),
-        ]) as telegram, patch('app.telegram_delivery._discord_api_post', return_value=(True, {'id': '5'})) as discord:
+        ]) as telegram:
             assert process_next_delivery()
             assert process_next_delivery()
-            assert process_next_delivery()
+            row_id, attempt, destination, private, _ = next_delivery(CONFIG['discord_bot_token'])
+            assert (destination, private) == ('123', False)
+            complete_delivery(row_id, attempt, ('delivered', None, '5'))
             assert not process_next_delivery()
             reconcile_digests(datetime.utcnow())
             assert event.sent_at is None
@@ -161,7 +164,7 @@ def test_solitary_digest_and_provider_retry_do_not_resend_success(app):
             assert not process_next_delivery()
             assert telegram.call_count == 2
             assert telegram.call_args.args[1]['message_thread_id'] == 7
-            discord.assert_called_once()
+            assert next_delivery(CONFIG['discord_bot_token']) is None
         assert RootOutbox.query.filter_by(event_key=f'announcement:{event.delivery_key}:0').count() == 1
         reconcile_digests(datetime.utcnow())
         assert event.sent_at is not None
@@ -268,6 +271,59 @@ def test_ambiguous_interactive_send_is_not_replayed(app):
         assert send_telegram_interactive_message('84', 'test', continuation={'kind': 'plain'}) is None
         api.assert_called_once()
         assert TelegramDelivery.query.filter_by(provider='response').count() == count
+
+
+def test_deferred_group_notification_rechecks_opt_out_without_email_fallback(app):
+    from app.notifications import send_notification_message
+    from app.telegram_responses import process_next_response
+
+    with app.app_context():
+        user = User(username='opt-out', email='opt-out@example.test', password_hash='fixture',
+                    telegram_chat_id='985', telegram_user_id='985', notification_channel='telegram')
+        db.session.add(user)
+        db.session.flush()
+        test = GroupTest(title='Deferred notification', status='testing', created_by=user.id)
+        db.session.add(test)
+        db.session.flush()
+        db.session.add(Participation(group_test_id=test.id, user_id=user.id, approved=True))
+        db.session.commit()
+        with patch('app.notifications._telegram_api_post', return_value=(False, {'error': 'flood_control'})) as api, \
+                patch('app.notifications.send_mailjet_message') as email:
+            assert send_notification_message(user, 'telegram', 'Notice', 'Body', report_outcome=True,
+                                             group_test_id=test.id) == 'queued'
+            row = TelegramDelivery.query.filter_by(provider='response', state='pending').one()
+            row.available_at = datetime.utcnow() - timedelta(seconds=1)
+            user.receive_group_test_notifications = False
+            db.session.commit()
+            assert process_next_response()
+            assert row.state == 'suppressed'
+            api.assert_called_once()
+            email.assert_not_called()
+
+
+def test_health_snapshot_rejects_old_worker_after_replacement(app, monkeypatch):
+    from app import worker_health
+
+    stamp = 1000
+    monkeypatch.setattr(worker_health, 'time', lambda: stamp)
+    with app.app_context():
+        old = worker_health.WorkerHealth()
+        old.publish()
+        stamp += 1
+        new = worker_health.WorkerHealth()
+        for state in ('retrying', 'working', 'idle'):
+            new.observe('analysis', state)
+        new.publish()
+        stamp += 1
+        old.publish(stopping=True)
+        snapshot = worker_health.worker_dashboard()
+        assert snapshot['state'] == 'Running'
+        assert snapshot['age'] == 1
+        assert snapshot['services']['analysis']['failures'] == snapshot['services']['analysis']['recoveries'] == 1
+        stamp += 121
+        assert worker_health.worker_dashboard()['state'] == 'Stale'
+        old.publish()
+        assert worker_health.worker_dashboard()['age'] == 0
 
 
 def test_membership_webhook_requires_secret_and_reauthorizes_only_after_private_message(app):

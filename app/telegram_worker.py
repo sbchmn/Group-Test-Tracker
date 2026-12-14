@@ -3,6 +3,10 @@
 import time
 from datetime import datetime
 
+from flask import current_app
+from sqlalchemy import inspect
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+
 from . import db
 from .models import TelegramDelivery, TelegramInbox
 from .saas import subscription_access_allowed, subscription_is_readonly
@@ -61,24 +65,64 @@ def poll_interactions(maintenance=False):
 
     if subscription_is_readonly() or not subscription_access_allowed():
         return False
+    retry = current_app.extensions.setdefault('telegram_maintenance_retry', {})
     for label, operation in (
         ('interaction_cleanup', cleanup_due_interactions), ('moderation', maintain_messages), ('notices', deliver_notices),
     ):
+        if time.monotonic() < retry.get(label, (0, 0))[1]:
+            continue
         try:
             operation()
         except Exception as exc:
             db.session.rollback()
-            from flask import current_app
-            current_app.logger.error('Telegram workflow maintenance failed: operation=%s type=%s',
-                                     label, type(exc).__name__)
+            failures = retry.get(label, (0, 0))[0] + 1
+            hint = _maintenance_failure_hint(label, exc)
+            delay = 60 if hint == 'migration_required' else min(60, 2 ** min(failures, 6))
+            retry[label] = (failures, time.monotonic() + delay)
+            current_app.logger.error('Telegram workflow maintenance failed: operation=%s type=%s category=%s retry_in=%ss',
+                                     label, type(exc).__name__, hint, delay)
+            if hint == 'migration_required':
+                current_app.logger.error(
+                    'B/S/T notices require bst_notices.started_at and bst_notices.delivery_error '
+                    '(migration 2b7c8de42f19). Check db current against the worker database before applying migrations.'
+                )
+        else:
+            retry.pop(label, None)
     return False
 
 
-def run_queue(app, poll, stopped, *, maintains=True, interval=0.25):
+def _maintenance_failure_hint(label, exc):
+    if not isinstance(exc, DBAPIError):
+        return 'internal_error'
+    if exc.connection_invalidated:
+        return 'database_connection_lost'
+    original = exc.orig
+    if label == 'notices':
+        state = getattr(original, 'sqlstate', None) or getattr(original, 'pgcode', None)
+        if state in {'42P01', '42703'} or (
+            db.engine.dialect.name in {'mysql', 'mariadb'} and original.args[:1] in {(1054,), (1146,)}
+        ):
+            return 'migration_required'
+        if getattr(original, 'sqlite_errorname', None) == 'SQLITE_ERROR':
+            try:
+                inspector = inspect(db.engine)
+                if not inspector.has_table('bst_notices') or not {'started_at', 'delivery_error'} <= {
+                    column['name'] for column in inspector.get_columns('bst_notices')
+                }:
+                    return 'migration_required'
+            except SQLAlchemyError:
+                return 'database_schema_check_failed'
+    return 'database_operation_failed'
+
+
+def run_queue(app, poll, stopped, *, maintains=True, interval=0.25, observe=None):
     next_maintenance = 0
+    failures = 0
     while not stopped.is_set():
         with app.app_context():
             try:
+                if observe:
+                    observe('working')
                 maintenance = maintains and time.monotonic() >= next_maintenance
                 worked = poll(maintenance=maintenance)
                 if maintenance:
@@ -88,7 +132,19 @@ def run_queue(app, poll, stopped, *, maintains=True, interval=0.25):
                     next_maintenance = time.monotonic() + 60
             except Exception as exc:
                 db.session.rollback()
-                app.logger.error('Telegram queue poll failed: queue=%s type=%s', poll.__name__, type(exc).__name__)
-                worked = False
+                failures += 1
+                delay = min(60, 2 ** min(failures, 6))
+                if observe:
+                    observe('retrying')
+                app.logger.error('Telegram queue poll failed: queue=%s type=%s retry_in=%ss',
+                                 poll.__name__, type(exc).__name__, delay)
+            else:
+                failures = 0
+                if observe:
+                    degraded = poll is poll_interactions and app.extensions.get('telegram_maintenance_retry')
+                    observe('degraded' if degraded else 'idle')
+        if failures:
+            stopped.wait(delay)
+            continue
         if not worked:
             stopped.wait(interval)

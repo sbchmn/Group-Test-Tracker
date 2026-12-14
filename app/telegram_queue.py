@@ -95,13 +95,16 @@ def enqueue_update(typed, kind, origin, bot_id):
     return 'accepted'
 
 
-def reap(model, now):
-    db.session.execute(update(model).where(model.state == 'processing', model.available_at <= now).values(
+def reap(model, now, *, providers=None):
+    scope = update(model)
+    if providers is not None:
+        scope = scope.where(model.provider.in_(providers))
+    db.session.execute(scope.where(model.state == 'processing', model.available_at <= now).values(
         state='uncertain', error='worker_interrupted', finished_at=now, payload=None,
     ))
-    db.session.execute(update(model).where(
+    expired = db.session.execute(scope.where(
         model.state.in_(('pending', 'preparing')), model.expires_at <= now,
-    ).values(state='expired', error='delivery_expired', finished_at=now, payload=None))
+    ).values(state='expired', error='delivery_expired', finished_at=now, payload=None)).rowcount
     cutoff = now - _RETENTION
     if model is TelegramDelivery:
         # Retain all provider outcomes for an event together. Otherwise an older
@@ -114,6 +117,8 @@ def reap(model, now):
     else:
         db.session.execute(delete(model).where(model.finished_at < cutoff))
     db.session.commit()
+    if expired > 0:
+        current_app.logger.warning('Durable queue entries expired: queue=%s count=%s', model.__tablename__, expired)
 
 
 def claim(model, selection, now):

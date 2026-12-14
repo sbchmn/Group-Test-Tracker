@@ -306,6 +306,15 @@ def create_app(config_overrides=None):
             result = send_due_user_digests()
             click.echo(f"Digest delivery complete: users={result.get('users', 0)} events={result.get('events', 0)}")
 
+    @app.cli.command('run-worker')
+    @click.option('--once', is_flag=True, help='Run one polling cycle without connecting a Discord gateway.')
+    @click.option('--poll-seconds', type=click.IntRange(1, 60), default=5, show_default=True)
+    def general_worker(once, poll_seconds):
+        """Run the tenant's supervised background services."""
+        from .worker import run_worker
+
+        run_worker(app, once=once, poll_seconds=poll_seconds)
+
     @app.cli.command('result-analysis-worker')
     @click.option('--once', is_flag=True, help='Poll each Telegram queue and process at most one analysis run, then exit.')
     @click.option('--poll-seconds', type=click.IntRange(1, 60), default=5, show_default=True)
@@ -381,7 +390,7 @@ def create_app(config_overrides=None):
         report_instance_event('status', {
             **instance_status_payload(component='discord-bot-worker', ready=True),
         })
-        discord_bot.main()
+        discord_bot.main(app)
 
     # === Shell context for easy debugging ===
     @app.shell_context_processor

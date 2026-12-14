@@ -59,7 +59,7 @@ class BSTTests(unittest.TestCase):
         self.patches = [patch('app.bst_service._telegram_api_post', side_effect=api),
                         patch('app.bst_bot._telegram_api_post', side_effect=api),
                         patch('app.notifications._telegram_api_post', side_effect=api),
-                        patch('app.bst_service.send_notification_message', return_value=True),
+                        patch('app.bst_service.send_notification_message', return_value='accepted'),
                         patch('app.bst_service.send_mailjet_message', return_value=True),
                         patch('app.bst_moderation.delete_telegram_message_outcome', return_value=DELETED)]
         for item in self.patches:
@@ -280,9 +280,10 @@ class BSTTests(unittest.TestCase):
         db.session.commit()
         vendor = self.vendor()
         self.assertEqual([n.recipient for n in BSTNotice.query.all()], [f'gtm:{self.admin.id}'])
-        with patch('app.bst_service.send_notification_message', return_value=True) as deliver:
+        with patch('app.bst_service.send_notification_message', return_value='queued') as deliver:
             bst.deliver_notices()
         self.assertEqual(deliver.call_args.args[1], 'discord')
+        self.assertEqual(deliver.call_args.kwargs['discord_event_key'], f'bst-notice:{BSTNotice.query.one().id}')
         self.assertTrue(BSTNotice.query.one().complete)
 
     def test_every_unapproved_sender_is_removed_in_exact_topic_only(self):
@@ -473,7 +474,7 @@ class BSTTests(unittest.TestCase):
         vendor.draft = dict(DATA, vendor_name='<img src=x onerror=alert(1)>')
         db.session.commit()
         bst.submit(vendor, vendor.version)
-        with patch('app.bst_service.send_notification_message', return_value=True) as deliver:
+        with patch('app.bst_service.send_notification_message', return_value='accepted') as deliver:
             bst.deliver_notices()
         email_body = deliver.call_args.kwargs['email_body']
         self.assertNotIn('<img', email_body)
@@ -538,16 +539,18 @@ class BSTTests(unittest.TestCase):
         self.dm('This is not a denial reason.', uid=7)
         self.assertEqual(vendor.status, 'pending')
 
-    def test_notification_exceptions_are_bounded_and_do_not_retry_forever(self):
+    def test_notice_is_not_replayed_after_an_exception_during_send(self):
         self.vendor()
         row = BSTNotice.query.one()
-        with patch('app.bst_service.send_notification_message', side_effect=RuntimeError('transport unavailable')):
-            for _ in range(5):
-                row.next_attempt_at = datetime.utcnow() - timedelta(seconds=1)
-                db.session.commit()
-                bst.deliver_notices()
+        with patch('app.bst_service.send_notification_message', side_effect=RuntimeError('receipt lost')) as send:
+            bst.deliver_notices()
+            row.next_attempt_at = datetime.utcnow() - timedelta(seconds=1)
+            db.session.commit()
+            bst.deliver_notices()
+        send.assert_called_once()
         self.assertTrue(row.complete)
-        self.assertEqual(row.attempts, 5)
+        self.assertEqual(row.attempts, 1)
+        self.assertEqual(row.delivery_error, 'uncertain')
 
     def test_vendor_notice_respects_flood_pause_and_stops_on_permanent_failure(self):
         notice_event = bst.event(self.topic, 'decision')
@@ -592,7 +595,7 @@ class BSTTests(unittest.TestCase):
         db.session.commit()
         self.vendor()
         self.assertEqual(BSTNotice.query.filter_by(recipient=f'gtm:{group_admin.id}').count(), 1)
-        with patch('app.bst_service.send_notification_message', return_value=True) as send:
+        with patch('app.bst_service.send_notification_message', return_value='accepted') as send:
             bst.deliver_notices()
         channels = [call.args[1] for call in send.call_args_list]
         self.assertIn('email', channels)

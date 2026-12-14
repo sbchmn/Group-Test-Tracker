@@ -4,8 +4,8 @@ from datetime import datetime, timedelta
 
 from . import db
 from .models import (
-    BSTConversation, BSTEvent, BSTMessage, BSTTopic, BotCommandMessage, PublicResult, ResultAnalysisRun, TelegramInteraction,
-    TelegramCommandTemplate, User,
+    BSTConversation, BSTEvent, BSTMessage, BSTTopic, BotCommandMessage, GroupTest, Participation, PublicResult,
+    ResultAnalysisRun, TelegramInteraction, TelegramCommandTemplate, User,
 )
 
 
@@ -39,8 +39,14 @@ def response_is_current(workflow):
     if kind == 'personal':
         from .notifications import telegram_private_destination
         user = db.session.get(User, workflow['user'])
-        return bool(user and user.notification_channel == 'telegram'
-                    and telegram_private_destination(user) == workflow['chat'])
+        if not user or user.notification_channel != 'telegram' or telegram_private_destination(user) != workflow['chat']:
+            return False
+        if (test_id := workflow.get('group_test_id')) is None:
+            return True
+        test = db.session.get(GroupTest, test_id)
+        return bool(user.receive_group_test_notifications and test and test.can_user_see(user)
+                    and Participation.query.filter_by(group_test_id=test_id, user_id=user.id, approved=True,
+                                                      denied=False).first())
     return kind in {None, 'plain', 'coa_prompt', 'publicresults'}
 
 

@@ -84,11 +84,12 @@ Apply migrations before starting the updated web and worker processes:
 python -m flask --app app:create_app db upgrade
 ```
 
-Restart the existing web and result-analysis processes after applying migrations
-and **re-register the webhook from Telegram Config**. The existing worker polls
-cleanup independently of analysis. No new process, scheduler, or paid component
-is required. Expired menus reject navigation even if a cleanup task is waiting
-for capacity. Check Telegram Health for queue delays and permission errors.
+Restart the web and shared `run-worker` processes after applying migrations and
+**re-register the webhook from Telegram Config**. The worker polls cleanup
+independently of analysis and does not require the analysis entitlement for
+Telegram. Do not leave the legacy worker running alongside it. Expired menus
+reject navigation even when cleanup is waiting for capacity. Check Telegram
+Health for queue delays and permission errors.
 
 Ownership and expiry are stored in `telegram_interactions`, so web-worker
 restarts do not lose pending cleanup. Deletion work uses a short database lease

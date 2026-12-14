@@ -131,8 +131,8 @@ API file downloads are limited to 20 MiB or the lower workflow limit.
    verify that both processes see and can write the same volume. Deployments
    must use one bot with one shared database. Preserve the SQLite sidecar across
    upgrades; it also holds authorization and suppression state.
-3. Start the existing web and result-analysis worker processes using their
-   unchanged `Procfile` commands. Configure the HTTPS Service Base URL for all
+3. Start the web and one `run-worker` process using the `Procfile` commands.
+   Stop legacy worker processes before activating this topology. Configure the HTTPS Service Base URL for all
    notification links, including account resets and worker-generated messages.
    A managed public URL takes precedence. Without either configured base,
    interactive workflows that allow a fallback use the current request host;
@@ -145,6 +145,13 @@ API file downloads are limited to 20 MiB or the lower workflow limit.
 5. On a test bot, verify account linking, a public results menu, a permitted
    B/S/T action, COA intake and cleanup, and a status announcement. Do not use
    production credentials for automated tests.
+
+The shared worker runs separate Telegram inbox, callback, response, broadcast,
+and maintenance loops. Discord owns its bot session and polls only Discord
+delivery rows; Telegram and Root broadcasts progress separately. The Discord
+gateway lease coordinates workers using the same tenant database, not bots
+shared across independent deployments. Keep one bot per tenant. Do not replay
+uncertain work during rollback; review the destination first.
 
 **Suspend Telegram outbound activity** is the new Telegram Config switch. It
 blocks new API calls after workers read the committed setting; already admitted
@@ -195,6 +202,14 @@ links issued by this version require this version's completion endpoint.
 
 ## Behavior and compliance traceability
 
+Use Telegram Configuration to compare recent webhook intake with inbox heartbeats
+and outbound outcomes. A re-registration warning means this database cannot verify
+ownership; do not register over another deployment's webhook. The authorized
+status check still works during outbound suspension. In Bot Integrations, the
+worker heartbeat is independent of provider availability; stale data is not a
+health signal. See the [scheduler inventory](../README.md#scheduler-ownership)
+for worker, CLI, and external task ownership.
+
 | Requirement | Safeguard and location | Automated evidence | Operational dependency or limitation |
 |---|---|---|---|
 | Bot API methods and file limits | `app/telegram_client.py` uses typed methods and bounded streaming | `test_telegram_aiogram.py`, `test_notifications.py` | No live Telegram traffic was used for development |
@@ -204,6 +219,17 @@ links issued by this version require this version's completion endpoint.
 | Credentials and chat privacy | `app/telegram_client.py` returns safe error categories; `app/password_reset.py` binds the link to current account state | `test_telegram_aiogram.py`, `test_notifications.py` | Review historic debug logs, proxy configuration, and provider retention |
 | B/S/T, COA, public results, and group mentions | Existing workflows run from the inbox; digests use independently tracked batches | `test_bst.py`, `test_telegram_interactions.py`, `test_telegram_review_cleanup.py`, `test_notifications.py`, `test_telegram_queues.py` | Live operator checks still needed |
 | Queue outcomes and health | `app/telegram_responses.py` stores encrypted response work; `app/telegram_health.py` stores aggregate API and queue health | `test_telegram_queues.py`, `test_telegram_interactions.py`, `test_security.py` | No universal exactly-once send guarantee; investigate uncertain jobs before resending |
+| Core worker and notice maintenance | `app/worker.py` supervises independent queues; `app/telegram_worker.py` backs off notice errors and identifies missing notice columns | `test_worker.py` | Verify migration and heartbeat in the worker's own environment |
+| Independent Discord delivery | `app/discord_delivery.py` defers explicit rate limits, encrypts DM jobs, and never replays uncertain sends | `test_notifications.py`, `test_telegram_queues.py` | Live delivery, Discord permissions, and deployment overlap require staging validation |
+| Discord ownership, synchronization, and interaction privacy | `app/discord_bot.py` and `app/discord_state.py` fence the tenant gateway, store command fingerprints, bound command admission, and keep replies ephemeral | `test_notifications.py` | Lease expiry cannot revoke a request already accepted by Discord; do not share one bot across separate tenant databases |
+
+Discord bot message sends use the public discord.py send interface and a stable
+nonce for each durable part. Incoming webhooks use a reused, separate webhook
+session and confirmed (`wait=True`) sends; the public webhook API does not expose
+a message nonce. Neither path promises exactly-once delivery. A visible
+rate-limit response defers background work, while a connection failure after
+message creation began can leave the result uncertain. No worker retries an
+uncertain part or publishes an expired ephemeral response.
 
 Review the [Bot API](https://core.telegram.org/bots/api), [rate guidance](https://core.telegram.org/bots/faq),
 [Bot Platform Developer Terms](https://telegram.org/tos/bot-developers),

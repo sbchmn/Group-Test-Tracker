@@ -7,6 +7,16 @@ identified explicitly below.
 
 ## Unreleased
 
+### 4.3 — Application worker
+
+- Added a single tenant worker entry point for Telegram, Discord, certificate maintenance, and entitled AI analysis. The old CLI entry points remain available for existing deployments.
+- Moved Discord bot notifications to a durable queue consumed by discord.py. Private payloads are encrypted and rechecked against current account preferences before delivery. Discord retries no longer hold up Telegram or Root announcements, and uncertain sends are not replayed.
+- Added Discord queue and gateway indicators to Bot Integrations and moved basic slash-command acknowledgments ahead of database checks.
+- Finished the Discord transport migration with durable public webhooks, persistent destination blocks and rate pauses, restart-safe command synchronization, and separate queued versus accepted counts for participant notifications.
+- B/S/T notice maintenance now reports likely schema mismatches without printing SQL or private data, and backs off without stalling unrelated maintenance.
+- Telegram no longer falls back to email after a queued, deferred, or uncertain send. Deferred group-test notices recheck participation and notification preferences, and B/S/T notices stop retrying an ambiguous send.
+- Added worker heartbeat and service-state reporting, Telegram webhook ownership and backlog warnings, and separate participant notification outcome counts. Documented who owns each recurring task, including the separate email digest schedule.
+
 ### Telegram and account security
 
 - Moved Telegram API calls and typed webhook routing to Aiogram. Added shared rate reservations, flood-control pauses, and an outbound suspension switch.

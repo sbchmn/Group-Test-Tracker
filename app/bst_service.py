@@ -373,6 +373,16 @@ def conversation(uid, state=None):
     return state
 
 
+def _notice_notification_outcome(admin, channel, row, email_body):
+    code = send_notification_message(
+        admin, channel, row.subject, row.body, email_body=email_body,
+        report_outcome=True, discord_event_key=f'bst-notice:{row.id}' if channel == 'discord' else None,
+    )
+    if code == 'deferred':
+        return DeliveryOutcome(False, 'busy')
+    return DeliveryOutcome(code in {'queued', 'accepted', 'delivered'}, code)
+
+
 def deliver_notices():
     now = datetime.utcnow()
     BSTNotice.query.filter(
@@ -391,6 +401,7 @@ def deliver_notices():
             continue
         db.session.refresh(row)
         result = DeliveryOutcome(False, 'provider_rejected')
+        sending = False
         try:
             kind, recipient = row.recipient.split(':', 1)
             source_event = db.session.get(BSTEvent, row.event_id)
@@ -417,26 +428,29 @@ def deliver_notices():
                     if allowed:
                         email_body = html.escape(row.body).replace('\n', '<br>')
                         channel = admin.notification_channel or 'email'
+                        sending = True
                         if channel == 'telegram':
                             chat_id = telegram_private_destination(admin)
                             result = (DeliveryOutcome.from_response(*_telegram_api_post(
                                 'sendMessage', {'chat_id': chat_id, 'text': row.body}, personal=True,
                             )) if chat_id else DeliveryOutcome(False, 'destination_not_started'))
                             if not (result.delivered or result.deferred or result.uncertain):
-                                sent = send_notification_message(admin, 'email', row.subject, row.body, email_body=email_body)
-                                result = DeliveryOutcome(sent, 'email_fallback' if sent else 'provider_rejected')
+                                result = _notice_notification_outcome(admin, 'email', row, email_body)
                         else:
-                            sent = send_notification_message(admin, channel, row.subject, row.body, email_body=email_body)
-                            result = DeliveryOutcome(sent, 'delivered' if sent else 'provider_rejected')
+                            result = _notice_notification_outcome(admin, channel, row, email_body)
             elif kind == 'tg' and recipient.isascii() and recipient.isdigit() and int(recipient) > 0:
+                sending = True
                 result = DeliveryOutcome.from_response(*_telegram_api_post(
                     'sendMessage', {'chat_id': recipient, 'text': row.body}, personal=True, require_private_interaction=True,
                 ))
             else:
                 result = DeliveryOutcome(False, 'recipient_not_authorized')
-        except Exception:
+        except Exception as exc:
             db.session.rollback()
-            current_app.logger.exception('BST notification delivery failed notice=%s', row.id)
+            if sending:
+                result = DeliveryOutcome(False, 'uncertain')
+            current_app.logger.error('BST notification delivery failed: notice=%s category=%s type=%s',
+                                     row.id, result.code, type(exc).__name__)
         if not result.deferred:
             row.attempts += 1
         row.complete = not result.deferred and (result.code != 'provider_rejected' or row.attempts >= 5)

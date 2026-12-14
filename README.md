@@ -161,21 +161,81 @@ flask --app app create-admin --username admin --email admin@example.com --passwo
 python run.py
 ```
 
-Run the result-analysis worker in a separate terminal/process when automated analysis is enabled:
+Run one background worker in a separate terminal/process, including on Core deployments:
 
 ```bash
-python -m flask --app app:create_app result-analysis-worker
+python -m flask --app app:create_app run-worker
 ```
 
-Use `python -m flask --app app:create_app result-analysis-worker --once` for a single-job operational check. The included `Procfile` defines `result-analysis-worker` as a separate process type. In DigitalOcean's Run Command field, enter only the command after the Procfile process label; do not include `result-analysis-worker:`.
+The worker handles Telegram queues, certificate cleanup, and entitled Discord and
+AI services. Run `python -m flask --app app:create_app run-worker --once` to process
+one cycle without launching the Discord gateway. That command can perform real
+work; use a disposable database for a smoke test. Do not run the legacy
+`result-analysis-worker` or `run-discord-bot` commands alongside `run-worker`.
 
-Run the Discord gateway bot as a separate worker when Discord commands are enabled:
+The web and worker must use the same `DATABASE_URL` and `SECRET_KEY`. Discord commands
+synchronize when the application, command definitions, or configured scope changes,
+not on every gateway restart. Administrators can also use **Admin Settings →
+Bot Integrations → Discord → Synchronize Commands**; the worker checks for that
+request every five seconds, reloads active custom commands, and shows the latest
+result. With a Guild ID, commands synchronize to that guild and globally; without
+one, they synchronize globally only. Discord can take longer to propagate global
+commands. Existing schedules for the separate `send-user-digests` email command
+are unchanged.
 
-```bash
-python -m app.discord_bot
-```
+#### Scheduler ownership
 
-The web and Discord worker components must use the same `DATABASE_URL`. Discord commands synchronize when the worker starts. Administrators can also use **Admin Settings → Bot Integrations → Discord → Synchronize Commands**; the worker polls for that durable request every five seconds, reloads active custom commands, and reports the latest result on the Bot Integrations page. With a Discord Guild ID configured, commands are synchronized both to that guild for immediate availability and globally for bot DMs; without one, they are synchronized globally only. Discord can take longer to propagate global commands.
+| Work | Authoritative scheduler | Recovery and overlap |
+| --- | --- | --- |
+| Telegram intake and callbacks | Tenant worker inbox and callback lanes; Flask only authenticates and enqueues updates | Per-chat ordering, callback priority, durable claims, and expired/interrupted job reaping. |
+| Telegram replies, status digests, new-test announcements, and Root outbox handoff | Tenant worker response and delivery lanes | Encrypted deferred responses, serialized digest planning, per-provider/part delivery records, and retention reaping. Root publication itself is polled externally by the Root bridge. |
+| Telegram temporary-message and interaction cleanup; B/S/T moderation retries, notices, and expired conversations | Tenant worker interaction-maintenance lane | Time-based database records and per-operation backoff. Claimed notices with an unknown send outcome are not replayed. |
+| Discord gateway, command synchronization, and Discord outbox | Entitled Discord service in the tenant worker | Tenant-database gateway lease, bounded command retry and delivery expiration. |
+| AI analysis and removed certificate/object cleanup | Separate analysis and storage loops in the tenant worker | Analysis lease/attempt tracking; storage cleanup checks that a removed object is no longer referenced. Manual certificate handling does not require AI. |
+| Opt-in personal email digests | Existing operator-managed schedule invoking `flask --app run.py send-user-digests` | Run a single non-overlapping schedule per tenant; it is **not** started by `run-worker` or provisioned by the control plane. Mailjet acceptance is recorded per user. |
+| Account-link and password-reset expiration | Request-time validation, not a recurring worker job | Expired links are rejected on use. The repository does not schedule cleanup of old bot-link token rows or the Root nonce pruning helper. |
+| SaaS provisioning, lifecycle billing, support expiry, infrastructure checks, backups, and decommissioning | The separate SaaS **control-plane** worker | Hourly/daily idempotency keys and leased control-plane jobs; never duplicate these jobs in a tenant worker. |
+| Database schema upgrades | Managed `PRE_DEPLOY` job (manual CLI for standalone installs) | Deployment step, not a recurring job; normal Gunicorn startup does not run it. |
+
+On legacy topology, `result-analysis-worker` owns the Telegram, analysis, and
+storage loops, and `run-discord-bot` owns Discord. Do not run those entry points
+alongside `run-worker`. Check existing customer-side schedules before cutover:
+the repositories cannot show external schedules that operators configured separately.
+
+**Bot Integrations → Background processing** reports the general worker's last
+database-backed heartbeat, loop failures and recoveries, pool use, and AI queue
+state. It does not assert provider health from configuration alone. **Telegram
+Configuration** separates accepted updates from inbox activity, ownership
+observations, and outbound outcomes. If ownership is unverified after upgrading,
+check the live webhook and confirm that this deployment should own the bot before
+re-registering. The admin status check remains available during outbound
+suspension and does not register, unregister, or send anything.
+
+#### Discord operations
+
+- Configure one Discord bot per tenant. Gateway ownership is leased in the tenant
+  database. Two deployments with independent databases must not share a bot token;
+  tenant-local coordination cannot enforce ownership or a shared rate budget.
+- Background bot notices and explicitly configured public webhooks use the durable
+  queue. Private notices require a linked, active user who has selected Discord;
+  they never use the public webhook. Password reset links are not queued for Discord
+  and continue through the email fallback.
+- In **Bot Integrations**, review the gateway state, last connection, heartbeat
+  latency, command-sync status, queue age, rate pauses, and delivery outcomes.
+  The interaction latency values are means. Rate-limit counters only include
+  responses surfaced by discord.py, not every wait handled inside the library.
+- For invalid credentials, save a corrected token. For channel permission
+  failures, restore the bot's channel permissions; a relevant gateway permission
+  update can clear the block. A linked member can reopen a DM and use `/start` with
+  a profile link token. A blocked destination is not probed on a timer.
+- Use **Suspend Discord background delivery** to pause new background sends without
+  publishing interaction responses elsewhere. Pending messages still expire.
+  Investigate an uncertain result at the destination before resending. If a menu
+  expires or the worker restarts, reopen it with `/publicresults`.
+- A failed sync reports a retry or the need for review. Check the configured guild
+  and permissions before requesting it again. The worker refuses to overwrite a
+  scope containing unrecognized commands. If access to the former guild has been
+  removed, review its obsolete commands manually.
 
 ### 6. Complete the Legal Deployment Fields
 
@@ -494,7 +554,7 @@ Initial setup:
 3. Configure one or more providers: OpenAI, xAI Grok, or Anthropic Claude. Environment variables are preferred over database-stored keys.
 4. Keep unused providers disabled and choose one active provider.
 5. Use each provider's text-only connection test. Connection tests do not transmit a report.
-6. Start the separate `result-analysis-worker` process.
+6. Confirm the shared `run-worker` process is running.
 7. Enable automatic analysis only after the selected provider passes the fixture/operational checks.
 
 Workflow:
@@ -780,18 +840,29 @@ Check Admin -> Storage Config:
 3. Enable debug logging and inspect notification log in Admin -> Notification Config.
 4. For Telegram bot delivery, verify webhook registration status and that bot token includes full value (including colon separator).
 5. For Telegram status channel posts, verify status chat target format and optional thread suffix.
+6. For Discord, check **Bot Integrations** for an active gateway lease, invalid
+   credentials, and queue age. A queued notification has not been sent yet.
+   Confirm the worker uses the same database and secret as the web process.
+   Investigate uncertain sends before retrying them manually.
 
 ### Migration Errors
 
 1. Ensure virtual environment is active.
 2. Run `flask --app app db upgrade head`.
 3. Confirm DB URL credentials and network access.
+4. If logs show `operation=notices category=migration_required`, check
+   `python -m flask --app app:create_app db current` from the worker environment.
+   Revision `2b7c8de42f19` adds the required B/S/T notice fields. Apply migrations
+   through the normal pre-deploy process after confirming the database and backup.
+   Other `OperationalError` categories do not by themselves prove a missing migration.
 
 ### Result Analysis Stays Queued
 
-1. Confirm the `result-analysis-worker` process is running.
+1. Confirm the `run-worker` process is running and the tenant has the analysis entitlement.
 2. Confirm the selected provider is enabled and has a valid API key/model under Admin Settings -> Result Analysis.
-3. Run `python -m flask --app app:create_app result-analysis-worker --once` and inspect the safe run status shown on the edit page.
+3. If running an isolated check, stop the existing worker first and run
+   `python -m flask --app app:create_app run-worker --once`. Inspect the safe
+   run status shown on the edit page.
 4. Confirm object storage credentials can read uploaded reports; the web preview alone does not prove worker read access.
 
 ### Result Analysis Provider Test Fails

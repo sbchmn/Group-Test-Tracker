@@ -3,18 +3,20 @@ import json
 import os
 import tempfile
 import unittest
-from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import AsyncMock, Mock, patch
-from urllib.error import HTTPError
+import discord
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import SendMessage
 from flask import current_app
 from sqlalchemy.exc import IntegrityError
 
 from app import create_app, db
-from app.models import GroupTest, BotLinkToken, NotificationConfig, NotificationTemplate, Participation, PublicResult, RootOutbox, TelegramCommandTemplate, TelegramStatusDigestEvent, User, UserDigestEvent
+from app.discord_delivery import complete_delivery, gateway_lease, next_delivery, send_delivery
+from app.models import GroupTest, BotLinkToken, NotificationConfig, NotificationTemplate, Participation, PublicResult, RootOutbox, TelegramCommandTemplate, TelegramDelivery, TelegramStatusDigestEvent, User, UserDigestEvent
 from app.notifications import append_notification_log, read_notification_log, register_telegram_webhook, render_notification_template, send_discord_status_channel_message, send_mailjet_message, send_notification_message, send_password_reset, send_telegram_command_response, send_telegram_message, send_telegram_status_channel_message, set_telegram_commands
 from app.notifications import _send_discord_webhook_message, select_template_body, send_group_test_notification, send_root_message, template_bodies
 from tests.telegram_fixtures import api_message
@@ -451,18 +453,25 @@ class NotificationTests(unittest.TestCase):
             ])
             db.session.commit()
 
-            with patch("app.notifications._send_discord_dm_message", return_value=True) as mock_dm, \
-                 patch("app.notifications.post_json") as mock_post:
+            user = User(username="discorder", email="discorder@example.com", discord_user_id="555",
+                        notification_channel="discord", password_hash="fixture")
+            db.session.add(user)
+            db.session.commit()
+            with patch("app.notifications._send_discord_webhook_message") as mock_post, \
+                 patch("app.notifications.send_mailjet_message") as mock_mail:
                 result = send_notification_message(
-                    User(username="discorder", email="discorder@example.com", discord_user_id="555"),
-                    "discord",
-                    "Subject",
-                    "Discord body",
+                    user, "discord", "Subject", "Discord body",
                 )
+            queued = TelegramDelivery.query.filter_by(provider="discord_dm").one()
+            self.assertNotIn("Discord body", str(queued.payload))
+            self.assertNotIn("555", queued.destination)
+            work = next_delivery("bot-token")
+            self.assertEqual(work[2:4], ("555", True))
+            self.assertEqual(work[4]["content"], "Discord body")
 
         self.assertTrue(result)
-        mock_dm.assert_called_once_with("555", "Discord body")
         mock_post.assert_not_called()
+        mock_mail.assert_not_called()
 
     def test_unlinked_discord_user_never_reaches_the_shared_org_webhook(self):
         """A member with no linked Discord account must fall back to email.
@@ -478,7 +487,7 @@ class NotificationTests(unittest.TestCase):
             ])
             db.session.commit()
 
-            with patch("app.notifications.post_json") as mock_post, \
+            with patch("app.notifications._send_discord_webhook_message") as mock_post, \
                  patch("app.notifications.send_mailjet_message", return_value=True) as mock_mailjet:
                 result = send_notification_message(
                     User(username="alice", email="alice@example.com"),
@@ -496,39 +505,44 @@ class NotificationTests(unittest.TestCase):
         with self.app.app_context():
             db.create_all()
             db.session.add_all([
-                NotificationConfig(key="discord_webhook_url", value="https://discord.example/webhook"),
+                NotificationConfig(key="discord_webhook_url", value="https://discord.com/api/webhooks/123456789012345678/" + "a" * 60),
                 NotificationConfig(key="discord_webhook_username", value="Tracker Bot"),
             ])
             db.session.commit()
 
             body = "\n".join(f"line {index}" for index in range(400))
 
-            with patch("app.notifications.post_json", return_value=(True, "ok")) as mock_post:
-                result = _send_discord_webhook_message(body)
+            result = _send_discord_webhook_message(body)
+            rows = TelegramDelivery.query.filter_by(provider="disc_hook").order_by(TelegramDelivery.part).all()
+            payloads = [row.payload for row in rows]
 
         self.assertTrue(result)
         self.assertGreater(len(body), 2000)
-        self.assertGreater(mock_post.call_count, 1)
-        contents = [call.args[1]["content"] for call in mock_post.call_args_list]
+        self.assertGreater(len(rows), 1)
+        contents = [payload["content"] for payload in payloads]
         self.assertTrue(all(len(content) <= 2000 for content in contents))
         self.assertEqual("".join(contents).replace("\n", ""), body.replace("\n", ""))
-        self.assertTrue(all(call.args[1]["username"] == "Tracker Bot" for call in mock_post.call_args_list))
+        self.assertTrue(all(payload["username"] == "Tracker Bot" for payload in payloads))
 
     def test_discord_webhook_failure_on_an_early_chunk_stops_the_remaining_ones(self):
         with self.app.app_context():
             db.create_all()
+            url = "https://discord.com/api/webhooks/123456789012345678/" + "a" * 60
             db.session.add_all([
-                NotificationConfig(key="discord_webhook_url", value="https://discord.example/webhook"),
+                NotificationConfig(key="discord_webhook_url", value=url),
             ])
             db.session.commit()
 
             body = "\n".join(f"line {index}" for index in range(400))
 
-            with patch("app.notifications.post_json", return_value=(False, "429 rate limited")) as mock_post:
-                result = _send_discord_webhook_message(body)
-
-        self.assertFalse(result)
-        self.assertEqual(mock_post.call_count, 1)
+            self.assertTrue(_send_discord_webhook_message(body))
+            row_id, attempt, *args = next_delivery("", webhook=url)
+            webhook = Mock(send=AsyncMock(side_effect=TimeoutError()))
+            complete_delivery(row_id, attempt, asyncio.run(send_delivery(None, row_id, *args, webhook=webhook)))
+            self.assertIsNone(next_delivery("", webhook=url))
+            self.assertEqual(TelegramDelivery.query.filter_by(state="uncertain").count(), 1)
+            self.assertGreater(TelegramDelivery.query.filter_by(state="suppressed").count(), 0)
+            webhook.send.assert_awaited_once()
 
     def test_send_root_message_queues_a_broadcast_in_the_outbox(self):
         with self.app.app_context():
@@ -541,7 +555,7 @@ class NotificationTests(unittest.TestCase):
             db.session.commit()
 
             # Root accepts no pushes, so "delivered" here means accepted for pickup.
-            with patch("app.notifications.post_json") as mock_post:
+            with patch("app.notifications._send_discord_webhook_message") as mock_post:
                 result = send_root_message("Root body")
 
             queued = RootOutbox.query.one()
@@ -555,7 +569,7 @@ class NotificationTests(unittest.TestCase):
     def test_root_broadcast_is_refused_without_a_bound_status_channel(self):
         with self.app.app_context():
             db.create_all()
-            with patch("app.notifications.post_json") as mock_post:
+            with patch("app.notifications._send_discord_webhook_message") as mock_post:
                 result = send_root_message("Root body")
             self.assertFalse(result)
             self.assertEqual(RootOutbox.query.count(), 0)
@@ -748,38 +762,25 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(mock_send.call_args.args[1], "email")
         self.assertEqual(mock_send.call_args.args[3], "Email reset: https://example.test/reset#token")
 
-    def test_send_notification_message_routes_discord_to_discord_api(self):
+    def test_queued_discord_dm_is_suppressed_if_user_changes_preference(self):
         with self.app.app_context():
             db.create_all()
-            user = User(username="discorder", email="discorder@example.com", discord_user_id="987654321")
+            user = User(username="discorder", email="discorder@example.com", discord_user_id="987654321",
+                        notification_channel="discord")
             user.set_password("secret")
             db.session.add(user)
             db.session.add(NotificationConfig(key="discord_bot_token", value="123456:ABC"))
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                channel_response = Mock()
-                channel_response.read.return_value = b'{"id":"555"}'
-                channel_response.__enter__ = Mock(return_value=channel_response)
-                channel_response.__exit__ = Mock(return_value=False)
+            self.assertTrue(send_notification_message(user, "discord", "Subject", "Discord body"))
+            user.notification_channel = "email"
+            db.session.commit()
+            self.assertIsNone(next_delivery("123456:ABC"))
+            queued = TelegramDelivery.query.one()
+            self.assertEqual((queued.state, queued.error, queued.payload),
+                             ("suppressed", "recipient_not_authorized", None))
 
-                message_response = Mock()
-                message_response.read.return_value = b'{"id":"666"}'
-                message_response.__enter__ = Mock(return_value=message_response)
-                message_response.__exit__ = Mock(return_value=False)
-
-                mock_urlopen.side_effect = [channel_response, message_response]
-
-                result = send_notification_message(user, "discord", "Subject", "Discord body")
-
-        self.assertTrue(result)
-        self.assertEqual(mock_urlopen.call_count, 2)
-        first_request = mock_urlopen.call_args_list[0].args[0]
-        second_request = mock_urlopen.call_args_list[1].args[0]
-        self.assertIn("https://discord.com/api/v10/users/@me/channels", first_request.full_url)
-        self.assertIn("https://discord.com/api/v10/channels/555/messages", second_request.full_url)
-
-    def test_send_discord_status_channel_message_posts_to_discord_api(self):
+    def test_send_discord_status_channel_message_waits_for_gateway(self):
         with self.app.app_context():
             db.create_all()
             db.session.add_all([
@@ -788,18 +789,10 @@ class NotificationTests(unittest.TestCase):
             ])
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"id":"777"}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
-
-                result = send_discord_status_channel_message("Discord status")
-
-        self.assertTrue(result)
-        request = mock_urlopen.call_args.args[0]
-        self.assertIn("https://discord.com/api/v10/channels/999888777/messages", request.full_url)
+            self.assertTrue(send_discord_status_channel_message("Discord status"))
+            work = next_delivery("123456:ABC")
+            self.assertEqual(work[2:4], ("999888777", False))
+            self.assertEqual(work[4]["content"], "Discord status")
 
     def test_discord_bot_lifecycle_helpers_push_application_context(self):
         with patch.dict(os.environ, {'SECRET_KEY': 'test-secret-key'}):
@@ -823,8 +816,7 @@ class NotificationTests(unittest.TestCase):
         tree.sync = AsyncMock(side_effect=[[Mock(), Mock()], [Mock(), Mock()]])
         subject = Mock(tree=tree)
 
-        with patch.object(discord_bot, '_config_value', return_value='123456789012345678'):
-            commands, scope = asyncio.run(discord_bot.DiscordBot._sync_commands(subject))
+        commands, scope, global_commands = asyncio.run(discord_bot.DiscordBot._sync_commands(subject, '123456789012345678'))
 
         guild = tree.sync.await_args_list[0].kwargs['guild']
         self.assertEqual(guild.id, 123456789012345678)
@@ -834,6 +826,7 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(tree.sync.await_args_list[0].kwargs, {'guild': guild})
         self.assertEqual(tree.sync.await_args_list[1].kwargs, {})
         self.assertEqual(len(commands), 2)
+        self.assertEqual(len(global_commands), 2)
         self.assertEqual(
             scope,
             'guild 123456789012345678 and 2 global command(s)',
@@ -847,13 +840,13 @@ class NotificationTests(unittest.TestCase):
         tree.sync = AsyncMock(return_value=[Mock()])
         subject = Mock(tree=tree)
 
-        with patch.object(discord_bot, '_config_value', return_value=''):
-            commands, scope = asyncio.run(discord_bot.DiscordBot._sync_commands(subject))
+        commands, scope, global_commands = asyncio.run(discord_bot.DiscordBot._sync_commands(subject, ''))
 
         tree.sync.assert_awaited_once_with()
         tree.clear_commands.assert_not_called()
         tree.copy_global_to.assert_not_called()
         self.assertEqual(len(commands), 1)
+        self.assertIs(commands, global_commands)
         self.assertEqual(scope, 'global scope')
 
     def test_discord_worker_processes_a_new_command_sync_request_once(self):
@@ -861,27 +854,39 @@ class NotificationTests(unittest.TestCase):
             from app import discord_bot
 
         subject = Mock()
-        subject._last_command_sync_request_id = 'old-request'
-        subject._sync_commands = AsyncMock(return_value=([Mock(), Mock(), Mock()], 'guild 123'))
+        subject.application_id = 54321
+        subject._sync_observed_request = None
+        subject._next_definition_refresh = 0
+        subject.tree.get_commands.return_value = []
+        subject.tree.fetch_commands = AsyncMock(return_value=[])
+        subject._sync_commands = AsyncMock(return_value=([Mock(), Mock(), Mock()], 'guild 123', []))
         subject._command_sync_status = discord_bot.DiscordBot._command_sync_status
 
         with patch.object(
             discord_bot,
             '_run_db',
-            new=AsyncMock(side_effect=['new-request', None]),
+            new=AsyncMock(side_effect=[('', 'new-request', '', {}), [], None]),
         ) as mock_run_db, patch.object(discord_bot, '_append_bot_log'):
             processed = asyncio.run(
                 discord_bot.DiscordBot._process_pending_command_sync(subject)
             )
 
         self.assertTrue(processed)
-        self.assertEqual(subject._last_command_sync_request_id, 'new-request')
-        subject._register_dynamic_commands.assert_called_once_with()
-        subject._sync_commands.assert_awaited_once_with()
-        self.assertEqual(mock_run_db.await_count, 2)
-        self.assertIs(mock_run_db.await_args_list[1].args[0], discord_bot._record_command_sync_result)
-        self.assertEqual(mock_run_db.await_args_list[1].args[1], 'new-request')
-        self.assertIn('Synchronized 3 command(s) to guild 123', mock_run_db.await_args_list[1].args[2])
+        subject._register_dynamic_commands.assert_called_once_with([])
+        subject._sync_commands.assert_awaited_once_with('')
+        self.assertEqual(mock_run_db.await_count, 3)
+        saved = mock_run_db.await_args_list[2]
+        self.assertIs(saved.args[0], discord_bot._record_command_sync_result)
+        self.assertEqual(saved.args[1], 'new-request')
+        self.assertIn('Synchronized 3 command(s) to guild 123', saved.args[2])
+        self.assertTrue(saved.kwargs['completed'])
+        self.assertIn('successful', saved.args[3])
+        subject._sync_observed_request = None
+        with patch.object(discord_bot, '_run_db', new=AsyncMock(side_effect=[
+                ('', 'new-request', 'new-request', saved.args[3]), [],
+        ])):
+            self.assertFalse(asyncio.run(discord_bot.DiscordBot._process_pending_command_sync(subject)))
+        self.assertEqual(subject._sync_commands.await_count, 1)
 
     def test_discord_dynamic_command_refresh_removes_stale_commands(self):
         with patch.dict(os.environ, {'SECRET_KEY': 'test-secret-key'}):
@@ -907,6 +912,31 @@ class NotificationTests(unittest.TestCase):
         tree.add_command.assert_called_once()
         self.assertEqual(tree.add_command.call_args.args[0].name, 'fresh')
         self.assertEqual(subject._dynamic_command_names, {'fresh'})
+
+    def test_discord_custom_command_reserves_one_concurrent_invocation(self):
+        from app.discord_bot import _run_dynamic_command
+
+        with self.app.app_context():
+            db.create_all()
+            command = TelegramCommandTemplate(
+                command='/one', reply_text='Approved reply', rate_limit_window_seconds=60,
+                rate_limit_max_calls=1, rate_limit_message='Please wait',
+            )
+            db.session.add_all([
+                command, User(username='linked', email='linked@example.test',
+                              discord_user_id='511', password_hash='fixture'),
+            ])
+            db.session.commit()
+            command_id = command.id
+        start = Barrier(2)
+
+        def invoke(_):
+            with self.app.app_context():
+                start.wait(timeout=5)
+                return _run_dynamic_command(command_id, 511, 'Linked', 123, None, '')
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            self.assertCountEqual(executor.map(invoke, range(2)), ['Approved reply', 'Please wait'])
 
     def test_discord_media_only_custom_command_reads_bounded_attachment(self):
         with patch.dict(os.environ, {'SECRET_KEY': 'test-secret-key'}):
@@ -1125,7 +1155,29 @@ class NotificationTests(unittest.TestCase):
         )
         self.assertIn('RuntimeError', mock_log.call_args.args[0])
 
-    def test_send_discord_status_channel_message_disables_mentions_in_payload(self):
+    def test_discord_gateway_disables_unintended_mentions(self):
+        channel = Mock(send=AsyncMock(return_value=Mock(id=42)))
+        bot = Mock(get_partial_messageable=Mock(return_value=channel))
+        outcome = asyncio.run(send_delivery(bot, 1, "999888777", False, {"content": "@everyone hello"}))
+        self.assertEqual(outcome, ("delivered", None, "42"))
+        bot.get_partial_messageable.assert_called_once_with(999888777)
+        self.assertEqual(channel.send.await_args.kwargs["allowed_mentions"].to_dict()["parse"], [])
+
+    def test_discord_gateway_lease_rejects_overlap_and_stale_release(self):
+        with self.app.app_context():
+            db.create_all()
+            with patch("app.discord_delivery.time.time", return_value=100):
+                first = gateway_lease()
+                self.assertIsNone(gateway_lease())
+            with patch("app.discord_delivery.time.time", return_value=131):
+                second = gateway_lease()
+                self.assertNotEqual(first, second)
+                self.assertIsNone(gateway_lease(first, release=True))
+                self.assertIsNone(gateway_lease())
+                self.assertEqual(gateway_lease(second, release=True), 0)
+                self.assertIsNotNone(gateway_lease())
+
+    def test_send_discord_status_channel_message_defers_on_rate_limit(self):
         with self.app.app_context():
             db.create_all()
             db.session.add_all([
@@ -1134,51 +1186,113 @@ class NotificationTests(unittest.TestCase):
             ])
             db.session.commit()
 
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"id":"777"}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
+            self.assertTrue(send_discord_status_channel_message("Discord status"))
+            self.assertTrue(send_discord_status_channel_message("Later status"))
+            row_id, attempt, *args = next_delivery("123456:ABC")
+            channel = Mock(send=AsyncMock(side_effect=discord.RateLimited(120)))
+            bot = Mock(get_partial_messageable=Mock(return_value=channel))
+            outcome = asyncio.run(send_delivery(bot, row_id, *args))
+            complete_delivery(row_id, attempt, outcome)
+            self.assertIsNone(next_delivery("123456:ABC"))
+            queued = db.session.get(TelegramDelivery, row_id)
+            self.assertEqual((queued.state, queued.error, queued.attempts), ("pending", "flood_control", 1))
+            self.assertGreater(queued.available_at, datetime.utcnow() + timedelta(seconds=115))
+            self.assertEqual(TelegramDelivery.query.filter_by(attempts=0).count(), 1)
 
-                result = send_discord_status_channel_message("@everyone hello")
+    def test_discord_private_block_persists_until_authorized_recovery(self):
+        from app.discord_delivery import DiscordOutcome, token_fingerprint
+        from app.discord_state import clear_destination_block
 
-        self.assertTrue(result)
-        request = mock_urlopen.call_args.args[0]
-        payload = json.loads(request.data.decode("utf-8"))
-        self.assertEqual(payload.get("allowed_mentions", {}).get("parse"), [])
-
-    def test_send_discord_status_channel_message_retries_on_429(self):
         with self.app.app_context():
             db.create_all()
-            db.session.add_all([
-                NotificationConfig(key="discord_bot_token", value="123456:ABC"),
-                NotificationConfig(key="discord_status_channel_id", value="999888777"),
-            ])
+            user = User(username="private", email="private@example.test", discord_user_id="123456",
+                        notification_channel="discord", password_hash="fixture")
+            db.session.add_all([user, NotificationConfig(key="discord_bot_token", value="fixture-token")])
             db.session.commit()
+            self.assertTrue(send_notification_message(user, "discord", "Notice", "Private notice"))
+            row_id, attempt, destination, *_ = next_delivery("fixture-token")
+            complete_delivery(row_id, attempt, DiscordOutcome("private_delivery_unavailable"), destination)
+            self.assertTrue(send_notification_message(user, "discord", "Notice", "Still unavailable"))
+            with patch('app.discord_delivery.time.time', return_value=2_000_000_000):
+                self.assertIsNone(next_delivery("fixture-token"))
+            self.assertEqual(TelegramDelivery.query.filter_by(
+                state="suppressed", error="private_delivery_unavailable").count(), 1)
+            clear_destination_block(token_fingerprint("fixture-token"), "123456", "dm")
+            self.assertTrue(send_notification_message(user, "discord", "Notice", "After recovery"))
+            self.assertEqual(next_delivery("fixture-token")[2:4], ("123456", True))
 
-            with patch("app.notifications.time.sleep", return_value=None) as mock_sleep, \
-                 patch("app.notifications.urlopen") as mock_urlopen:
-                rate_limit_error = HTTPError(
-                    url="https://discord.com/api/v10/channels/999888777/messages",
-                    code=429,
-                    msg="Too Many Requests",
-                    hdrs={"Retry-After": "0"},
-                    fp=BytesIO(b'{"retry_after": 0, "global": false}'),
-                )
+    def test_discord_invalid_token_is_held_until_configuration_changes(self):
+        from threading import Event
+        from app import discord_bot
 
-                success_response = Mock()
-                success_response.read.return_value = b'{"id":"777"}'
-                success_response.__enter__ = Mock(return_value=success_response)
-                success_response.__exit__ = Mock(return_value=False)
+        with self.app.app_context():
+            db.create_all()
+            config = NotificationConfig(key="discord_bot_token", value="old-token")
+            db.session.add(config)
+            db.session.commit()
+            with patch.object(discord_bot, "APP", self.app), patch.object(
+                    discord_bot, "_run_bot", AsyncMock(side_effect=[discord.LoginFailure(), None])) as run:
+                stop = Event()
+                discord_bot.run_gateway(self.app, stop)
+                discord_bot.run_gateway(self.app, stop)
+                run.assert_awaited_once_with("old-token", stop, "")
+                config.value = "corrected-token"
+                db.session.commit()
+                discord_bot.run_gateway(self.app, stop)
+                self.assertEqual(run.await_count, 2)
+                run.assert_awaited_with("corrected-token", stop, "")
 
-                mock_urlopen.side_effect = [rate_limit_error, success_response]
+    def test_discord_gateway_reuses_one_client_and_closes_on_stop(self):
+        from threading import Event
+        from app import discord_bot
 
-                result = send_discord_status_channel_message("Discord status")
+        async def exercise():
+            stop = Event()
+            bot = Mock(
+                is_ready=Mock(return_value=True),
+                wait_until_ready=AsyncMock(),
+                latency=0.02,
+            )
+            manager = Mock()
+            manager.__aenter__ = AsyncMock(return_value=bot)
+            manager.__aexit__ = AsyncMock()
 
-        self.assertTrue(result)
-        self.assertEqual(mock_urlopen.call_count, 2)
-        mock_sleep.assert_called_once()
+            async def gateway(token):
+                await asyncio.Event().wait()
+
+            async def deliver(client, token, *_args, **kwargs):
+                self.assertIs(client, bot)
+                self.assertEqual(token, "fixture")
+                self.assertTrue(client.has_gateway_lease())
+                stop.set()
+
+            async def run_db(fn, *args, **kwargs):
+                if fn is discord_bot.gateway_lease:
+                    return datetime.now().timestamp() + 30
+
+            bot.start = AsyncMock(side_effect=gateway)
+            with patch.object(discord_bot, "DiscordBot", return_value=manager) as factory, \
+                    patch.object(discord_bot, "_run_db", side_effect=run_db), \
+                    patch.object(discord_bot, "poll_discord_delivery", side_effect=deliver):
+                await asyncio.wait_for(discord_bot._run_bot("fixture", stop), timeout=2)
+            factory.assert_called_once()
+            bot.start.assert_awaited_once_with("fixture")
+            manager.__aexit__.assert_awaited_once()
+
+        asyncio.run(exercise())
+
+    def test_discord_expired_join_does_not_run_business_logic(self):
+        from app import discord_bot
+
+        bot = discord_bot.DiscordBot(command_prefix="/", intents=discord.Intents.none())
+        bot._register_static_commands()
+        expired = discord.NotFound(Mock(status=404, reason="Not Found"), {"code": 10062, "message": "expired"})
+        interaction = Mock(response=Mock(defer=AsyncMock(side_effect=expired)), edit_original_response=AsyncMock())
+        with patch.object(discord_bot, "_run_db", new=AsyncMock()) as run_db:
+            asyncio.run(bot.tree.get_command("join").callback(interaction, 42))
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+        interaction.edit_original_response.assert_not_awaited()
+        run_db.assert_not_awaited()
 
     def test_send_notification_message_falls_back_to_email_when_telegram_requires_start(self):
         with self.app.app_context():
@@ -1193,13 +1307,27 @@ class NotificationTests(unittest.TestCase):
             ])
             db.session.commit()
 
-            with patch("app.notifications.send_telegram_message", return_value=False) as mock_telegram, \
-                 patch("app.notifications.send_mailjet_message", return_value=True) as mock_mailjet:
+            with patch("app.notifications.send_mailjet_message", return_value=True) as mock_mailjet:
                 result = send_notification_message(user, "telegram", "Reset", "Body")
 
         self.assertTrue(result)
-        mock_telegram.assert_called_once()
         mock_mailjet.assert_called_once()
+
+    def test_telegram_ambiguous_or_unqueued_deferred_delivery_does_not_trigger_email(self):
+        with self.app.app_context():
+            db.create_all()
+            user = User(username='uncertain', email='uncertain@example.test', is_active=True,
+                        telegram_chat_id='911', telegram_user_id='911', notification_channel='telegram')
+            cases = [('uncertain', {'error': 'uncertain'}),
+                     ('deferred', {'error': 'flood_control', 'retry_after': 1800})]
+            for expected, info in cases:
+                with self.subTest(outcome=expected), \
+                        patch('app.notifications._telegram_api_post', return_value=(False, info)) as send, \
+                        patch('app.notifications.send_mailjet_message') as email:
+                    outcome = send_notification_message(user, 'telegram', 'Notice', 'Body', report_outcome=True)
+                    self.assertEqual(outcome, expected)
+                    send.assert_called_once()
+                    email.assert_not_called()
 
     def _schedule_status(self, test, previous):
         from app.routes import _queue_status_update
@@ -1707,13 +1835,16 @@ class NotificationTests(unittest.TestCase):
             member_one.set_password("secret")
             member_two = User(username="member2", email="member2@example.com")
             member_two.set_password("secret")
+            opted_out = User(username="opted-out", email="opted-out@example.com", receive_group_test_notifications=False)
+            opted_out.set_password("secret")
             test = GroupTest(title="Notify Test", status="closed", created_by=1, results_link="https://example.test/results")
             template = NotificationTemplate(name="Notify Template", email_subject="Hi {{ username }}", email_body="Owed {{ amount_owed }} on {{ test_title }}")
-            db.session.add_all([admin, member_one, member_two, test, template])
+            db.session.add_all([admin, member_one, member_two, opted_out, test, template])
             db.session.flush()
             db.session.add_all([
                 Participation(group_test_id=test.id, user_id=member_one.id, approved=True, amount_owed=12.5),
                 Participation(group_test_id=test.id, user_id=member_two.id, approved=True, amount_owed=15.0),
+                Participation(group_test_id=test.id, user_id=opted_out.id, approved=True),
             ])
             db.session.commit()
             test_id = test.id
@@ -1725,7 +1856,7 @@ class NotificationTests(unittest.TestCase):
             follow_redirects=True,
         )
 
-        with patch("app.routes.send_group_test_notification") as mock_send:
+        with patch("app.routes.send_group_test_notification", side_effect=['queued', 'uncertain']) as mock_send:
             response = self.client.post(
                 f"/test/{test_id}",
                 data={"template_id": template_id},
@@ -1736,6 +1867,9 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(mock_send.call_count, 2)
         self.assertEqual(mock_send.call_args_list[0].kwargs["amount_owed"], 12.5)
         self.assertEqual(mock_send.call_args_list[1].kwargs["amount_owed"], 15.0)
+        body = response.get_data(as_text=True)
+        for outcome in ('2 attempted', '0 sent', '1 queued', '1 suppressed by preferences', '1 uncertain'):
+            self.assertIn(outcome, body)
 
     def test_admin_can_edit_public_result_and_tags(self):
         with self.app.app_context():
@@ -1931,7 +2065,7 @@ class NotificationTests(unittest.TestCase):
 
         self.assertGreater(send.call_args.args[0].timeout, 0)
 
-    def test_discord_api_post_passes_network_timeout(self):
+    def test_discord_gateway_does_not_replay_ambiguous_send(self):
         with self.app.app_context():
             db.create_all()
             db.session.add_all([
@@ -1939,17 +2073,13 @@ class NotificationTests(unittest.TestCase):
                 NotificationConfig(key="discord_status_channel_id", value="99001"),
             ])
             db.session.commit()
-
-            with patch("app.notifications.urlopen") as mock_urlopen:
-                response = Mock()
-                response.read.return_value = b'{"id":"1"}'
-                response.__enter__ = Mock(return_value=response)
-                response.__exit__ = Mock(return_value=False)
-                mock_urlopen.return_value = response
-
-                self.assertTrue(send_discord_status_channel_message("Timeout check"))
-
-        self.assertGreater(mock_urlopen.call_args.kwargs.get("timeout", 0), 0)
+            self.assertTrue(send_discord_status_channel_message("Ambiguous send"))
+            row_id, attempt, *args = next_delivery("discord-bot-token")
+            channel = Mock(send=AsyncMock(side_effect=TimeoutError()))
+            bot = Mock(get_partial_messageable=Mock(return_value=channel))
+            complete_delivery(row_id, attempt, asyncio.run(send_delivery(bot, row_id, *args)))
+            self.assertIsNone(next_delivery("discord-bot-token"))
+            self.assertEqual(db.session.get(TelegramDelivery, row_id).state, "uncertain")
 
     def test_telegram_api_post_passes_network_timeout(self):
         with self.app.app_context():

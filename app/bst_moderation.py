@@ -6,9 +6,10 @@ from PIL import Image, UnidentifiedImageError
 from sqlalchemy import update
 
 from . import db
-from .models import BSTTopic, BSTVendor, BSTMessage, BSTEvent
+from .models import BSTTopic, BSTMessage, BSTEvent
 from .telegram_client import TelegramFailure
-from .bst_service import options, eligible, topic_link
+from .bst_service import options, eligible, group_vendors, topic_link
+from .bst_cooldowns import reserve, prune
 from .notifications import (
     _get_config, delete_telegram_message_outcome, download_telegram_photo,
     send_telegram_interactive_message, append_notification_log,
@@ -149,7 +150,7 @@ def postpone_deletion(row, outcome, delay):
         row.due_at = datetime.utcnow() + delay
 
 
-def moderate(message):
+def moderate(message, *, edited=False):
     chat = message.get('chat') or {}
     topic = BSTTopic.query.filter_by(chat_id=str(chat.get('id')), thread_id=message.get('message_thread_id'), enabled=True).first()
     if topic is None:
@@ -162,22 +163,32 @@ def moderate(message):
     # username is missing. Never moderate our own recorded notices.
     if BSTMessage.query.filter_by(topic_id=topic.id, message_id=str(message.get('message_id')), action='reminder').first():
         return True
+    rules = options(topic)
+    reply = message.get('reply_to_message') or {}
+    if rules['exempt_replies'] and reply and not reply.get('forum_topic_created') and reply.get('message_id') != topic.thread_id:
+        return True
+    if rules['image_listings_only'] and not any(message.get(field) for field in ('photo', 'document', 'media_group_id')):
+        return True
     uid = str(sender.get('id') or '') if not message.get('sender_chat') else ''
-    vendor = BSTVendor.query.filter_by(topic_id=topic.id, telegram_user_id=uid).first() if not message.get('sender_chat') else None
-    if not eligible(vendor):
-        remove(topic, message.get('message_id'), uid, 'You must apply and be approved for this topic before posting. If email verification is required, complete it in /bst.')
+    vendor = group_vendors(topic).filter_by(telegram_user_id=uid).first() if uid else None
+    if not eligible(vendor, topic):
+        remove(topic, message.get('message_id'), uid, 'You need seller approval in this group before posting. If email verification is required, complete it in /bst.')
         return True
     info = content(topic, message)
     album = message.get('media_group_id')
-    if album and options(topic)['allow_albums'] and options(topic)['require_caption']:
+    if album and rules['allow_albums']:
+        info['edited'] = edited
         remember(topic, message['message_id'], uid, 'album', info, album, datetime.utcnow() + timedelta(seconds=3))
         BSTMessage.query.filter_by(topic_id=topic.id, telegram_user_id=uid, album_id=str(album)).update(
             {'action': 'album', 'due_at': datetime.utcnow() + timedelta(seconds=3)}, synchronize_session=False)
         db.session.commit()
         return True
     reason = info['reason']
-    if info['image'] and options(topic)['require_caption'] and not info['caption']:
+    if info['image'] and rules['require_caption'] and not info['caption']:
         reason = reason or 'Image listings require a caption.'
+    if not reason and not edited:
+        reason = reserve(topic, vendor, f'message:{message["message_id"]}')
+        db.session.commit()
     if reason:
         remove(topic, message.get('message_id'), uid, reason)
     return True
@@ -185,6 +196,7 @@ def moderate(message):
 
 def maintain_messages():
     now = datetime.utcnow()
+    prune(now)
     rows = BSTMessage.query.filter(BSTMessage.due_at <= now).order_by(BSTMessage.due_at).limit(100).all()
     processed_albums = set()
     for row in rows:
@@ -204,12 +216,14 @@ def maintain_messages():
             album = BSTMessage.query.filter_by(topic_id=row.topic_id, telegram_user_id=row.telegram_user_id, album_id=row.album_id).all()
             if any(item.due_at > now for item in album):
                 continue
-            vendor = BSTVendor.query.filter_by(topic_id=topic.id, telegram_user_id=row.telegram_user_id).first()
+            vendor = group_vendors(topic).filter_by(telegram_user_id=row.telegram_user_id).first()
             reason = next((item.payload.get('reason') for item in album if item.payload.get('reason')), None)
-            if not eligible(vendor):
-                reason = 'Vendor approval is required for this topic.'
+            if not eligible(vendor, topic):
+                reason = 'Group seller approval and any required email verification must be current.'
             if options(topic)['require_caption'] and not any(item.payload.get('caption') for item in album):
                 reason = 'Photo albums require at least one caption.'
+            if not reason and not all(item.payload.get('edited') for item in album):
+                reason = reserve(topic, vendor, f'album:{row.album_id}')
             for item in album:
                 if reason:
                     item.action = 'delete'

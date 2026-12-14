@@ -15,7 +15,7 @@ from sqlalchemy import update
 from sqlalchemy.exc import IntegrityError
 
 from . import db
-from .models import BSTTopic, BSTVendor, BSTEvent, BSTNotice, BSTConversation, User
+from .models import BSTGroup, BSTGroupDelegate, BSTTopic, BSTVendor, BSTEvent, BSTNotice, BSTConversation, User
 from .notifications import (
     _telegram_api_post, _get_config, append_notification_log,
     send_notification_message, send_mailjet_message, telegram_private_destination,
@@ -38,6 +38,12 @@ OPTIONS = {
     'require_caption': ('Require captions on images', False),
     'allow_forwards': ('Allow forwarded listings', False),
     'verify_email': ('Require verified vendor email', False),
+    'exempt_replies': ('Allow ordinary replies without seller approval', False),
+    'image_listings_only': ('Treat only photo, document, and album posts as listings', False),
+}
+DELEGATED_PERMISSIONS = {
+    'topics': 'Configure topic rules and approval mode',
+    'sellers': 'Review, approve, and moderate sellers',
 }
 
 
@@ -91,21 +97,54 @@ def linked_admin(uid):
     return User.query.filter_by(telegram_user_id=str(uid), is_admin=True, is_active=True).first()
 
 
-def can_manage(uid, chat_id, web_user=None):
+def management_permissions(uid, chat_id, web_user=None):
+    full = set(DELEGATED_PERMISSIONS) | {'delegate'}
     if web_user is not None and web_user.is_authenticated and web_user.is_active and web_user.is_admin:
-        return True
+        return full
     if not uid:
-        return False
+        return set()
     if linked_admin(uid):
-        return True
+        return full
     ok, response = _telegram_api_post('getChatMember', {'chat_id': str(chat_id), 'user_id': int(uid)})
     member = response.get('result') if ok else None
-    return isinstance(member, dict) and member.get('status') in {'creator', 'administrator'}
+    if not isinstance(member, dict) or (member.get('user') or {}).get('is_bot'):
+        return set()
+    if member.get('status') in {'creator', 'administrator'}:
+        return full
+    if member.get('status') != 'member' and not (member.get('status') == 'restricted' and member.get('is_member') is True):
+        return set()
+    grant = BSTGroupDelegate.query.join(BSTGroup).filter(
+        BSTGroup.chat_id == str(chat_id), BSTGroupDelegate.telegram_user_id == str(uid)).first()
+    return set(grant.permissions) & DELEGATED_PERMISSIONS.keys() if grant else set()
 
 
-def require_manager(topic, uid=None, web_user=None):
-    if not can_manage(uid, topic.chat_id, web_user):
-        raise BSTError('Only current group admins or linked GTM admins can manage this topic.')
+def can_manage(uid, chat_id, web_user=None, permission=None):
+    permissions = management_permissions(uid, chat_id, web_user)
+    return permission in permissions if permission else bool(permissions)
+
+
+def require_manager(topic, uid=None, web_user=None, permission='sellers'):
+    if not can_manage(uid, topic.chat_id, web_user, permission):
+        raise BSTError('You do not have permission for this B/S/T action in the selected group.')
+
+
+def set_delegate(topic, target, permissions, uid=None, web_user=None):
+    require_manager(topic, uid, web_user, permission='delegate')
+    target = telegram_id(target)
+    permissions = set(permissions)
+    if not permissions <= DELEGATED_PERMISSIONS.keys():
+        raise BSTError('Choose supported delegate permissions.')
+    grant = db.session.get(BSTGroupDelegate, (topic.group_id, target))
+    if permissions:
+        if grant is None:
+            grant = BSTGroupDelegate(group_id=topic.group_id, telegram_user_id=target)
+            db.session.add(grant)
+        grant.permissions = sorted(permissions)
+    elif grant is not None:
+        db.session.delete(grant)
+    event(topic, 'delegate_permissions', uid=uid, web_user=web_user,
+          details={'target': target, 'permissions': sorted(permissions)})
+    db.session.commit()
 
 
 def check_bot_permissions(chat_id):
@@ -144,7 +183,7 @@ def save_topic(chat_id, thread_id, name, values, enabled, topic=None, version=No
         raise BSTError('Topic ID must be a positive integer.') from None
     if thread_id <= 0:
         raise BSTError('Topic ID must be a positive integer.')
-    if not can_manage(uid, chat_id, web_user):
+    if not can_manage(uid, chat_id, web_user, 'topics'):
         raise BSTError('You must administer the selected group.')
     values = validate_options(values)
     if not str(name or '').strip() or len(str(name)) > 160:
@@ -152,15 +191,20 @@ def save_topic(chat_id, thread_id, name, values, enabled, topic=None, version=No
     if enabled:
         if not str(_get_config('telegram_bot_username') or '').strip().lstrip('@'):
             raise BSTError('Configure the Telegram bot username in GTM before enabling BST application links.')
+    if enabled or (topic is None and not BSTGroup.query.filter_by(chat_id=chat_id).first()):
         check_bot_permissions(chat_id)
     if topic is None:
         if BSTTopic.query.filter_by(chat_id=chat_id, thread_id=thread_id).first():
             raise BSTError('That group/topic is already configured. Open its existing settings.')
-        topic = BSTTopic(chat_id=chat_id, thread_id=thread_id, name=name.strip(), code=secrets.token_urlsafe(18),
-                         options=values, enabled=enabled)
-        db.session.add(topic)
         try:
-            db.session.flush()
+            with db.session.begin_nested():
+                group = BSTGroup.query.filter_by(chat_id=chat_id).first()
+                if group is None:
+                    group = BSTGroup(chat_id=chat_id)
+                topic = BSTTopic(group=group, chat_id=chat_id, thread_id=thread_id, name=name.strip(),
+                                 code=secrets.token_urlsafe(18), options=values, enabled=enabled)
+                db.session.add(topic)
+                db.session.flush()
         except IntegrityError:
             db.session.rollback()
             raise BSTError('That group/topic was just configured by another admin. Reopen its settings.') from None
@@ -179,16 +223,34 @@ def save_topic(chat_id, thread_id, name, values, enabled, topic=None, version=No
 
 def get_vendor(topic, uid, username=None):
     uid = telegram_id(uid)
-    vendor = BSTVendor.query.filter_by(topic_id=topic.id, telegram_user_id=uid).first()
+    vendor = group_vendors(topic).filter_by(telegram_user_id=uid).first()
     if vendor is None:
-        vendor = BSTVendor(topic_id=topic.id, telegram_user_id=uid, username=username)
+        vendor = BSTVendor(group_id=topic.group_id, topic_id=topic.id, telegram_user_id=uid, username=username)
         db.session.add(vendor)
         try:
             db.session.commit()
         except IntegrityError:
             db.session.rollback()
-            vendor = BSTVendor.query.filter_by(topic_id=topic.id, telegram_user_id=uid).one()
+            vendor = group_vendors(topic).filter_by(telegram_user_id=uid).one()
     return vendor
+
+
+def group_vendors(topic):
+    return BSTVendor.query.filter_by(group_id=topic.group_id)
+
+
+def set_approval_mode(topic, mode, uid=None, web_user=None):
+    require_manager(topic, uid, web_user, permission='topics')
+    if mode not in {'formal', 'simple'}:
+        raise BSTError('Select a supported seller approval mode.')
+    topic.group.approval_mode = mode
+    event(topic, 'approval_mode', uid=uid, web_user=web_user, details={'mode': mode})
+    db.session.commit()
+
+
+def group_requires_verification(vendor):
+    return any(options(topic)['verify_email']
+               for topic in BSTTopic.query.filter_by(group_id=vendor.group_id, enabled=True))
 
 
 def change_vendor(vendor, version, **values):
@@ -204,7 +266,8 @@ def save_answer(vendor, field, value, version):
         raise BSTError('Approval was revoked. An admin must restore it before you can reapply.')
     draft = dict(vendor.draft or {})
     draft[field] = validate_answer(field, value)
-    change_vendor(vendor, version, draft=draft, status='draft', verification={} if field == 'email' else vendor.verification)
+    status = 'approved' if vendor.is_approved and vendor.group.approval_mode == 'simple' else 'draft'
+    change_vendor(vendor, version, draft=draft, status=status, verification={} if field == 'email' else vendor.verification)
     db.session.commit()
 
 
@@ -234,8 +297,10 @@ def notices(item, vendor, admins=False, text=''):
 
 
 def submit(vendor, version):
-    if not vendor.topic.enabled:
-        raise BSTError('This BST topic is currently disabled.')
+    if vendor.group.approval_mode != 'formal':
+        raise BSTError('This group uses direct administrator approval.')
+    if not BSTTopic.query.filter_by(group_id=vendor.group_id, enabled=True).first():
+        raise BSTError('This BST group has no enabled selling topics.')
     if vendor.status == 'revoked':
         raise BSTError('Only an admin can restore revoked approval.')
     if vendor.status == 'pending':
@@ -249,14 +314,16 @@ def submit(vendor, version):
     db.session.commit()
 
 
-def decide(vendor, action, version, reason='', uid=None, web_user=None):
+def decide(vendor, action, version, reason='', uid=None, web_user=None, suspension_hours=None):
     require_manager(vendor.topic, uid, web_user)
     reason = str(reason or '').strip()
-    if action not in {'approve', 'deny', 'changes', 'revoke', 'restore'}:
+    if action not in {'approve', 'deny', 'changes', 'revoke', 'restore', 'suspend', 'reinstate'}:
         raise BSTError('Unknown decision.')
     if action != 'approve' and (not reason or len(reason) > 2000):
         raise BSTError('Provide an applicant-visible reason (maximum 2000 characters).')
     values = {'reason': reason}
+    if vendor.group.sync_tags:
+        values['tag_due_at'] = datetime.utcnow()
     if action in {'approve', 'deny', 'changes'} and vendor.status != 'pending':
         raise BSTError('This application is no longer awaiting review.')
     if action == 'approve':
@@ -278,12 +345,23 @@ def decide(vendor, action, version, reason='', uid=None, web_user=None):
         if vendor.status != 'revoked' or not vendor.approved:
             raise BSTError('Only a previously approved, revoked vendor can be restored.')
         values.update(status='approved', is_approved=True)
+    elif action == 'suspend':
+        if suspension_hours is not None and not 1 <= suspension_hours <= 24 * 365:
+            raise BSTError('Enter a suspension of 1 to 8,760 hours or leave the duration blank.')
+        expiry = datetime.utcnow() + timedelta(hours=suspension_hours) if suspension_hours else None
+        values.update(suspended=True, suspended_until=expiry)
+    elif action == 'reinstate':
+        if not vendor.suspended:
+            raise BSTError('This seller has no suspension to lift.')
+        values.update(suspended=False, suspended_until=None)
     change_vendor(vendor, version, **values)
     item = event(vendor.topic, action, vendor, uid, web_user,
-                 {'reason': reason, 'profile': vendor.approved if action == 'approve' else vendor.draft if action in {'deny', 'changes'} else {}, 'revision': vendor.version})
+                 {'reason': reason, 'profile': vendor.approved if action == 'approve' else vendor.draft if action in {'deny', 'changes'} else {},
+                  'revision': vendor.version, 'suspended_until': vendor.suspended_until.isoformat() if vendor.suspended_until else None})
     text = {'approve': 'Your application is approved.', 'deny': 'Your application was denied. You may revise and reapply.',
             'changes': 'Changes are required before review.', 'revoke': 'Your vendor approval was revoked.',
-            'restore': 'Your vendor approval was restored.'}[action]
+            'restore': 'Your vendor approval was restored.', 'suspend': 'Your seller privileges were suspended.',
+            'reinstate': 'Your seller suspension was lifted.'}[action]
     if vendor.is_approved and action in {'deny', 'changes'}:
         text += ' Your previously approved listing information remains active.'
     notices(item, vendor, text=text + (f' Reason: {reason}' if reason else ''))
@@ -293,18 +371,26 @@ def decide(vendor, action, version, reason='', uid=None, web_user=None):
 def preapprove(topic, target_uid, data, uid=None, web_user=None):
     require_manager(topic, uid, web_user)
     target_uid = telegram_id(target_uid)
-    data = profile(data)
-    if BSTVendor.query.filter_by(topic_id=topic.id, telegram_user_id=target_uid).first():
-        raise BSTError('A vendor/application already exists for this Telegram ID. Manage that record instead.')
+    data = profile(data) if topic.group.approval_mode == 'formal' or any(data.get(f) for f in FIELDS if f != 'vendor_name') else {
+        'vendor_name': validate_answer('vendor_name', data.get('vendor_name') or target_uid)
+    }
+    vendor = group_vendors(topic).filter_by(telegram_user_id=target_uid).first()
     approved = dict(data, email_verified=False)
-    vendor = BSTVendor(topic_id=topic.id, telegram_user_id=target_uid, draft=data, approved=approved,
-                       status='approved', is_approved=True)
-    db.session.add(vendor)
-    try:
-        db.session.flush()
-    except IntegrityError:
-        db.session.rollback()
-        raise BSTError('That vendor was just created by another admin. Open the existing record.') from None
+    if vendor and topic.group.approval_mode == 'simple' and vendor.status == 'draft' and not vendor.is_approved:
+        change_vendor(vendor, vendor.version, status='approved', is_approved=True, approved=approved,
+                      draft=dict(vendor.draft, **data), tag_due_at=datetime.utcnow() if topic.group.sync_tags else None)
+    elif vendor:
+        raise BSTError('A vendor/application already exists for this Telegram ID. Manage that record instead.')
+    else:
+        vendor = BSTVendor(group_id=topic.group_id, topic_id=topic.id, telegram_user_id=target_uid, draft=data,
+                           approved=approved, status='approved', is_approved=True,
+                           tag_due_at=datetime.utcnow() if topic.group.sync_tags else None)
+        db.session.add(vendor)
+        try:
+            db.session.flush()
+        except IntegrityError:
+            db.session.rollback()
+            raise BSTError('That vendor was just created by another admin. Open the existing record.') from None
     item = event(topic, 'preapprove', vendor, uid, web_user, {'profile': data})
     notices(item, vendor, text='An admin created and approved your vendor record. '
             + ('Verify your email in /bst before posting.' if options(topic)['verify_email'] else 'You may post compliant listings.'))
@@ -312,9 +398,10 @@ def preapprove(topic, target_uid, data, uid=None, web_user=None):
     return vendor
 
 
-def eligible(vendor):
-    return bool(vendor and vendor.is_approved and vendor.status != 'revoked' and
-                (not options(vendor.topic)['verify_email'] or vendor.approved.get('email_verified')))
+def eligible(vendor, topic=None):
+    return bool(vendor and vendor.is_approved and vendor.status != 'revoked' and not vendor.suspension_active and
+                (topic is None or vendor.group_id == topic.group_id) and
+                (not options(topic or vendor.topic)['verify_email'] or vendor.approved.get('email_verified')))
 
 
 def send_verification(vendor):
@@ -353,8 +440,9 @@ def verify_email(vendor, code):
     if valid:
         vendor.verified_email = state['email']
         vendor.verification = {}
-        if vendor.approved.get('email') == state['email']:
-            vendor.approved = dict(vendor.approved, email_verified=True)
+        if vendor.approved.get('email') == state['email'] or (
+                vendor.is_approved and not vendor.approved.get('email')):
+            vendor.approved = dict(vendor.approved, email=state['email'], email_verified=True)
     db.session.commit()
     if not valid:
         raise BSTError('Incorrect verification code. You have at most five attempts per code.')

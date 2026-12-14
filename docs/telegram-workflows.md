@@ -103,11 +103,11 @@ Telegram references: [ephemeral messages](https://core.telegram.org/bots/api#eph
 
 ## BST topic moderation
 
-BST is independent of group-test participation and COA review. Applicants and
-Telegram group admins do not need GTM accounts or account links. Vendor identity
-comes from the numeric Telegram user ID supplied by Telegram, not a typed ID or
-changeable username. Approval applies only to the configured group/topic pair
-and lasts until revoked.
+BST uses group-wide seller approval and topic-specific moderation policies.
+Applicants and Telegram group admins can use B/S/T without linking GTM accounts.
+Each group stores a seller by numeric Telegram user ID. See the
+[5.0 B/S/T group seller guide](bst-group-sellers.md) for administration,
+reputation, cooldown pools, and migration procedures.
 
 ### Setup and application links
 
@@ -115,8 +115,8 @@ In GTM, open **Admin > B/S/T Vendors > Add BST topic**. Enter a label, numeric
 negative group Chat ID, and positive topic ID. Alternatively, a Telegram group
 admin or linked GTM admin can run `/bstadmin` inside the intended group topic,
 or send `/bstadmin <group_chat_id> <topic_id>` in the bot DM. New policies start
-with enforcement disabled. Before enabling, the bot checks that it is a group
-administrator with Delete Messages permission.
+with enforcement disabled. The bot checks its Delete Messages permission when
+registering a group or enabling enforcement.
 
 Each topic has a reusable Apply to Sell link. Copy it from the GTM topic settings
 into group rules or welcome messages. The `/bstadmin` topic menu can post an
@@ -134,7 +134,7 @@ user blocks the bot, they must unblock it and reopen the private conversation
 before new private notices can be sent. B/S/T users who interacted only before
 this upgrade may also need to reopen the bot to establish that record.
 
-### Applicant workflow
+### Formal application workflow
 
 1. Open the topic's Apply to Sell link to start or resume an application in DMs.
    No GTM login, registration, or account linking is required.
@@ -231,6 +231,8 @@ Configure these options independently per topic:
 | Require captions on image listings/albums | Off |
 | Forwarded listings | Disallowed |
 | Verified email | Not required |
+| Exempt ordinary replies | Off |
+| Treat only image or album submissions as listings | Off |
 
 Dependent settings are validated: requiring an image needs an allowed image
 format; requiring captions needs captions and an image format; albums need
@@ -240,13 +242,12 @@ media are removed. Album caption requirements apply across the whole album,
 not independently to its uncaptained fragments. Album state is briefly buffered
 and retained for one day to support moderation of caption edits.
 
-Protected topics are vendor listings only. Unapproved users' messages, including
-buyer replies and human admin listings, are deleted. Review/configuration rights
-do not grant vendor posting permission. Approved vendors must comply with the
-configured content rules. Anonymous posts cannot inherit an admin's approval.
-The bot's own notices and Telegram service events are excluded from moderation.
-BST commands are handled separately; normal commands in protected topics do not
-bypass moderation or become COA submissions.
+With default topic settings, buyer replies and human admin listings require
+seller approval. Review and configuration permissions confer administrative
+access. Posting requires a separate approval and compliance with the target
+topic’s rules. Anonymous posts cannot use an individual seller’s approval.
+The bot’s notices, Telegram service events, and recognized built-in bot commands
+are excluded from listing allowances.
 
 Both new and edited posts are checked. Edited updates never replay application,
 COA, or other state-changing commands. Re-register the Telegram webhook after
@@ -261,17 +262,12 @@ when deletion failed. Retries are bounded to five maintenance attempts.
 ### Existing infrastructure and deployment
 
 No extra hosting component, worker process, scheduler, or email service is added.
-Apply the migrations, restart the existing web/result-analysis processes, and
-re-register the Telegram webhook. The existing result-analysis loop performs
-notification delivery, album evaluation, and deferred deletion/notice cleanup.
-A running analysis job can delay deferred work until the job finishes. Ordinary
-unauthorized messages are deleted immediately in the webhook request; Telegram
-permissions/network availability still determine whether removal succeeds.
-
-The new tables are `bst_topics`, `bst_vendors`, `bst_events`, `bst_notices`,
-`bst_conversations`, and `bst_messages`. Accounts and group-test participation
-remain separate. Disabling a policy stops topic enforcement; revoking a vendor
-removes their posting approval without deleting their decision history.
+Apply the migrations and restart the web process and existing application
+worker. The worker performs notification delivery, album evaluation, native tag
+updates, and deferred deletion and notice cleanup. Telegram permissions and
+network availability determine whether a removal succeeds. Disabling a topic
+stops its enforcement. Revoking a seller removes approval across the group and
+preserves the decision history.
 
 Telegram references: [deep linking](https://core.telegram.org/bots/features#deep-linking),
 [getChatMember](https://core.telegram.org/bots/api#getchatmember), and

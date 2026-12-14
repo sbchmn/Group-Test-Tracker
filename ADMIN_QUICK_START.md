@@ -297,3 +297,9 @@ python -m unittest
 6. Use webhook IP allowlists where possible and re-check after infrastructure changes.
 7. Keep unused analysis providers disabled and store provider keys in deployment secrets.
 8. Review every extracted value and its evidence before applying it.
+
+## B/S/T seller approvals in 5.0
+
+Open **B/S/T Vendors** to add or configure a selling topic. Use **Group seller approval** on the topic page to choose formal applications or direct administrator approval. That setting applies to every configured topic in the group.
+
+Choose a separate cooldown pool for each independent topic, or assign multiple topics to the same pool to share an allowance. Use the vendor detail page to review migration history, suspend a seller, or invalidate a vouch with a reason. See the [B/S/T upgrade and operations guide](docs/bst-group-sellers.md).

@@ -2128,6 +2128,8 @@ TELEGRAM_RESERVED_COMMANDS = {
     '/submitcoa',
     '/bst',
     '/bstadmin',
+    '/vouch',
+    '/report',
 }
 
 TELEGRAM_RESERVED_PREFIXES = (
@@ -2905,7 +2907,7 @@ def _handle_telegram_update(dispatched, config_map):
         return jsonify({'ok': True})
     if dispatched.kind == 'edited':
         from .bst_moderation import moderate
-        moderate(event)
+        moderate(event, edited=True)
         db.session.commit()
         return jsonify({'ok': True})
 
@@ -3023,7 +3025,9 @@ def _handle_telegram_update(dispatched, config_map):
     if not from_user.get('is_bot') and not addressed_elsewhere and handle_bst_message(message, command, command_args):
         db.session.commit()
         return jsonify({'ok': True})
-    if moderate(message):
+    known_command = not addressed_elsewhere and (
+        command in TELEGRAM_RESERVED_COMMANDS or command.startswith(TELEGRAM_RESERVED_PREFIXES))
+    if not known_command and moderate(message):
         db.session.commit()
         return jsonify({'ok': True})
     if from_user.get('is_bot') is True:

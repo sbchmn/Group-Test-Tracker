@@ -5,7 +5,7 @@ import re
 from flask import current_app
 
 from . import db
-from .models import BSTMessage, BSTTopic, NotificationConfig, TelegramCommandTemplate
+from .models import BSTGroup, BSTMessage, BSTTopic, NotificationConfig, TelegramCommandTemplate
 from .telegram_limits import configured_chat_moves
 
 
@@ -31,10 +31,12 @@ def migrate_configured_chat(old, new):
     for template in TelegramCommandTemplate.query.filter(TelegramCommandTemplate.allowed_chat_ids.contains(old)):
         parts = re.split(r'([,\s]+)', template.allowed_chat_ids)
         template.allowed_chat_ids = ''.join(new if part == old else part for part in parts)
-    for topic in BSTTopic.query.filter_by(chat_id=old):
-        if BSTTopic.query.filter_by(chat_id=new, thread_id=topic.thread_id).first():
-            current_app.logger.warning('Telegram chat migration requires resolving a BST topic configuration conflict')
-        else:
+    group = BSTGroup.query.filter_by(chat_id=old).first()
+    if group and BSTGroup.query.filter_by(chat_id=new).first():
+        current_app.logger.warning('Telegram chat migration requires resolving a BST group configuration conflict')
+    elif group:
+        group.chat_id = new
+        for topic in BSTTopic.query.filter_by(group_id=group.id):
             # Pending moderation tasks refer to messages in the old chat.
             removed = BSTMessage.query.filter_by(topic_id=topic.id).delete(synchronize_session=False)
             if removed:

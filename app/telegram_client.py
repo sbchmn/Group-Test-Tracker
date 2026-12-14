@@ -39,7 +39,7 @@ _METHODS = {
         methods.DeleteWebhook, methods.EditEphemeralMessageText, methods.EditMessageText,
         methods.GetChat, methods.GetChatAdministrators, methods.GetChatMember, methods.GetMe,
         methods.GetWebhookInfo, methods.PinChatMessage,
-        methods.SendAnimation, methods.SendMessage, methods.SendPhoto, methods.SetMyCommands,
+        methods.SendAnimation, methods.SendMessage, methods.SendPhoto, methods.SetChatMemberTag, methods.SetMyCommands,
         methods.SetWebhook,
     )
 }

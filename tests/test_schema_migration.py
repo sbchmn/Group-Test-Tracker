@@ -165,11 +165,13 @@ class SchemaMigrationTests(unittest.TestCase):
             db.session.commit()
             user_id = user.id
             upgrade(directory=migration_dir)
-            from app.models import BSTTopic, BSTVendor
-            topic = BSTTopic(chat_id='-1001', thread_id=7, name='Migration test', code='migration', options={})
+            from app.models import BSTGroup, BSTTopic, BSTVendor
+            topic = BSTTopic(group=BSTGroup(chat_id='-1001'), chat_id='-1001', thread_id=7, name='Migration test',
+                             code='migration', options={})
             db.session.add(topic)
             db.session.flush()
-            db.session.add(BSTVendor(topic_id=topic.id, telegram_user_id='42', draft={}, approved={}, verification={}))
+            db.session.add(BSTVendor(topic_id=topic.id, group_id=topic.group_id, telegram_user_id='42',
+                                     draft={}, approved={}, verification={}))
             db.session.commit()
             downgrade(directory=migration_dir, revision='f1a3c5e7b9d2')
             self.assertNotIn('bst_topics', inspect(db.engine).get_table_names())
@@ -177,6 +179,42 @@ class SchemaMigrationTests(unittest.TestCase):
             upgrade(directory=migration_dir)
             self.assertEqual(db.session.get(User, user_id).username, 'preserved-admin')
             self.assertIn('bst_topics', inspect(db.engine).get_table_names())
+
+    def test_group_bst_migration_preserves_conflicting_records_for_review(self):
+        from datetime import datetime
+        from sqlalchemy import MetaData, Table
+        from app.models import BSTEvent, BSTVendor
+
+        migration_dir = str(Path(__file__).resolve().parent.parent / 'migrations')
+        with self.app.app_context():
+            upgrade(directory=migration_dir, revision='2b7c8de42f19')
+            with db.engine.begin() as conn:
+                legacy_topic = Table('bst_topics', MetaData(), autoload_with=conn)
+                legacy_vendor = Table('bst_vendors', MetaData(), autoload_with=conn)
+                legacy_event = Table('bst_events', MetaData(), autoload_with=conn)
+                for thread, status in [(1, 'approved'), (2, 'revoked')]:
+                    topic_id = conn.execute(legacy_topic.insert().values(
+                        chat_id='-1001', thread_id=thread, name=f'Topic {thread}', code=f'code{thread}',
+                        enabled=True, options={}, version=1)).inserted_primary_key[0]
+                    vendor_id = conn.execute(legacy_vendor.insert().values(
+                        topic_id=topic_id, telegram_user_id='42', status=status, is_approved=status == 'approved',
+                        draft={'vendor_name': 'Seller'}, approved={'vendor_name': 'Seller'}, verification={},
+                        version=1, created_at=datetime.utcnow())).inserted_primary_key[0]
+                    conn.execute(legacy_event.insert().values(
+                        topic_id=topic_id, vendor_id=vendor_id, action=status, details={},
+                        created_at=datetime.utcnow()))
+
+            preview = self.app.test_cli_runner().invoke(args=['preview-bst-migration'])
+            self.assertEqual(preview.exit_code, 0, preview.output)
+            self.assertIn('1 duplicate identities and 1 conflicts.', preview.output)
+            upgrade(directory=migration_dir)
+            vendor = BSTVendor.query.one()
+            self.assertEqual(vendor.status, 'pending')
+            self.assertFalse(vendor.is_approved)
+            events = BSTEvent.query.filter_by(vendor_id=vendor.id).all()
+            self.assertEqual({event.action for event in events}, {'approved', 'revoked', 'migration_snapshot'})
+            self.assertEqual({event.details['legacy_vendor']['status'] for event in events
+                              if event.action == 'migration_snapshot'}, {'approved', 'revoked'})
 
     def test_alembic_upgrade_adds_payment_review_fields(self):
         migration_dir = Path(__file__).resolve().parent.parent / 'migrations'

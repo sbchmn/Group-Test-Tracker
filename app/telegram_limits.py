@@ -18,7 +18,7 @@ from .telegram_client import TelegramFailure
 
 MESSAGE_CREATION_METHODS = frozenset({'sendMessage', 'sendPhoto', 'sendAnimation'})
 _MUTATE = {'editMessageText', 'editEphemeralMessageText', 'deleteMessage',
-           'deleteEphemeralMessage', 'pinChatMessage'}
+           'deleteEphemeralMessage', 'pinChatMessage', 'setChatMemberTag'}
 _PRIVATE_FAILURES = {'destination_blocked', 'destination_not_started', 'destination_unavailable'}
 _CHAT_FAILURES = {'bot_removed', 'destination_unavailable'}
 _PERMANENT = -1
@@ -235,6 +235,8 @@ def confirm_bot_permissions(token, chat_id, member):
                 methods.update({'deleteMessage', 'deleteEphemeralMessage'})
             if member.get('can_pin_messages') or member.get('can_edit_messages'):
                 methods.add('pinChatMessage')
+            if member.get('can_manage_tags'):
+                methods.add('setChatMemberTag')
             if member.get('can_post_messages') or 'can_post_messages' not in member:
                 methods.update(MESSAGE_CREATION_METHODS)
         for method in methods:

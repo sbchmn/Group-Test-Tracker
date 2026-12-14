@@ -57,7 +57,7 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.get_data(as_text=True)
         self.assertIn("Application Version", body)
-        self.assertIn("Version 4.3", body)
+        self.assertIn("Version 5.0", body)
         self.assertIn("href=\"/version\"", body)
 
     def test_readiness_probes_are_public_and_side_effect_free(self):

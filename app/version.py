@@ -1,8 +1,8 @@
 """Application version metadata."""
 
 APP_NAME = "Group Test Manager"
-APP_VERSION = "4.3"
-APP_RELEASE = "Consolidated tenant worker and durable Discord delivery"
+APP_VERSION = "5.0"
+APP_RELEASE = "Group-wide B/S/T seller management"
 PROJECT_LICENSE = "Proprietary Commercial License"
 PROJECT_LICENSE_NOTICE = (
 	"Deployment, operation, copying, modification, or redistribution requires a "

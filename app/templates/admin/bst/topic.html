@@ -10,5 +10,118 @@
 <h5>Email verification</h5><div class="form-check mb-2">{{ form.verify_email(class='form-check-input') }}{{ form.verify_email.label(class='form-check-label') }}</div><p class="small text-muted">Uses GTM's existing email service. Applicants enter the emailed code in the bot. Admin-created vendors must also verify before posting when this is enabled. Existing unverified approvals become ineligible to post until verified.</p>
 <button class="btn btn-primary">Save topic settings</button>
 </div></form>
+{% if topic %}
+<form class="card mt-4" method="POST" action="{{ url_for('bst.approval_mode', topic_id=topic.id) }}">
+  <div class="card-body">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label class="form-label" for="approval-mode">Group seller approval</label>
+    <select class="form-select mb-3" id="approval-mode" name="approval_mode">
+      <option value="formal" {{ 'selected' if topic.group.approval_mode == 'formal' }}>Require an application</option>
+      <option value="simple" {{ 'selected' if topic.group.approval_mode == 'simple' }}>Direct administrator approval</option>
+    </select>
+    <button class="btn btn-primary">Save group approval mode</button>
+  </div>
+</form>
+<form class="card mt-4" method="POST" action="{{ url_for('bst.cooldown', topic_id=topic.id) }}">
+  <div class="card-body">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <h5>Posting cooldown</h5>
+    <label class="form-label" for="cooldown-pool">Cooldown pool</label>
+    <select class="form-select mb-3" id="cooldown-pool" name="pool_id">
+      <option value="0">No pool or create a pool</option>
+      {% for pool in pools %}
+      <option value="{{ pool.id }}" {{ 'selected' if topic.cooldown_pool_id == pool.id }}>
+        {{ pool.name }} · {{ pool.allowance }} per {{ pool.interval_minutes }} minutes
+      </option>
+      {% endfor %}
+    </select>
+    {% for pool in pools %}
+      <div class="small mb-2"><strong>{{ pool.name }}</strong> · {{ assignments | selectattr('cooldown_pool_id', 'equalto', pool.id) | map(attribute='name') | join(', ') or 'No assigned topics' }}</div>
+    {% endfor %}
+    <p class="small text-muted">Leave the fields below blank to assign the selected pool as-is. Enter all three fields to create or edit a pool. Changes apply to every assigned topic and count up to 30 days of existing listing history under the new rules.</p>
+    <div class="row g-2 mb-3">
+      <div class="col-md-6"><label class="form-label" for="pool-name">Pool name</label><input class="form-control" id="pool-name" name="name" maxlength="80"></div>
+      <div class="col-md-3"><label class="form-label" for="pool-minutes">Interval in minutes</label><input class="form-control" id="pool-minutes" name="minutes" type="number" min="1" max="43200"></div>
+      <div class="col-md-3"><label class="form-label" for="pool-allowance">Listings per interval</label><input class="form-control" id="pool-allowance" name="allowance" type="number" min="1" max="100"></div>
+    </div>
+    <button class="btn btn-primary">Save cooldown</button>
+  </div>
+</form>
+{% if topic.cooldown_pool_id %}
+<form class="card mt-4" method="POST" action="{{ url_for('bst.rank_benefits', topic_id=topic.id) }}">
+  <div class="card-body">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <label class="form-label" for="rank-benefits">Cooldown benefits by reputation level</label>
+    <p class="small text-muted">Use one line per eligible rank in threshold | listings | minutes format. Changes apply to every topic using this pool.</p>
+    <textarea class="form-control mb-3" id="rank-benefits" name="benefits" rows="4" maxlength="1000">{{ rank_benefits }}</textarea>
+    <button class="btn btn-primary">Save rank benefits</button>
+  </div>
+</form>
+{% endif %}
+<form class="card mt-4" method="POST" action="{{ url_for('bst.delegate', topic_id=topic.id) }}">
+  <div class="card-body">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <h5>Delegated group administration</h5>
+    {% for grant in delegates %}
+    <p class="small mb-2">{{ grant.telegram_user_id }} · {{ grant.permissions | join(', ') }}</p>
+    {% endfor %}
+    <label class="form-label" for="delegate-id">Numeric Telegram user ID</label>
+    <input class="form-control mb-3" id="delegate-id" name="telegram_user_id" required maxlength="20">
+    {% for key, label in bst.DELEGATED_PERMISSIONS.items() %}
+    <div class="form-check">
+      <input class="form-check-input" type="checkbox" id="delegate-{{ key }}" name="permission" value="{{ key }}">
+      <label class="form-check-label" for="delegate-{{ key }}">{{ label }}</label>
+    </div>
+    {% endfor %}
+    <p class="small text-muted mt-2">Clear both permissions to revoke an existing grant.</p>
+    <button class="btn btn-primary">Save delegation</button>
+  </div>
+</form>
+<form class="card mt-4" method="POST" action="{{ url_for('bst.configure_reputation', topic_id=topic.id) }}">
+  <div class="card-body">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <h5>Group reputation</h5>
+    <label class="form-label" for="reputation-levels">Reputation levels</label>
+    <p class="small text-muted mb-2">Enter one level per line using threshold | name | emoji | Telegram tag. Begin at zero and increase each threshold.</p>
+    <textarea class="form-control mb-3" id="reputation-levels" name="levels" rows="5" maxlength="1800" required>{{ reputation_levels }}</textarea>
+    <div class="form-check mb-3">
+      <input class="form-check-input" type="checkbox" id="sync-tags" name="sync_tags" value="1" {{ 'checked' if topic.group.sync_tags }}>
+      <label class="form-check-label" for="sync-tags">Synchronize Telegram member tags</label>
+    </div>
+    <p class="small text-muted">The bot needs the Manage Tags permission. Existing manual tags are preserved.</p>
+    <div class="row g-2 mb-3">
+      <div class="col-md-6">
+        <label class="form-label" for="vouch-daily-limit">Vouches per member in 24 hours</label>
+        <input class="form-control" id="vouch-daily-limit" name="vouch_daily_limit" type="number" min="0" max="100" value="{{ topic.group.vouch_daily_limit }}">
+      </div>
+      <div class="col-md-6">
+        <label class="form-label" for="vouch-gap-minutes">Minimum minutes between vouches</label>
+        <input class="form-control" id="vouch-gap-minutes" name="vouch_gap_minutes" type="number" min="0" max="1440" value="{{ topic.group.vouch_gap_minutes }}">
+      </div>
+    </div>
+    <p class="small text-muted">Zero disables the corresponding limit.</p>
+    <button class="btn btn-primary">Save reputation settings</button>
+  </div>
+</form>
+<form class="card mt-4" method="POST" action="{{ url_for('bst.marketplace_visibility', topic_id=topic.id) }}">
+  <div class="card-body">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <h5>Marketplace visibility</h5>
+    <div class="form-check">
+      <input class="form-check-input" type="checkbox" id="show-directory" name="directory" value="1" {{ 'checked' if topic.group.show_directory }}>
+      <label class="form-check-label" for="show-directory">Show the seller directory to members</label>
+    </div>
+    <div class="form-check mb-3">
+      <input class="form-check-input" type="checkbox" id="show-leaderboard" name="leaderboard" value="1" {{ 'checked' if topic.group.show_leaderboard }}>
+      <label class="form-check-label" for="show-leaderboard">Show the reputation leaderboard to members</label>
+    </div>
+    <div class="form-check mb-3">
+      <input class="form-check-input" type="checkbox" id="show-strike-count" name="strike_count" value="1" {{ 'checked' if topic.group.show_strike_count }}>
+      <label class="form-check-label" for="show-strike-count">Show active strike counts on seller profiles</label>
+    </div>
+    <button class="btn btn-primary">Save marketplace visibility</button>
+  </div>
+</form>
+{% endif %}
 {% if topic and bst.topic_link(topic) %}<div class="card mt-4"><div class="card-body"><h5>Apply to Sell link</h5><p class="text-muted">Copy this reusable link into your group rules or welcome message. Open the admin bot menu to post or pin an onboarding card.</p><input class="form-control mb-3" aria-label="Application link" readonly value="{{ bst.topic_link(topic) }}"><a class="btn btn-outline-primary" href="{{ bst.topic_link(topic, admin=True) }}" target="_blank" rel="noopener">Open /bstadmin for this topic</a></div></div>{% endif %}
 {% endblock %}

@@ -7,6 +7,12 @@ identified explicitly below.
 
 ## Unreleased
 
+### 5.0 — Group-wide B/S/T seller management
+
+- Seller approvals now apply across a Telegram group’s configured selling topics. Each topic retains its own listing rules and email-verification requirement.
+- Added direct approval alongside formal applications, community vouches, group suspensions, and configurable rolling cooldown pools.
+- The migration preserves historical application snapshots and queues conflicting records for administrator review.
+
 ### 4.3 — Application worker
 
 - Added a single tenant worker entry point for Telegram, Discord, certificate maintenance, and entitled AI analysis. The old CLI entry points remain available for existing deployments.

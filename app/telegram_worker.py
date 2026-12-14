@@ -61,6 +61,7 @@ def poll_responses(maintenance=False):
 def poll_interactions(maintenance=False):
     from .bst_moderation import maintain_messages
     from .bst_service import deliver_notices
+    from .bst_tags import maintain_tags
     from .telegram_interactions import cleanup_due_interactions
 
     if subscription_is_readonly() or not subscription_access_allowed():
@@ -68,6 +69,7 @@ def poll_interactions(maintenance=False):
     retry = current_app.extensions.setdefault('telegram_maintenance_retry', {})
     for label, operation in (
         ('interaction_cleanup', cleanup_due_interactions), ('moderation', maintain_messages), ('notices', deliver_notices),
+        ('member_tags', maintain_tags),
     ):
         if time.monotonic() < retry.get(label, (0, 0))[1]:
             continue

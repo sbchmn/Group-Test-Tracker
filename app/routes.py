@@ -37,7 +37,7 @@ import html
 import re
 
 from .branding import brand_text, bot_credit
-from . import db, csrf, limiter
+from . import db, csrf, limiter, login_manager
 import os
 import json
 
@@ -90,6 +90,7 @@ from .saas import (
 )
 from .export import generate_sanitized_test_export, generate_test_export
 from .notifications import (
+    _get_config,
     append_notification_log,
     read_notification_log,
     send_password_reset,
@@ -551,6 +552,11 @@ class BuiltinCommandConfigForm(FlaskForm):
     submitcoa_review_chat_id = StringField('Review Chat ID (blank uses submission chat)', validators=[Optional(), Length(max=120)])
     submitcoa_review_thread_id = StringField('Review Thread ID (optional)', validators=[Optional(), Length(max=80)])
     submit = SubmitField('Save Built-in Command Settings')
+
+
+class PublicResultAccessForm(FlaskForm):
+    allow_anonymous = BooleanField('Allow viewing published Public Results without login')
+    submit = SubmitField('Save Access Settings')
 
 
 class BotStatusTemplateForm(FlaskForm):
@@ -2433,13 +2439,10 @@ def _public_results_telegram_result_keyboard(results, tag_id, page, total_pages)
     rows = []
     config_map = _config_values_map()
     for result in results:
-        raw_url = str(result.results_link or '').strip()
-        result_url = safe_http_url(raw_url)
-        if raw_url.lower() in {'', '#', 'none', 'null', 'about:blank'}:
-            result_url = public_url('main.public_result_detail', config=config_map, fallback_scheme='https', result_id=result.id)
+        result_url = public_url('main.public_result_detail', config=config_map, fallback_scheme='https', result_id=result.id)
         if not result_url:
             append_notification_log(
-                f'telegram: publicresults invalid or missing result URL tag={tag_id} result={result.id}',
+                f'telegram: publicresults missing application URL tag={tag_id} result={result.id}',
             )
             rows.append([{'text': f'COA: {result.title}'[:64], 'callback_data': f'pr:view:{result.id}'}])
         else:
@@ -2994,7 +2997,7 @@ def _handle_telegram_update(dispatched, config_map):
                     result = PublicResult.query.get(int(parts[2]))
                     handled = bool(result and result.publication_status == 'published')
                     if handled:
-                        callback_notice = 'Configure an HTTPS service base URL to open this certificate from Telegram.'
+                        callback_notice = 'Configure an HTTPS service base URL to open this result from Telegram.'
                 if not handled:
                     callback_notice = 'Unable to load that Public Results page. Check the bot log.'
         except TelegramFailure as exc:
@@ -3337,12 +3340,28 @@ def serve_group_test_result_image(test_id):
     return redirect(secure_url)
 
 
-@main_bp.route('/result-image/public/<int:result_id>')
-@login_required
-def serve_public_result_image(result_id):
-    result = PublicResult.query.get_or_404(result_id)
-    if result.publication_status != 'published' and not current_user.is_admin:
+def _public_results_allow_anonymous():
+    return str(_get_config('public_results_allow_anonymous', 'false')).strip().lower() == 'true'
+
+
+def _public_result_login_redirect():
+    if not current_user.is_authenticated and not _public_results_allow_anonymous():
+        return login_manager.unauthorized()
+    return None
+
+
+def _check_public_result_publication(result):
+    if result.publication_status != 'published' and not (current_user.is_authenticated and current_user.is_admin):
         abort(404)
+
+
+@main_bp.route('/result-image/public/<int:result_id>')
+def serve_public_result_image(result_id):
+    login_redirect = _public_result_login_redirect()
+    if login_redirect is not None:
+        return login_redirect
+    result = PublicResult.query.get_or_404(result_id)
+    _check_public_result_publication(result)
     if not result.results_image_key:
         abort(404)
 
@@ -3354,15 +3373,19 @@ def serve_public_result_image(result_id):
 
 
 @main_bp.route('/result-attachments/<int:attachment_id>')
-@login_required
 def serve_result_attachment(attachment_id):
+    login_redirect = _public_result_login_redirect()
+    if login_redirect is not None:
+        return login_redirect
     attachment = ResultAttachment.query.filter_by(id=attachment_id, removed_at=None).first_or_404()
     target = attachment.target
     if isinstance(target, GroupTest):
+        if not current_user.is_authenticated:
+            return login_manager.unauthorized()
         if not _can_user_view_group_test_results(target, current_user):
             abort(403)
-    elif target.publication_status != 'published' and not current_user.is_admin:
-        abort(404)
+    else:
+        _check_public_result_publication(target)
     try:
         if request.args.get('download') == '1':
             filename = attachment.original_filename or f'certificate{PurePosixPath(attachment.storage_key).suffix}'
@@ -3373,11 +3396,12 @@ def serve_result_attachment(attachment_id):
 
 
 @main_bp.route('/public-results/<int:result_id>')
-@login_required
 def public_result_detail(result_id):
+    login_redirect = _public_result_login_redirect()
+    if login_redirect is not None:
+        return login_redirect
     result = PublicResult.query.get_or_404(result_id)
-    if result.publication_status != 'published' and not current_user.is_admin:
-        abort(404)
+    _check_public_result_publication(result)
     return render_template(
         'result_detail.html',
         result=result,
@@ -6610,6 +6634,21 @@ def manage_public_results():
         tag_suggestions=get_all_tag_names(),
         storage_settings=get_storage_settings(),
     )
+
+
+@main_bp.route('/admin/public-results/access', methods=['GET', 'POST'])
+@login_required
+@admin_required
+def public_result_access_settings():
+    form = PublicResultAccessForm()
+    if form.validate_on_submit():
+        _save_config_value('public_results_allow_anonymous', 'true' if form.allow_anonymous.data else 'false')
+        db.session.commit()
+        flash('Public Results access settings saved.', 'success')
+        return redirect(url_for('main.public_result_access_settings'))
+    if not form.is_submitted():
+        form.allow_anonymous.data = _public_results_allow_anonymous()
+    return render_template('admin/public_result_access.html', form=form)
 
 
 @main_bp.route('/admin/public-results/<int:result_id>/edit', methods=['GET', 'POST'])

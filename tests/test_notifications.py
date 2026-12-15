@@ -1066,11 +1066,11 @@ class NotificationTests(unittest.TestCase):
         self.assertFalse(kwargs['allowed_mentions'].users)
         self.assertFalse(kwargs['allowed_mentions'].roles)
 
-    def test_discord_public_results_uses_validated_app_url_fallback(self):
+    def test_discord_public_results_uses_validated_app_url(self):
         with patch.dict(os.environ, {'SECRET_KEY': 'test-secret-key'}):
             from app import discord_bot
 
-        result = Mock(id=42, results_link='#')
+        result = Mock(id=42, results_link='https://lab.example/report')
         with self.app.app_context():
             self.assertEqual(
                 discord_bot._discord_public_result_url(result, 'https://tracker.example'),
@@ -1079,6 +1079,27 @@ class NotificationTests(unittest.TestCase):
             self.assertIsNone(discord_bot._discord_public_result_url(result, ''))
             result.results_link = 'javascript:alert(1)'
             self.assertIsNone(discord_bot._discord_public_result_url(result, 'not-a-url'))
+            result.results_link = None
+            self.assertEqual(
+                discord_bot._discord_public_result_url(result, 'https://tracker.example'),
+                'https://tracker.example/public-results/42',
+            )
+
+    def test_discord_public_results_explains_missing_application_url(self):
+        with patch.dict(os.environ, {'SECRET_KEY': 'test-secret-key', 'GTT_DEPLOYMENT_MODE': 'standalone'}):
+            from app import discord_bot
+
+            result = Mock(id=42, title='Report', created_at=datetime(2026, 1, 1),
+                          results_link='https://lab.example/report')
+            tag = Mock(id=7)
+            tag.name = 'Purity'
+            with self.app.app_context(), \
+                    patch.object(discord_bot, 'public_results_for_tag_page', return_value=(tag, [result], 1, 1)), \
+                    patch.object(discord_bot, '_config_value', return_value=''):
+                body, state, items = discord_bot._public_results_discord_page(7)
+            self.assertIn('configure the public application URL', body)
+            self.assertEqual(state, ('results', 7, 1, 1))
+            self.assertEqual(items, [('Report', None)])
 
     def test_notice_links_share_public_base_across_request_and_worker(self):
         from app.routes import _status_channel_action_buttons, _telegram_testing_message

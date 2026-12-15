@@ -525,6 +525,14 @@ If the user was previously denied for that test, the record is reactivated and a
 5. Use Edit to update values or manage certificates.
 6. Use Delete to remove entries.
 
+Public Result links open the application's result page, including links in
+Telegram and Discord. Login is required by default. To allow anyone with a link
+to view published Public Results and their certificates, enable the option in
+Admin -> Public Results -> Access Settings. Unpublished results and Group Test
+results remain protected. Previously issued signed URLs remain valid until they
+expire, and public storage objects may remain accessible independently. Bot
+links require a configured public service base URL.
+
 On the Group Test and Public Result edit pages, use **Certificates** to add,
 rename, reorder, or remove individual reports. A result can have up to eight
 certificates. Upload batches are limited by the app's request limit (at most
@@ -579,6 +587,7 @@ Workflow:
 Supported sources and limits:
 
 - Uploaded PDF/JPEG/PNG/WebP/GIF files use the effective Storage Config format allowlist. GIF analysis uses the first frame.
+- PDFs that open with an empty password are supported; PDFs requiring a password are not.
 - Regular public HTTP/HTTPS PDF, image, and bounded static HTML pages are supported. Login-required, cookie-dependent, authenticated, CAPTCHA, and anti-bot bypass workflows are not supported.
 - Defaults are 20 MB per report, 25 PDF pages, 2 MB HTML, three redirects, and three worker attempts. The admin settings may lower the document/page limits but not raise their safety ceilings.
 - Grok receives locally extracted PDF text and ordered PNG page renders. Claude receives inline base64 PDF/image blocks. Provider Files APIs and external search/tools are not used.

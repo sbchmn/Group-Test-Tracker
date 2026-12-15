@@ -10,7 +10,7 @@ from urllib.error import HTTPError
 
 from PIL import Image
 from openpyxl import load_workbook
-from pypdf import PdfWriter
+from pypdf import PdfReader, PdfWriter
 
 from app import create_app, db
 from app.telegram_client import DeliveryOutcome
@@ -119,6 +119,119 @@ class ResultAnalysisTests(unittest.TestCase):
         db.session.add(test)
         db.session.commit()
         return test
+
+    def test_public_result_access_settings_protect_pages_and_certificates(self):
+        published = PublicResult(
+            title='Published report', results_link='https://lab.example/report',
+            created_by=self.user.id, publication_status='published',
+        )
+        draft = PublicResult(title='Draft report', created_by=self.user.id, publication_status='pending')
+        member = User(username='access-member', email='access-member@example.com')
+        member.set_password('secret-pass')
+        db.session.add_all([published, draft, member])
+        db.session.flush()
+        published_file = add_attachment(published, 'public/report.pdf', 'report.pdf', self.user.id)
+        draft_file = add_attachment(draft, 'public/draft.pdf', 'draft.pdf', self.user.id)
+        group = self._group_test()
+        group_file = add_attachment(group, 'group/report.pdf', 'private.pdf', self.user.id)
+        db.session.commit()
+
+        guest = self.app.test_client()
+        member_client = self.app.test_client()
+        admin = self.app.test_client()
+
+        def request(client, method, url, **kwargs):
+            with self.app.app_context():
+                return getattr(client, method)(url, **kwargs)
+
+        request(member_client, 'post', '/login', data={'username': member.username, 'password': 'secret-pass'})
+        request(admin, 'post', '/login', data={'username': self.user.username, 'password': 'secret-pass'})
+        public_urls = [
+            f'/public-results/{published.id}',
+            f'/result-image/public/{published.id}',
+            f'/result-attachments/{published_file.id}',
+            f'/result-attachments/{published_file.id}?download=1',
+        ]
+        for url in public_urls:
+            with self.subTest(default_private=url):
+                response = request(guest, 'get', url)
+                self.assertEqual(response.status_code, 302)
+                self.assertIn('/login', response.location)
+
+        settings_url = '/admin/public-results/access'
+        self.assertIn('/login', request(guest, 'get', settings_url).location)
+        settings = request(admin, 'get', settings_url).get_data(as_text=True)
+        self.assertRegex(settings, r'<input[^>]*id="allow_anonymous"[^>]*>')
+        self.assertNotRegex(settings, r'<input[^>]*id="allow_anonymous"[^>]*checked')
+        denied = request(member_client, 'post', settings_url, data={'allow_anonymous': 'y'})
+        self.assertEqual(denied.status_code, 302)
+        self.assertIn('/dashboard', denied.location)
+        self.assertIsNone(NotificationConfig.query.filter_by(key='public_results_allow_anonymous').first())
+        self.assertEqual(request(admin, 'post', settings_url, data={'allow_anonymous': 'y'}).status_code, 302)
+        self.assertEqual(NotificationConfig.query.filter_by(key='public_results_allow_anonymous').one().value, 'true')
+        settings = request(admin, 'get', settings_url).get_data(as_text=True)
+        self.assertRegex(settings, r'<input[^>]*checked[^>]*id="allow_anonymous"|<input[^>]*id="allow_anonymous"[^>]*checked')
+
+        detail = request(guest, 'get', public_urls[0])
+        self.assertEqual(detail.status_code, 200)
+        body = detail.get_data(as_text=True)
+        self.assertIn('href="https://lab.example/report"', body)
+        self.assertIn(f'href="/result-attachments/{published_file.id}?download=1"', body)
+        self.assertNotIn('Back to My Results', body)
+        with patch('app.routes.generate_result_image_presigned_url', return_value='https://storage.example/signed') as sign:
+            for url in public_urls[1:]:
+                with self.subTest(anonymous_file=url):
+                    response = request(guest, 'get', url)
+                    self.assertEqual(response.status_code, 302)
+                    self.assertEqual(response.location, 'https://storage.example/signed')
+            self.assertEqual(sign.call_count, 3)
+
+        for url in [
+            f'/public-results/{draft.id}', f'/result-image/public/{draft.id}',
+            f'/result-attachments/{draft_file.id}', f'/result-attachments/{draft_file.id}?download=1',
+        ]:
+            with self.subTest(draft=url):
+                self.assertEqual(request(guest, 'get', url).status_code, 404)
+                self.assertEqual(request(member_client, 'get', url).status_code, 404)
+        self.assertEqual(request(admin, 'get', f'/public-results/{draft.id}').status_code, 200)
+        for url in [f'/test/{group.id}/results', f'/result-image/group-test/{group.id}',
+                    f'/result-attachments/{group_file.id}']:
+            with self.subTest(group_private=url):
+                response = request(guest, 'get', url)
+                self.assertEqual(response.status_code, 302)
+                self.assertIn('/login', response.location)
+
+        self.assertEqual(request(admin, 'post', settings_url, data={}).status_code, 302)
+        db.session.expire_all()
+        self.assertEqual(NotificationConfig.query.filter_by(key='public_results_allow_anonymous').one().value, 'false')
+        for url in public_urls:
+            self.assertIn('/login', request(guest, 'get', url).location)
+        NotificationConfig.query.filter_by(key='public_results_allow_anonymous').one().value = 'invalid'
+        db.session.commit()
+        self.assertIn('/login', request(guest, 'get', public_urls[0]).location)
+
+    def test_public_result_listing_links_open_internal_page(self):
+        external = PublicResult(title='External', results_link='https://lab.example/external', created_by=self.user.id)
+        attached = PublicResult(title='Attached', results_link='https://lab.example/attached', created_by=self.user.id)
+        db.session.add_all([external, attached])
+        db.session.flush()
+        attachment = add_attachment(attached, 'public/attached.pdf', 'attached.pdf', self.user.id)
+        group = self._group_test()
+        group.results_link = 'https://lab.example/group'
+        db.session.commit()
+        client = self.app.test_client()
+        client.post('/login', data={'username': self.user.username, 'password': 'secret-pass'})
+
+        listing = client.get('/my-results').get_data(as_text=True)
+        for result in (external, attached):
+            self.assertIn(f'href="/public-results/{result.id}"', listing)
+            self.assertNotIn(f'href="{result.results_link}"', listing)
+        self.assertIn(f'href="/result-attachments/{attachment.id}"', listing)
+        self.assertIn('href="https://lab.example/group"', listing)
+        admin_listing = client.get('/admin/public-results').get_data(as_text=True)
+        self.assertIn(f'href="/public-results/{external.id}"', admin_listing)
+        self.assertIn(f'href="/public-results/{attached.id}"', admin_listing)
+        self.assertIn('href="https://lab.example/external"', client.get(f'/public-results/{external.id}').get_data(as_text=True))
 
     def test_batch_certificates_keep_separate_reviewed_findings_and_order(self):
         result = PublicResult(title='Two certificates', item_results=[], created_by=self.user.id)
@@ -927,6 +1040,54 @@ class ResultAnalysisTests(unittest.TestCase):
 
         self.assertEqual(document.content_type, 'application/pdf')
         self.assertEqual(document.raw_bytes, recoverable_pdf)
+
+    def test_pdf_analysis_accepts_empty_password_for_direct_and_rendered_providers(self):
+        import pymupdf
+
+        with pymupdf.open() as pdf:
+            page = pdf.new_page()
+            page.insert_text((72, 72), 'Certificate result 98.7%')
+            original = pdf.tobytes()
+        writer = PdfWriter(clone_from=PdfReader(io.BytesIO(original)))
+        writer.encrypt('', owner_password='owner-secret', algorithm='AES-256')
+        output = io.BytesIO()
+        writer.write(output)
+        encrypted = output.getvalue()
+        settings = {'max_document_mb': 20, 'max_pages': 25}
+
+        direct = prepare_document(encrypted, 'application/pdf', settings)
+        rendered = prepare_document(encrypted, 'application/pdf', settings, render_pdf=True)
+        normalized = PdfReader(io.BytesIO(direct.raw_bytes))
+        self.assertFalse(normalized.is_encrypted)
+        self.assertIn('Certificate result 98.7%', normalized.pages[0].extract_text())
+        self.assertIn('Certificate result 98.7%', direct.source_text)
+        self.assertEqual(direct.sha256, rendered.sha256)
+        self.assertEqual(direct.raw_bytes, rendered.raw_bytes)
+        self.assertEqual(len(rendered.pages), 1)
+        self.assertTrue(rendered.pages[0].image_bytes.startswith(b'\x89PNG'))
+        with patch('pypdf.PdfReader', side_effect=ValueError('unsupported PDF structure')):
+            fallback = prepare_document(encrypted, 'application/pdf', settings)
+        self.assertFalse(PdfReader(io.BytesIO(fallback.raw_bytes)).is_encrypted)
+        self.assertIn('Certificate result 98.7%', fallback.source_text)
+        with self.assertRaisesRegex(SourceError, 'between 1 and 0 pages'):
+            prepare_document(encrypted, 'application/pdf', {**settings, 'max_pages': 0})
+        with patch('app.result_analysis.sources._max_source_bytes', return_value=128):
+            with self.assertRaisesRegex(SourceError, 'normalized PDF exceeds'):
+                prepare_document(encrypted, 'application/pdf', settings)
+
+    def test_pdf_analysis_rejects_nonempty_password_with_parser_and_fallback(self):
+        writer = PdfWriter()
+        writer.add_blank_page(width=100, height=100)
+        writer.encrypt('required-secret', owner_password='owner-secret', algorithm='AES-256')
+        output = io.BytesIO()
+        writer.write(output)
+        settings = {'max_document_mb': 20, 'max_pages': 25}
+
+        with self.assertRaisesRegex(SourceError, 'Password-protected PDF'):
+            prepare_document(output.getvalue(), 'application/pdf', settings)
+        with patch('pypdf.PdfReader', side_effect=ValueError('unsupported PDF structure')):
+            with self.assertRaisesRegex(SourceError, 'Password-protected PDF'):
+                prepare_document(output.getvalue(), 'application/pdf', settings, render_pdf=True)
 
     @patch('pypdf.PdfReader', side_effect=ValueError('unsupported PDF structure'))
     def test_pdf_analysis_falls_back_to_page_renderer(self, _pdf_reader):

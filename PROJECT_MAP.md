@@ -111,7 +111,8 @@ It proposes using existing infrastructure without additional paid workers.
 - Support configurable Telegram review chat/thread destinations and preserve review state across worker restarts.
 - Display callback feedback for review actions and accept name/value replies in configured private chats, groups, and forum threads.
 - Normalize unset or malformed Telegram thread and message IDs so stale configuration or persisted state cannot raise integer-conversion errors.
-- Provide a dedicated Public Result page with a Back to My Results button and inline PDF/image report rendering below the result details.
+- Route Public Result links to the dedicated result page, with optional administrator-enabled anonymous access to published results and their certificates; require login by default.
+- Render Public Result reports inline and provide signed certificate download links.
 - Show the submitted COA source in Telegram review, provide a direct link for link-based submissions, and preserve uploaded image/PDF submissions on the Public Result.
 - Let administrators select and deselect existing tags during Telegram COA review; selected tags are applied when the result is approved.
 - Provide paginated Telegram tag selection with ten tags per page and explicit Save/Cancel navigation.
@@ -144,7 +145,7 @@ It proposes using existing infrastructure without additional paid workers.
 
 - Link Discord identities using single-use user tokens.
 - Run native Discord interactions with early deferral and worker-thread database access.
-- Support scoped Public Results browsing with acknowledged component callbacks, validated COA links, and safe file-only-result fallbacks, plus configured dynamic commands.
+- Support scoped Public Results browsing with acknowledged component callbacks, application result links, and safe missing-base fallbacks, plus configured dynamic commands.
 - Publish commands globally for bot DMs, copy the same definitions into configured guild trees for immediate server availability, and support durable administrator-requested refreshes without a worker restart.
 - Deliver configured custom-command text and bounded image, GIF, or MP4 attachments from private storage, with mention suppression and useful media-failure fallbacks.
 - Deliver Discord and Root outbound webhook notifications.

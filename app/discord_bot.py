@@ -36,7 +36,6 @@ from .branding import brand_text, bot_credit
 from .bot_identity import claim_link_token
 from .discord_delivery import INVALID_TOKEN_KEY, gateway_lease, poll_discord_delivery, retry_after, token_fingerprint, valid_snowflake, webhook_config
 from .discord_state import clear_destination_block, gateway_health, metric_totals, read_state, reserve_interaction, set_setting, write_state
-from .links import safe_http_url
 from .notifications import _get_config, append_notification_log, render_notification_template, send_discord_status_channel_message
 from .public_results_bot import public_result_tag_page, public_results_for_tag_page
 from .storage import StorageConfigurationError, StorageReadError, read_result_file
@@ -234,16 +233,15 @@ def _public_results_discord_page(tag_id=None, page=1):
     for result in results:
         lines.append(f'- {result.title} ({result.created_at.strftime("%Y-%m-%d")})')
     service_base_url = str(_config_value('service_base_url') or '').strip()
-    return '\n'.join(lines), ('results', tag.id, page, total_pages), [
+    items = [
         (result.title, _discord_public_result_url(result, service_base_url)) for result in results
     ]
+    if any(not url for _, url in items):
+        lines.append('Result links are unavailable. Ask an administrator to configure the public application URL.')
+    return '\n'.join(lines), ('results', tag.id, page, total_pages), items
 
 
 def _discord_public_result_url(result, service_base_url=''):
-    direct_url = safe_http_url(result.results_link)
-    if direct_url:
-        return direct_url
-
     return public_url('main.public_result_detail', config={'service_base_url': service_base_url},
                       result_id=result.id) or None
 
@@ -874,7 +872,7 @@ class DiscordBot(commands.Bot):
             )
             await _edit_response(interaction, content=text)
 
-        @self.tree.command(name="publicresults", description="Browse public result tags and COA links")
+        @self.tree.command(name="publicresults", description="Browse public result tags and result pages")
         async def publicresults_command(interaction: discord.Interaction):
             if not await _defer(interaction, ephemeral=True):
                 return

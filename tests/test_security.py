@@ -1752,7 +1752,7 @@ class SecurityTests(unittest.TestCase):
             refreshed = TelegramCommandTemplate.query.filter_by(command="/groupbuy").first()
             self.assertEqual(refreshed.response_image_key, "bot-commands/new.mp4")
 
-    def test_telegram_public_results_callback_edits_to_coa_links(self):
+    def test_telegram_public_results_callback_edits_to_result_pages(self):
         with self.app.app_context():
             db.create_all()
             admin = User(username="callback-admin", email="callback-admin@example.com", is_admin=True)
@@ -1769,6 +1769,7 @@ class SecurityTests(unittest.TestCase):
             db.session.add(TelegramCommandTemplate(command="/publicresults", is_active=True, reply_text="unused"))
             db.session.commit()
             tag_id = tag.id
+            result_id = result.id
 
         with patch("app.routes.answer_telegram_callback_query") as mock_answer, patch("app.routes.edit_telegram_message") as mock_edit:
             response = self.client.post(
@@ -1787,7 +1788,32 @@ class SecurityTests(unittest.TestCase):
         mock_answer.assert_called_once_with("callback-1")
         mock_edit.assert_called_once()
         self.assertIn("Callback COA", mock_edit.call_args.args[2])
-        self.assertEqual(mock_edit.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["url"], "https://coa.example/callback")
+        self.assertTrue(mock_edit.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["url"].endswith(
+            f"/public-results/{result_id}"
+        ))
+
+    def test_telegram_public_result_missing_application_url_uses_callback(self):
+        from app.routes import _public_results_telegram_result_keyboard
+
+        with self.app.app_context():
+            db.create_all()
+            admin = User(username="no-base-admin", email="no-base-admin@example.com", is_admin=True)
+            admin.set_password("secret")
+            db.session.add(admin)
+            db.session.flush()
+            result = PublicResult(title="No base", results_link="https://lab.example/report", created_by=admin.id)
+            db.session.add(result)
+            db.session.commit()
+            with patch.dict(os.environ, {"GTT_DEPLOYMENT_MODE": "standalone"}), \
+                    patch("app.routes._config_values_map", return_value={"service_base_url": "https://tracker.example/members"}):
+                keyboard = _public_results_telegram_result_keyboard([result], 1, 1, 1)
+            self.assertEqual(keyboard["inline_keyboard"][0][0]["url"],
+                             f"https://tracker.example/members/public-results/{result.id}")
+            with patch("app.routes.public_url", return_value=""), patch("app.routes.append_notification_log") as log:
+                keyboard = _public_results_telegram_result_keyboard([result], 1, 1, 1)
+            self.assertEqual(keyboard["inline_keyboard"][0][0]["callback_data"], f"pr:view:{result.id}")
+            self.assertNotIn("url", keyboard["inline_keyboard"][0][0])
+            log.assert_called_once()
 
     def test_telegram_public_results_close_deletes_message(self):
         with self.app.app_context():

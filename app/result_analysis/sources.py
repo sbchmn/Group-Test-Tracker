@@ -543,15 +543,16 @@ def _pdf_page_count(payload):
     try:
         from pypdf import PdfReader
         reader = PdfReader(io.BytesIO(payload), strict=False)
-        if reader.is_encrypted:
-            raise SourceError('Encrypted PDF reports are not supported.')
+        encrypted = reader.is_encrypted
+        if encrypted and not reader.decrypt(''):
+            raise SourceError('Password-protected PDF reports are not supported.')
         extracted = []
         for page in reader.pages:
             try:
                 extracted.append(page.extract_text() or '')
             except Exception:
                 extracted.append('')
-        return len(reader.pages), '\n'.join(extracted)
+        return len(reader.pages), '\n'.join(extracted), encrypted
     except SourceError:
         raise
     except ImportError as exc:
@@ -559,23 +560,50 @@ def _pdf_page_count(payload):
     except Exception:
         try:
             import pymupdf
-            document = pymupdf.open(stream=payload, filetype='pdf')
-            if document.needs_pass:
-                document.close()
-                raise SourceError('Encrypted PDF reports are not supported.')
-            extracted = []
-            for page in document:
-                try:
-                    extracted.append(page.get_text() or '')
-                except Exception:
-                    extracted.append('')
-            page_count = document.page_count
-            document.close()
-            return page_count, '\n'.join(extracted)
+            with pymupdf.open(stream=payload, filetype='pdf') as document:
+                if document.needs_pass:
+                    raise SourceError('Password-protected PDF reports are not supported.')
+                encrypted = bool(document.metadata.get('encryption'))
+                extracted = []
+                for page in document:
+                    try:
+                        extracted.append(page.get_text() or '')
+                    except Exception:
+                        extracted.append('')
+                return document.page_count, '\n'.join(extracted), encrypted
         except SourceError:
             raise
         except Exception as fallback_exc:
             raise SourceError('The PDF report is invalid or unreadable.') from fallback_exc
+
+
+def _normalize_unlocked_pdf(payload, max_bytes):
+    class BoundedOutput(io.BytesIO):
+        exceeded = False
+
+        def write(self, data):
+            # PyMuPDF wraps callback exceptions, so report overflow after saving.
+            if self.exceeded or self.tell() + len(data) > max_bytes:
+                self.exceeded = True
+                return len(data)
+            return super().write(data)
+
+    try:
+        import pymupdf
+        with pymupdf.open(stream=payload, filetype='pdf') as document:
+            if document.needs_pass:
+                raise SourceError('Password-protected PDF reports are not supported.')
+            output = BoundedOutput()
+            document.save(output, encryption=pymupdf.PDF_ENCRYPT_NONE, no_new_id=True)
+            if output.exceeded:
+                raise SourceError('The normalized PDF exceeds the analysis size limit.')
+            return output.getvalue()
+    except SourceError:
+        raise
+    except ImportError as exc:
+        raise SourceError('PDF rendering dependencies are not installed.') from exc
+    except Exception as exc:
+        raise SourceError('The unlocked PDF report could not be prepared for analysis.') from exc
 
 
 def _render_pdf_pages(payload, max_pages):
@@ -622,10 +650,12 @@ def prepare_document(payload, declared_type, settings, render_pdf=False):
     source_text = ''
     pages = ()
     if content_type == 'application/pdf':
-        page_count, source_text = _pdf_page_count(payload)
+        page_count, source_text, encrypted = _pdf_page_count(payload)
         source_text = source_text[:200_000]
         if page_count < 1 or page_count > settings['max_pages']:
             raise SourceError(f'PDF reports must contain between 1 and {settings["max_pages"]} pages.')
+        if encrypted:
+            payload = _normalize_unlocked_pdf(payload, _max_source_bytes(settings))
         if render_pdf:
             pages = _render_pdf_pages(payload, settings['max_pages'])
     elif content_type == 'text/html':

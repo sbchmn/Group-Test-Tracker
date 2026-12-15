@@ -57,7 +57,7 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         body = response.get_data(as_text=True)
         self.assertIn("Application Version", body)
-        self.assertIn("Version 4.2", body)
+        self.assertIn("Version 5.0", body)
         self.assertIn("href=\"/version\"", body)
 
     def test_readiness_probes_are_public_and_side_effect_free(self):
@@ -231,6 +231,7 @@ class SecurityTests(unittest.TestCase):
         self.assertIn("/admin/settings/bots/root/bridge-credentials", bot_page)
         self.assertIn("/admin/settings/bots/root/test-message", bot_page)
 
+        webhook = "https://discord.com/api/webhooks/123456789012345678/" + "a" * 60
         save_response = self.client.post(
             "/admin/settings/bots",
             data={
@@ -238,7 +239,7 @@ class SecurityTests(unittest.TestCase):
                 "discord_application_id": "app-123",
                 "discord_guild_id": "guild-123",
                 "discord_status_channel_id": "channel-123",
-                "discord_webhook_url": "https://discord.example/webhook",
+                "discord_webhook_url": webhook,
                 "discord_webhook_username": "Tracker Bot",
                 "root_community_id": "community-123",
                 "root_status_channel_id": "root-channel-123",
@@ -253,6 +254,8 @@ class SecurityTests(unittest.TestCase):
             values = {item.key: item.value for item in NotificationConfig.query.all()}
         self.assertEqual(values["discord_bot_token"], "discord-token")
         self.assertEqual(values["discord_status_channel_id"], "channel-123")
+        self.assertEqual(values["discord_webhook_url"], webhook)
+        self.assertNotIn(webhook, self.client.get("/admin/settings/bots").get_data(as_text=True))
         self.assertEqual(values["root_community_id"], "community-123")
         self.assertEqual(values["root_bridge_secret"], "root-secret-value")
 
@@ -1749,7 +1752,7 @@ class SecurityTests(unittest.TestCase):
             refreshed = TelegramCommandTemplate.query.filter_by(command="/groupbuy").first()
             self.assertEqual(refreshed.response_image_key, "bot-commands/new.mp4")
 
-    def test_telegram_public_results_callback_edits_to_coa_links(self):
+    def test_telegram_public_results_callback_edits_to_result_pages(self):
         with self.app.app_context():
             db.create_all()
             admin = User(username="callback-admin", email="callback-admin@example.com", is_admin=True)
@@ -1766,6 +1769,7 @@ class SecurityTests(unittest.TestCase):
             db.session.add(TelegramCommandTemplate(command="/publicresults", is_active=True, reply_text="unused"))
             db.session.commit()
             tag_id = tag.id
+            result_id = result.id
 
         with patch("app.routes.answer_telegram_callback_query") as mock_answer, patch("app.routes.edit_telegram_message") as mock_edit:
             response = self.client.post(
@@ -1784,7 +1788,32 @@ class SecurityTests(unittest.TestCase):
         mock_answer.assert_called_once_with("callback-1")
         mock_edit.assert_called_once()
         self.assertIn("Callback COA", mock_edit.call_args.args[2])
-        self.assertEqual(mock_edit.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["url"], "https://coa.example/callback")
+        self.assertTrue(mock_edit.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]["url"].endswith(
+            f"/public-results/{result_id}"
+        ))
+
+    def test_telegram_public_result_missing_application_url_uses_callback(self):
+        from app.routes import _public_results_telegram_result_keyboard
+
+        with self.app.app_context():
+            db.create_all()
+            admin = User(username="no-base-admin", email="no-base-admin@example.com", is_admin=True)
+            admin.set_password("secret")
+            db.session.add(admin)
+            db.session.flush()
+            result = PublicResult(title="No base", results_link="https://lab.example/report", created_by=admin.id)
+            db.session.add(result)
+            db.session.commit()
+            with patch.dict(os.environ, {"GTT_DEPLOYMENT_MODE": "standalone"}), \
+                    patch("app.routes._config_values_map", return_value={"service_base_url": "https://tracker.example/members"}):
+                keyboard = _public_results_telegram_result_keyboard([result], 1, 1, 1)
+            self.assertEqual(keyboard["inline_keyboard"][0][0]["url"],
+                             f"https://tracker.example/members/public-results/{result.id}")
+            with patch("app.routes.public_url", return_value=""), patch("app.routes.append_notification_log") as log:
+                keyboard = _public_results_telegram_result_keyboard([result], 1, 1, 1)
+            self.assertEqual(keyboard["inline_keyboard"][0][0]["callback_data"], f"pr:view:{result.id}")
+            self.assertNotIn("url", keyboard["inline_keyboard"][0][0])
+            log.assert_called_once()
 
     def test_telegram_public_results_close_deletes_message(self):
         with self.app.app_context():
@@ -2517,7 +2546,7 @@ class SecurityTests(unittest.TestCase):
         self.assertEqual(unregister_response.status_code, 404)
 
     def test_telegram_health_reports_aggregate_counts_without_remote_webhook_url(self):
-        from app.telegram_health import heartbeat, measure
+        from app.telegram_health import measure
         from app.telegram_ownership import SETTING
 
         token = "123456:fixture-secret"
@@ -2527,25 +2556,32 @@ class SecurityTests(unittest.TestCase):
             admin = User(username="admin", email="admin@example.com", is_admin=True)
             admin.set_password("secret")
             db.session.add_all([admin, NotificationConfig(key="telegram_bot_token", value=token),
-                                NotificationConfig(key=SETTING, value=owner)])
+                                NotificationConfig(key=SETTING, value=owner),
+                                NotificationConfig(key="telegram_outbound_suspended", value="true")])
             db.session.commit()
-            heartbeat(token, "poll_inbox")
             measure(token, "duplicate")
             measure(token, "webhook", elapsed=0.125)
         path = "/admin/telegram-config/webhook/status"
         self.assertNotEqual(self.client.post(path).status_code, 200)
         self.client.post("/login", data={"username": "admin", "password": "secret"}, follow_redirects=True)
-        with patch("app.notifications._telegram_api_post", side_effect=[
-                (True, {"result": {"id": 123456}}),
-                (True, {"result": {"url": owner, "pending_update_count": 3}}),
+        with patch("app.notifications.call_telegram", side_effect=[
+                {"id": 123456},
+                {"url": owner, "pending_update_count": 3},
         ]) as api:
             response = self.client.post(path, follow_redirects=True)
-        self.assertEqual([call.args[0] for call in api.call_args_list], ["getMe", "getWebhookInfo"])
+            from app.notifications import _telegram_api_post
+            with self.app.app_context():
+                ok, info = _telegram_api_post('setWebhook', {}, read_only_diagnostic=True)
+                self.assertFalse(ok)
+                self.assertEqual(info['error'], 'suspended')
+        self.assertEqual([call.args[1] for call in api.call_args_list], ["getMe", "getWebhookInfo"])
         self.assertEqual(response.status_code, 200)
         body = response.get_data(as_text=True)
         self.assertIn("Telegram Health", body)
         self.assertIn("Duplicate updates suppressed</dt><dd class=\"mb-1\">1", body)
         self.assertIn("125.0 ms", body)
+        self.assertIn("Last verified", body)
+        self.assertIn("no current inbox processor heartbeat", body)
         self.assertNotIn(token, body)
         self.assertNotIn("fixture-marker", body)
 

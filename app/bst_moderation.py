@@ -6,9 +6,11 @@ from PIL import Image, UnidentifiedImageError
 from sqlalchemy import update
 
 from . import db
-from .models import BSTTopic, BSTVendor, BSTMessage, BSTEvent
+from .models import BSTTopic, BSTMessage, BSTEvent
 from .telegram_client import TelegramFailure
-from .bst_service import options, eligible, topic_link
+from .bst_service import (options, eligible, group_vendors, topic_link, start_link, outgoing_thread, topic_for_message,
+                          is_native_admin)
+from .bst_cooldowns import reserve, posting_eligibility
 from .notifications import (
     _get_config, delete_telegram_message_outcome, download_telegram_photo,
     send_telegram_interactive_message, append_notification_log,
@@ -22,6 +24,7 @@ SERVICE_FIELDS = {'new_chat_members', 'left_chat_member', 'new_chat_title', 'new
                   'forum_topic_edited', 'forum_topic_closed', 'forum_topic_reopened', 'general_forum_topic_hidden',
                   'general_forum_topic_unhidden', 'video_chat_scheduled', 'video_chat_started', 'video_chat_ended',
                   'video_chat_participants_invited', 'proximity_alert_triggered', 'write_access_allowed', 'users_shared', 'chat_shared'}
+SETTLED = datetime(9999, 1, 1)
 
 
 def image_document(document):
@@ -93,7 +96,10 @@ def reminder(topic, uid, reason):
     db.session.add(BSTEvent(topic_id=topic.id, action='reminder', actor_telegram_id=str(uid), details={'reason': reason}))
     db.session.commit()
     link = topic_link(topic)
-    keyboard = {'inline_keyboard': [[{'text': 'Apply to Sell / My Application', 'url': link}]]} if link else None
+    keyboard = {'inline_keyboard': [
+        [{'text': 'Apply to Sell / My Application', 'url': link}],
+        [{'text': 'Posting Cooldowns', 'url': start_link(topic, 'bsc')}],
+    ]} if link else None
     body = f'Your message in {topic.name} was removed. {reason}\nOnly approved vendors may post listings. Open /bst in the bot to apply or check your status.'
     sent = None
     if uid and str(uid).isdigit() and int(uid) > 0:
@@ -108,7 +114,7 @@ def reminder(topic, uid, reason):
             return
     if sent is None:
         sent = send_telegram_interactive_message(topic.chat_id, 'BST listing removed. ' + reason + '\nApply to become an approved BST vendor using the button below.',
-                                                message_thread_id=topic.thread_id, reply_markup=keyboard,
+                                                message_thread_id=outgoing_thread(topic), reply_markup=keyboard,
                                                 continuation={'kind': 'bst_reminder', 'topic': topic.id,
                                                               'chat': str(topic.chat_id), 'user': str(uid)})
         if sent:
@@ -116,23 +122,25 @@ def reminder(topic, uid, reason):
 
 
 def remove(topic, message_id, uid, reason, retry=None):
+    if retry is None:
+        retry = remember(topic, message_id, uid, 'delete', {'reason': reason},
+                         due=datetime.utcnow() + timedelta(minutes=2))
     outcome = delete_telegram_message_outcome(topic.chat_id, message_id)
     if outcome.delivered:
-        if retry:
-            db.session.delete(retry)
-            db.session.commit()
+        retry.action = 'blocked'
+        retry.payload = {}
+        retry.due_at = SETTLED
+        db.session.commit()
         reminder(topic, uid, reason)
         return
     if postpones_deletion(outcome):
         delay = timedelta(seconds=max(30, outcome.retry_after or 0))
-        if retry is None:
-            remember(topic, message_id, uid, 'delete', {'reason': reason}, due=datetime.utcnow() + delay)
-        else:
-            postpone_deletion(retry, outcome, delay)
+        postpone_deletion(retry, outcome, delay)
     else:
         append_notification_log(f'bst: deletion failed topic={topic.id} category={outcome.code}')
-        if retry is not None:
-            db.session.delete(retry)
+        retry.action = 'failed'
+        retry.due_at = SETTLED
+    db.session.commit()
 
 
 def postpones_deletion(outcome):
@@ -144,14 +152,17 @@ def postpone_deletion(row, outcome, delay):
         row.attempts += 1
     if row.attempts >= 5:
         append_notification_log(f'bst: deletion abandoned topic={row.topic_id} category={outcome.code}')
-        db.session.delete(row)
+        if row.action == 'delete':
+            row.action = 'failed'
+            row.due_at = SETTLED
+        else:
+            db.session.delete(row)
     else:
         row.due_at = datetime.utcnow() + delay
 
 
-def moderate(message):
-    chat = message.get('chat') or {}
-    topic = BSTTopic.query.filter_by(chat_id=str(chat.get('id')), thread_id=message.get('message_thread_id'), enabled=True).first()
+def moderate(message, *, edited=False):
+    topic = topic_for_message(message, enabled=True)
     if topic is None:
         return False
     sender = message.get('from') or {}
@@ -160,24 +171,48 @@ def moderate(message):
         return True
     # Temporary notices sent by this bot are recorded even when its configured
     # username is missing. Never moderate our own recorded notices.
-    if BSTMessage.query.filter_by(topic_id=topic.id, message_id=str(message.get('message_id')), action='reminder').first():
+    stored = BSTMessage.query.filter_by(topic_id=topic.id, message_id=str(message.get('message_id'))).first()
+    if stored and stored.action in {'reminder', 'delete', 'blocked', 'failed'}:
+        return True
+    rules = options(topic)
+    reply = message.get('reply_to_message') or {}
+    if rules['exempt_replies'] and reply and not reply.get('forum_topic_created') and reply.get('message_id') != topic.thread_id:
+        return True
+    if rules['image_listings_only'] and not any(message.get(field) for field in ('photo', 'document', 'media_group_id')):
         return True
     uid = str(sender.get('id') or '') if not message.get('sender_chat') else ''
-    vendor = BSTVendor.query.filter_by(topic_id=topic.id, telegram_user_id=uid).first() if not message.get('sender_chat') else None
-    if not eligible(vendor):
-        remove(topic, message.get('message_id'), uid, 'You must apply and be approved for this topic before posting. If email verification is required, complete it in /bst.')
+    if rules['exempt_native_admins'] and uid and uid.isascii() and uid.isdecimal() and not sender.get('is_bot'):
+        if is_native_admin(uid, topic.chat_id):
+            return True
+    vendor = group_vendors(topic).filter_by(telegram_user_id=uid).first() if uid else None
+    album = message.get('media_group_id')
+    if album and BSTMessage.query.filter(
+        BSTMessage.topic_id == topic.id, BSTMessage.telegram_user_id == uid,
+        BSTMessage.album_id == str(album), BSTMessage.action.in_(['blocked', 'delete', 'failed']),
+    ).first():
+        from .bst_cooldowns import REJECTED_LISTING
+        row = remember(topic, message['message_id'], uid, 'delete', {'reason': REJECTED_LISTING}, album)
+        remove(topic, message['message_id'], uid, REJECTED_LISTING, row)
+        return True
+    if not eligible(vendor, topic):
+        reason = posting_eligibility(topic, vendor).restriction if vendor else 'Group seller approval is required.'
+        row = remember(topic, message['message_id'], uid, 'delete', {'reason': reason}, album) if album else None
+        remove(topic, message['message_id'], uid, reason, row)
         return True
     info = content(topic, message)
-    album = message.get('media_group_id')
-    if album and options(topic)['allow_albums'] and options(topic)['require_caption']:
-        remember(topic, message['message_id'], uid, 'album', info, album, datetime.utcnow() + timedelta(seconds=3))
+    if album and rules['allow_albums']:
+        due = datetime.utcnow() + timedelta(seconds=3)
+        remember(topic, message['message_id'], uid, 'album', info, album, due)
         BSTMessage.query.filter_by(topic_id=topic.id, telegram_user_id=uid, album_id=str(album)).update(
-            {'action': 'album', 'due_at': datetime.utcnow() + timedelta(seconds=3)}, synchronize_session=False)
+            {'action': 'album', 'due_at': due}, synchronize_session=False)
         db.session.commit()
         return True
     reason = info['reason']
-    if info['image'] and options(topic)['require_caption'] and not info['caption']:
+    if info['image'] and rules['require_caption'] and not info['caption']:
         reason = reason or 'Image listings require a caption.'
+    if not reason:
+        reason = reserve(topic, vendor, f'message:{message["message_id"]}')
+        db.session.commit()
     if reason:
         remove(topic, message.get('message_id'), uid, reason)
     return True
@@ -193,7 +228,10 @@ def maintain_messages():
         if row.album_id and (row.topic_id, row.telegram_user_id, row.album_id) in processed_albums:
             continue
         topic = db.session.get(BSTTopic, row.topic_id)
-        if row.action == 'album_ok' or (not topic.enabled and row.action != 'reminder'):
+        if row.action in {'album_ok', 'blocked', 'failed'}:
+            row.due_at = SETTLED
+            continue
+        if not topic.enabled and row.action != 'reminder':
             db.session.delete(row)
             continue
         if row.action == 'album':
@@ -204,12 +242,14 @@ def maintain_messages():
             album = BSTMessage.query.filter_by(topic_id=row.topic_id, telegram_user_id=row.telegram_user_id, album_id=row.album_id).all()
             if any(item.due_at > now for item in album):
                 continue
-            vendor = BSTVendor.query.filter_by(topic_id=topic.id, telegram_user_id=row.telegram_user_id).first()
+            vendor = group_vendors(topic).filter_by(telegram_user_id=row.telegram_user_id).first()
             reason = next((item.payload.get('reason') for item in album if item.payload.get('reason')), None)
-            if not eligible(vendor):
-                reason = 'Vendor approval is required for this topic.'
+            if not eligible(vendor, topic):
+                reason = 'Group seller approval and any required email verification must be current.'
             if options(topic)['require_caption'] and not any(item.payload.get('caption') for item in album):
                 reason = 'Photo albums require at least one caption.'
+            if not reason:
+                reason = reserve(topic, vendor, f'album:{row.album_id}')
             for item in album:
                 if reason:
                     item.action = 'delete'
@@ -217,7 +257,7 @@ def maintain_messages():
                     item.due_at = now
                 else:
                     item.action = 'album_ok'
-                    item.due_at = now + timedelta(days=1)
+                    item.due_at = SETTLED
             db.session.commit()
             # Deletions are processed on the next poll; no additional process.
             continue

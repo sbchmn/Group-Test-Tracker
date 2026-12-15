@@ -1,8 +1,8 @@
 """Application version metadata."""
 
 APP_NAME = "Group Test Manager"
-APP_VERSION = "4.2"
-APP_RELEASE = "Optional customer branding and light/dark appearance"
+APP_VERSION = "5.0"
+APP_RELEASE = "Group-wide B/S/T seller management"
 PROJECT_LICENSE = "Proprietary Commercial License"
 PROJECT_LICENSE_NOTICE = (
 	"Deployment, operation, copying, modification, or redistribution requires a "

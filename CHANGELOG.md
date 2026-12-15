@@ -7,6 +7,24 @@ identified explicitly below.
 
 ## Unreleased
 
+### 5.0 — Group-wide B/S/T seller management
+
+- Seller approvals now apply across a Telegram group’s configured selling topics. Each topic retains its own listing rules and email-verification requirement.
+- Added direct approval alongside formal applications, community vouches, group suspensions, and configurable rolling cooldown pools.
+- Preview cooldown changes in Telegram and web administration. Moving a topic preserves recent listing usage in the former pool while enforcing the destination pool's rules. Migration `ca1c55ce78df` records the departure without rewriting listing history.
+- Web setup saves a disabled location until activation is confirmed. Linked group members can browse sellers and view profiles on the web, and Telegram reporters review and confirm reports before submission.
+- The migration preserves historical application snapshots and queues conflicting records for administrator review.
+
+### 4.3 — Application worker
+
+- Added a single tenant worker entry point for Telegram, Discord, certificate maintenance, and entitled AI analysis. The old CLI entry points remain available for existing deployments.
+- Moved Discord bot notifications to a durable queue consumed by discord.py. Private payloads are encrypted and rechecked against current account preferences before delivery. Discord retries no longer hold up Telegram or Root announcements, and uncertain sends are not replayed.
+- Added Discord queue and gateway indicators to Bot Integrations and moved basic slash-command acknowledgments ahead of database checks.
+- Finished the Discord transport migration with durable public webhooks, persistent destination blocks and rate pauses, restart-safe command synchronization, and separate queued versus accepted counts for participant notifications.
+- B/S/T notice maintenance now reports likely schema mismatches without printing SQL or private data, and backs off without stalling unrelated maintenance.
+- Telegram no longer falls back to email after a queued, deferred, or uncertain send. Deferred group-test notices recheck participation and notification preferences, and B/S/T notices stop retrying an ambiguous send.
+- Added worker heartbeat and service-state reporting, Telegram webhook ownership and backlog warnings, and separate participant notification outcome counts. Documented who owns each recurring task, including the separate email digest schedule.
+
 ### Telegram and account security
 
 - Moved Telegram API calls and typed webhook routing to Aiogram. Added shared rate reservations, flood-control pauses, and an outbound suspension switch.

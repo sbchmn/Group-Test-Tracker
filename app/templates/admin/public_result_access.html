@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Public Results Access{% endblock %}
+{% block content %}
+<div class="page-header mb-3">
+    <h3>Public Results Access</h3>
+    <a href="{{ url_for('main.manage_public_results') }}" class="btn btn-outline-secondary">Back to Public Results</a>
+</div>
+<div class="card">
+    <div class="card-body">
+        <form method="POST">
+            {{ form.hidden_tag() }}
+            <div class="form-check mb-2">
+                {{ form.allow_anonymous(class="form-check-input") }}
+                {{ form.allow_anonymous.label(class="form-check-label") }}
+            </div>
+            <p class="text-muted">When enabled, anyone with a link can view published Public Results and their certificates. Unpublished results and Group Test results remain protected. Previously issued signed links remain valid until they expire; publicly accessible storage objects may remain available independently.</p>
+            {{ form.submit(class="btn btn-primary") }}
+        </form>
+    </div>
+</div>
+{% endblock %}

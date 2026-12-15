@@ -649,10 +649,66 @@ class ControlPlaneOperationReceipt(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
 
+class BSTGroup(db.Model):
+    __tablename__ = 'bst_groups'
+    id = db.Column(db.Integer, primary_key=True)
+    chat_id = db.Column(db.String(80), unique=True, nullable=False)
+    approval_mode = db.Column(db.String(12), nullable=False, default='formal')
+    reputation_levels = db.Column(db.JSON)
+    sync_tags = db.Column(db.Boolean, nullable=False, default=False)
+    show_directory = db.Column(db.Boolean, nullable=False, default=False)
+    show_leaderboard = db.Column(db.Boolean, nullable=False, default=False)
+    show_strike_count = db.Column(db.Boolean, nullable=False, default=False)
+    show_strike_summaries = db.Column(db.Boolean, nullable=False, default=False)
+    vouch_daily_limit = db.Column(db.Integer, nullable=False, default=0)
+    vouch_gap_minutes = db.Column(db.Integer, nullable=False, default=0)
+    vouch_observed_days = db.Column(db.Integer, nullable=False, default=0)
+    vouch_allow_unknown = db.Column(db.Boolean, nullable=False, default=True)
+    tag_conflict_policy = db.Column(db.String(12), nullable=False, default='preserve')
+    application_definition = db.Column(db.JSON)
+    application_revision = db.Column(db.Integer, nullable=False, default=1)
+    strike_policy = db.Column(db.JSON)
+
+
+class BSTMembershipObservation(db.Model):
+    __tablename__ = 'bst_membership_observations'
+    group_id = db.Column(db.Integer, db.ForeignKey('bst_groups.id'), primary_key=True)
+    telegram_user_id = db.Column(db.String(40), primary_key=True)
+    observed_at = db.Column(db.DateTime, nullable=False)
+    active_since = db.Column(db.DateTime)
+
+
+class BSTGroupDelegate(db.Model):
+    __tablename__ = 'bst_group_delegates'
+    group_id = db.Column(db.Integer, db.ForeignKey('bst_groups.id'), primary_key=True)
+    telegram_user_id = db.Column(db.String(40), primary_key=True)
+    permissions = db.Column(db.JSON, nullable=False)
+
+
+class BSTCooldownPool(db.Model):
+    __tablename__ = 'bst_cooldown_pools'
+    __table_args__ = (db.UniqueConstraint('group_id', 'name', name='uq_bst_cooldown_pool_name'),
+                      db.UniqueConstraint('group_id', 'id', name='uq_bst_pool_group_id'))
+    id = db.Column(db.Integer, primary_key=True)
+    group_id = db.Column(db.Integer, db.ForeignKey('bst_groups.id'), nullable=False)
+    name = db.Column(db.String(80), nullable=False)
+    interval_minutes = db.Column(db.Integer, nullable=False)
+    allowance = db.Column(db.Integer, nullable=False)
+    rank_benefits = db.Column(db.JSON)
+
+
 class BSTTopic(db.Model):
     __tablename__ = 'bst_topics'
-    __table_args__ = (db.UniqueConstraint('chat_id', 'thread_id', name='uq_bst_topic_location'),)
+    __table_args__ = (
+        db.UniqueConstraint('chat_id', 'thread_id', name='uq_bst_topic_location'),
+        db.UniqueConstraint('group_id', 'id', name='uq_bst_topic_group_id'),
+        db.ForeignKeyConstraint(['group_id', 'cooldown_pool_id'], ['bst_cooldown_pools.group_id', 'bst_cooldown_pools.id'],
+                                name='fk_bst_topic_pool_group'),
+    )
     id = db.Column(db.Integer, primary_key=True)
+    group_id = db.Column(db.Integer, db.ForeignKey('bst_groups.id', name='fk_bst_topic_group'), nullable=False, index=True)
+    group = db.relationship('BSTGroup')
+    cooldown_pool_id = db.Column(db.Integer)
     chat_id = db.Column(db.String(80), nullable=False)
     thread_id = db.Column(db.Integer, nullable=False)
     name = db.Column(db.String(160), nullable=False)
@@ -664,14 +720,33 @@ class BSTTopic(db.Model):
 
 class BSTVendor(db.Model):
     __tablename__ = 'bst_vendors'
-    __table_args__ = (db.UniqueConstraint('topic_id', 'telegram_user_id', name='uq_bst_vendor_identity'),)
+    __table_args__ = (
+        db.UniqueConstraint('group_id', 'telegram_user_id', name='uq_bst_group_vendor'),
+        db.UniqueConstraint('group_id', 'id', name='uq_bst_vendor_group_id'),
+        db.ForeignKeyConstraint(['group_id', 'topic_id'], ['bst_topics.group_id', 'bst_topics.id'],
+                                name='fk_bst_vendor_topic_group'),
+    )
     id = db.Column(db.Integer, primary_key=True)
-    topic_id = db.Column(db.Integer, db.ForeignKey('bst_topics.id'), nullable=False, index=True)
-    topic = db.relationship('BSTTopic')
+    group_id = db.Column(db.Integer, db.ForeignKey('bst_groups.id', name='fk_bst_vendor_group'), nullable=False)
+    group = db.relationship('BSTGroup')
+    topic_id = db.Column(db.Integer, nullable=False, index=True)
+    topic = db.relationship('BSTTopic', foreign_keys=[topic_id], primaryjoin='BSTVendor.topic_id == BSTTopic.id')
     telegram_user_id = db.Column(db.String(40), nullable=False)
     username = db.Column(db.String(80), nullable=True)
     status = db.Column(db.String(30), default='draft', nullable=False, index=True)
     is_approved = db.Column(db.Boolean, default=False, nullable=False)
+    suspended = db.Column(db.Boolean, default=False, nullable=False)
+    suspended_until = db.Column(db.DateTime)
+    tag_due_at = db.Column(db.DateTime, index=True)
+    tag_claim_until = db.Column(db.DateTime)
+    tag_applied = db.Column(db.String(16))
+    tag_desired = db.Column(db.String(16))
+    tag_confirmed = db.Column(db.String(16))
+    tag_sync_status = db.Column(db.String(40))
+    tag_synced_at = db.Column(db.DateTime)
+    tag_sync_version = db.Column(db.Integer, nullable=False, default=0)
+    application_revision = db.Column(db.Integer)
+    approved_at = db.Column(db.DateTime)
     draft = db.Column(db.JSON, default=dict, nullable=False)
     approved = db.Column(db.JSON, default=dict, nullable=False)
     verified_email = db.Column(db.String(254), nullable=True)
@@ -681,9 +756,113 @@ class BSTVendor(db.Model):
     submitted_at = db.Column(db.DateTime, nullable=True, index=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
 
+    @property
+    def suspension_active(self):
+        return self.suspended and (self.suspended_until is None or self.suspended_until > datetime.utcnow())
+
+
+class BSTCooldownOverride(db.Model):
+    __tablename__ = 'bst_cooldown_overrides'
+    vendor_id = db.Column(db.Integer, db.ForeignKey('bst_vendors.id'), primary_key=True)
+    pool_id = db.Column(db.Integer, db.ForeignKey('bst_cooldown_pools.id'), primary_key=True)
+    allowance = db.Column(db.Integer)
+    interval_minutes = db.Column(db.Integer)
+    ends_at = db.Column(db.DateTime)
+    reset_at = db.Column(db.DateTime)
+
+
+class BSTCooldownDeparture(db.Model):
+    __tablename__ = 'bst_cooldown_departures'
+    __table_args__ = (
+        db.ForeignKeyConstraint(['group_id', 'topic_id'], ['bst_topics.group_id', 'bst_topics.id'],
+                                name='fk_bst_departure_topic'),
+        db.ForeignKeyConstraint(['group_id', 'pool_id'], ['bst_cooldown_pools.group_id', 'bst_cooldown_pools.id'],
+                                name='fk_bst_departure_pool'),
+    )
+    group_id = db.Column(db.Integer, primary_key=True)
+    topic_id = db.Column(db.Integer, primary_key=True)
+    pool_id = db.Column(db.Integer, primary_key=True)
+    through_at = db.Column(db.DateTime, nullable=False)
+
+
+class BSTPosting(db.Model):
+    __tablename__ = 'bst_postings'
+    __table_args__ = (
+        db.UniqueConstraint('topic_id', 'listing_key', name='uq_bst_posting_listing'),
+        db.ForeignKeyConstraint(['group_id', 'topic_id'], ['bst_topics.group_id', 'bst_topics.id'],
+                                name='fk_bst_posting_topic_group'),
+        db.ForeignKeyConstraint(['group_id', 'vendor_id'], ['bst_vendors.group_id', 'bst_vendors.id'],
+                                name='fk_bst_posting_vendor_group'),
+        db.Index('ix_bst_posting_vendor_time', 'vendor_id', 'posted_at'),
+        db.Index('ix_bst_posting_time', 'posted_at'),
+    )
+    id = db.Column(db.Integer, primary_key=True)
+    group_id = db.Column(db.Integer, nullable=False)
+    topic_id = db.Column(db.Integer, nullable=False)
+    vendor_id = db.Column(db.Integer, nullable=False)
+    listing_key = db.Column(db.String(120), nullable=False)
+    posted_at = db.Column(db.DateTime, nullable=False)
+    accepted = db.Column(db.Boolean, nullable=False)
+
+
+class BSTVouch(db.Model):
+    __tablename__ = 'bst_vouches'
+    vendor_id = db.Column(db.Integer, db.ForeignKey('bst_vendors.id'), primary_key=True)
+    voucher_id = db.Column(db.String(40), primary_key=True)
+    state = db.Column(db.String(12), nullable=False)
+    version = db.Column(db.Integer, nullable=False, default=1)
+
+
+class BSTSellerReport(db.Model):
+    __tablename__ = 'bst_seller_reports'
+    __table_args__ = (db.UniqueConstraint('vendor_id', 'open_reporter_id', name='uq_bst_open_report'),)
+    id = db.Column(db.Integer, primary_key=True)
+    vendor_id = db.Column(db.Integer, db.ForeignKey('bst_vendors.id'), nullable=False, index=True)
+    reporter_id = db.Column(db.String(40), nullable=False)
+    open_reporter_id = db.Column(db.String(40))
+    description = db.Column(db.Text, nullable=False)
+    category = db.Column(db.String(24), nullable=False, default='other')
+    evidence = db.Column(db.Text)
+    state = db.Column(db.String(20), nullable=False, default='open')
+    resolution = db.Column(db.String(24))
+    information_request = db.Column(db.Text)
+    information_response = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    closed_at = db.Column(db.DateTime)
+
+
+class BSTSellerStrike(db.Model):
+    __tablename__ = 'bst_seller_strikes'
+    id = db.Column(db.Integer, primary_key=True)
+    vendor_id = db.Column(db.Integer, db.ForeignKey('bst_vendors.id'), nullable=False, index=True)
+    kind = db.Column(db.String(12), nullable=False)
+    reason = db.Column(db.Text, nullable=False)
+    category = db.Column(db.String(24), nullable=False, default='other')
+    severity = db.Column(db.String(12), nullable=False, default='standard')
+    expires_at = db.Column(db.DateTime)
+    moderator_telegram_id = db.Column(db.String(40))
+    moderator_gtm_id = db.Column(db.Integer)
+    related_topic_id = db.Column(db.Integer, db.ForeignKey('bst_topics.id'))
+    related_message_id = db.Column(db.String(40))
+    evidence = db.Column(db.Text)
+    public_summary = db.Column(db.String(300))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    removed_at = db.Column(db.DateTime)
+
+
+class BSTSuspension(db.Model):
+    __tablename__ = 'bst_suspensions'
+    id = db.Column(db.Integer, primary_key=True)
+    vendor_id = db.Column(db.Integer, db.ForeignKey('bst_vendors.id'), nullable=False, index=True)
+    reason = db.Column(db.Text, nullable=False)
+    begins_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    ends_at = db.Column(db.DateTime)
+    lifted_at = db.Column(db.DateTime)
+
 
 class BSTEvent(db.Model):
     __tablename__ = 'bst_events'
+    __table_args__ = (db.Index('ix_bst_event_actor_action_time', 'actor_telegram_id', 'action', 'created_at'),)
     id = db.Column(db.Integer, primary_key=True)
     topic_id = db.Column(db.Integer, db.ForeignKey('bst_topics.id'), nullable=False)
     vendor_id = db.Column(db.Integer, db.ForeignKey('bst_vendors.id'), nullable=True, index=True)

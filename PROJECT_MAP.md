@@ -5,6 +5,13 @@ in the [Aiogram migration guide](docs/telegram-aiogram.md).
 
 This document is the maintained current-state map for Group Test Tracker. Keep it concise and update it whenever implementation changes architecture, behavior, risks, priorities, or validation status. Historical implementation notes belong in [`docs/project-history.md`](docs/project-history.md).
 
+## Browser-free report-link resolution (2026-12-14)
+
+- **Before:** HTML analysis selected the first same-host PDF/image, including logos; JavaScript portals returned only page shells.
+- **Changes:** `app/result_analysis/sources.py` recognizes identifiable report downloads and embeds across public hosts, prefers readable report text over inline images, and supports a single unambiguous image. ILS and SteriGenix public verification data are normalized only for supported visible result sections; Nexora uses its designated verification endpoint to obtain a PDF.
+- **Security and reliability:** Existing public-address checks and bounded downloads remain in force; verification requests cannot follow redirects, and access denials and unsupported or ambiguous reports fail explicitly. Nexora verification codes are sent to its designated service. No browser, CAPTCHA bypass, or new service is required.
+- **Risks and validation:** Third-party markup and portal APIs can change, and other JavaScript-only or protected sites may remain inaccessible. The result-analysis suite passed 48 tests, followed by 10 focused adapter/security tests. Live acquisition succeeded for AccuMark, three direct PDFs, the ILS portal, and SteriGenix. Nexora's invalid-code response was checked with synthetic data; its successful verification path is fixture-tested but not live-verified. Janoshik and BT Lab remained protected in the test environment.
+
 ## Open issue planning (2026-11-16)
 
 The [open-issues implementation plan](docs/plans/2026-11-16-open-issues-implementation-plan.md)
@@ -26,7 +33,8 @@ It proposes using existing infrastructure without additional paid workers.
 
 - **Application:** Flask web application backed by SQLAlchemy and Alembic.
 - **Current branch baseline:** `Test-Updates` including Discord custom-command media parity.
-- **Application version:** `4.2` from `app/version.py`.
+- **Application version:** `5.0` from `app/version.py`.
+- **B/S/T sellers:** `app/bst_service.py` handles group seller identity, approval modes, and delegation. Telegram and web administration share seller decisions. `app/bst_cooldowns.py` owns cooldown previews, rolling reservations, and usage retained when a topic leaves a pool. Reports, reputation, and tag updates use the same tenant database and application worker. Migration `8bc2d49e1f30` consolidates legacy seller records. See the [B/S/T group seller architecture and upgrade guide](docs/bst-group-sellers.md).
 - **Customer branding:** Any ordinary customer admin can configure optional branding under Admin Settings. `app/branding.py` resolves published identity, colors, legal details, email wrappers, and template variables; `app/branding_routes.py` manages private drafts/previews, optimistic publication, revision restores, immutable database-backed PNG assets, and member themes. Models are `BrandingState`, `BrandingRevision`, and `BrandingAsset`, plus `User.theme_preference`. Migration `e7a9b1c3d5f6` is required before serving this code. No additional entitlement or domain provisioning is introduced.
 - **Appearance:** Locally hosted Figtree/Lora and System Sans; light/dark palettes retain the established responsive layouts. Member choices override the admin default and can follow device preference. Customer help links are separate from the managed contract; existing message templates, delivery credentials, Telegram username fallback, and bot profile settings remain in place. Published branding keeps a Powered by GTM credit.
 - **Branding validation (2026-10-24):** 386 regression tests passed; final focused branding/version/retort/control-plane/email checks also passed. Browser coverage includes 150 layout checks plus 24 follow-up long-name, badge-contrast, and landing-logo checks. Exact commands, earlier failures/resolutions, and screenshots are in [`docs/reviews/whitelabeling-2026-10-24/README.md`](docs/reviews/whitelabeling-2026-10-24/README.md).
@@ -43,7 +51,7 @@ It proposes using existing infrastructure without additional paid workers.
 - **Completed payment-review workflow (2026-09-17):** Participants can no longer self-certify lab-fee payment. Reporting payment stores a claim, notifies administrators through the new default Payment Review notification template, and raises an item in the existing single Action Queue list with Confirm Payment/Reject Report buttons; Manage Participants gained clearly labelled Confirm Payment/Mark Paid/Unmark Paid/Reject Payment Report/Unapprove controls with verifier and timestamp audit fields. Only administrator confirmation sets `paid_lab`, which remains the results-access gate. Covered by the 23-revision migration chain and the full 215-test suite.
 - **Completed deactivation-revocation fix (2026-09-17):** Deactivating an account now takes effect immediately everywhere: `load_user` rejects inactive users so existing web session and remember-me cookies stop authenticating, the deactivation paths bump the session epoch as a second revocation layer, linked Telegram/Discord commands, link-token claims, admin reply updates, and password resets all deny inactive accounts, and administrators cannot deactivate themselves. Account-free public group bot behavior is intentionally unchanged. Covered by ten new security/notifications tests plus a fixed test-environment leak; the full suite passed 225 tests in 238.176s.
 - **License and attribution status:** The repository now uses a proprietary commercial license naming Solomon N. Bachman as copyright holder. Deployment, operation, copying, modification, and redistribution require prior written commercial authorization, subject to Third-Party Component licenses. The Version page shows only the license and attribution list; `THIRD_PARTY_NOTICES.md` records the 2026-09-17 direct/transitive installed-environment review. PyMuPDF requires an explicit AGPL-or-commercial licensing decision before redistribution.
-- **Release notes:** `CHANGELOG.md` covers the current 4.2 optional branding release, the 4.1 registration notification release, the prior 4.0 managed SaaS release, schema history, and validation milestones.
+- **Release notes:** `CHANGELOG.md` covers the 5.0 B/S/T changes, past releases, schema history, and validation milestones.
 
 ## Current Implementation Map — Group-Test Edit Regression
 
@@ -103,7 +111,8 @@ It proposes using existing infrastructure without additional paid workers.
 - Support configurable Telegram review chat/thread destinations and preserve review state across worker restarts.
 - Display callback feedback for review actions and accept name/value replies in configured private chats, groups, and forum threads.
 - Normalize unset or malformed Telegram thread and message IDs so stale configuration or persisted state cannot raise integer-conversion errors.
-- Provide a dedicated Public Result page with a Back to My Results button and inline PDF/image report rendering below the result details.
+- Route Public Result links to the dedicated result page, with optional administrator-enabled anonymous access to published results and their certificates; require login by default.
+- Render Public Result reports inline and provide signed certificate download links.
 - Show the submitted COA source in Telegram review, provide a direct link for link-based submissions, and preserve uploaded image/PDF submissions on the Public Result.
 - Let administrators select and deselect existing tags during Telegram COA review; selected tags are applied when the result is approved.
 - Provide paginated Telegram tag selection with ten tags per page and explicit Save/Cancel navigation.
@@ -136,7 +145,7 @@ It proposes using existing infrastructure without additional paid workers.
 
 - Link Discord identities using single-use user tokens.
 - Run native Discord interactions with early deferral and worker-thread database access.
-- Support scoped Public Results browsing with acknowledged component callbacks, validated COA links, and safe file-only-result fallbacks, plus configured dynamic commands.
+- Support scoped Public Results browsing with acknowledged component callbacks, application result links, and safe missing-base fallbacks, plus configured dynamic commands.
 - Publish commands globally for bot DMs, copy the same definitions into configured guild trees for immediate server availability, and support durable administrator-requested refreshes without a worker restart.
 - Deliver configured custom-command text and bounded image, GIF, or MP4 attachments from private storage, with mention suppression and useful media-failure fallbacks.
 - Deliver Discord and Root outbound webhook notifications.

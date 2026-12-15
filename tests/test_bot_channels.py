@@ -114,6 +114,8 @@ class NotificationDeliveryRegistryTests(unittest.TestCase):
         return User(username="member", email="member@example.com", telegram_user_id="11")
 
     def test_each_channel_routes_to_its_own_transport(self):
+        from app.telegram_client import DeliveryOutcome
+
         # Root is deliberately absent: it cannot DM a member, so it has no per-user
         # transport. tests.test_notifications pins that refusal instead.
         cases = {
@@ -123,7 +125,8 @@ class NotificationDeliveryRegistryTests(unittest.TestCase):
         for channel, transport in cases.items():
             with self.subTest(channel=channel), self.app.app_context():
                 db.create_all()
-                with patch(f"app.notifications.{transport}", return_value=True) as mock_send, \
+                outcome = DeliveryOutcome(True, 'delivered') if channel == 'telegram' else True
+                with patch(f"app.notifications.{transport}", return_value=outcome) as mock_send, \
                         patch("app.notifications.send_mailjet_message") as mock_mail:
                     self.assertTrue(send_notification_message(self._user(), channel, "Subject", "Body"))
 
@@ -141,6 +144,8 @@ class NotificationDeliveryRegistryTests(unittest.TestCase):
         mock_log.assert_not_called()
 
     def test_every_chat_channel_falls_back_to_email_once_on_failure(self):
+        from app.telegram_client import DeliveryOutcome
+
         # Root is absent for the same reason as above: it has no per-user transport,
         # so its email fallback is pinned in tests.test_notifications.
         transports = {
@@ -150,7 +155,8 @@ class NotificationDeliveryRegistryTests(unittest.TestCase):
         for channel, transport in transports.items():
             with self.subTest(channel=channel), self.app.app_context():
                 db.create_all()
-                with patch(f"app.notifications.{transport}", return_value=False) as mock_send, \
+                outcome = DeliveryOutcome(False, 'provider_rejected') if channel == 'telegram' else False
+                with patch(f"app.notifications.{transport}", return_value=outcome) as mock_send, \
                         patch("app.notifications.send_mailjet_message", return_value=True) as mock_mail, \
                         patch("app.notifications.append_notification_log") as mock_log:
                     self.assertTrue(send_notification_message(self._user(), channel, "Subject", "Body"))
@@ -176,8 +182,7 @@ class NotificationDeliveryRegistryTests(unittest.TestCase):
     def test_delivery_fails_when_both_the_channel_and_email_fail(self):
         with self.app.app_context():
             db.create_all()
-            with patch("app.notifications.send_telegram_message", return_value=False), \
-                    patch("app.notifications.send_mailjet_message", return_value=False):
+            with patch("app.notifications.send_mailjet_message", return_value=False):
                 self.assertFalse(
                     send_notification_message(self._user(), "telegram", "Subject", "Body")
                 )

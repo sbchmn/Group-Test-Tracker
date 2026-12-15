@@ -43,7 +43,7 @@ def enqueue_response(method, payload, *, continuation=None, personal=False, requ
         return False
     now = datetime.utcnow()
     if delay >= seconds:
-        current_app.logger.info('Telegram response cannot be retried before expiry: method=%s', method)
+        current_app.logger.warning('Telegram response cannot be retried before expiry: method=%s', method)
         return False
     # Keep the queue bounded, without logging or storing unencrypted request bodies.
     queue_guard('response')

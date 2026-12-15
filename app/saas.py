@@ -90,7 +90,7 @@ def subscription_access_allowed(feature: str | None = None) -> bool:
     if not managed_mode_enabled():
         return True
     status = subscription_status()
-    if status in {'active', 'trial', 'past_due'}:
+    if status in {'active', 'trial', 'trialing', 'past_due', 'grace', 'payment_processing'}:
         if feature is None:
             return True
         return entitlement_enabled(feature)

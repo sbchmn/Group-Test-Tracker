@@ -7,7 +7,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from app import create_app, db
-from app.models import (BSTTopic, BSTVendor, BSTEvent, BSTNotice, BSTMessage, User, NotificationConfig, TelegramDelivery,
+from app.models import (BSTGroup, BSTTopic, BSTVendor, BSTEvent, BSTNotice, BSTMessage, User, NotificationConfig, TelegramDelivery,
                         GroupTest, Participation, ResultAnalysisRun)
 from app import bst_service as bst
 from app.bst_moderation import moderate, maintain_messages
@@ -31,7 +31,7 @@ class BSTTests(unittest.TestCase):
         db.session.add(self.admin)
         db.session.add_all([NotificationConfig(key='telegram_webhook_secret', value='secret'),
                            NotificationConfig(key='telegram_bot_username', value='OurBot')])
-        self.topic = BSTTopic(chat_id='-1001', thread_id=7, name='Vendor listings', code='code', enabled=True,
+        self.topic = BSTTopic(group=BSTGroup(chat_id='-1001'), chat_id='-1001', thread_id=7, name='Vendor listings', code='code', enabled=True,
                               options={key: default for key, (_, default) in bst.OPTIONS.items()})
         db.session.add(self.topic)
         db.session.commit()
@@ -48,7 +48,8 @@ class BSTTests(unittest.TestCase):
             if method == 'getChatMember':
                 uid = str(payload['user_id'])
                 admin = (uid in self.group_admins and str(payload['chat_id']) == '-1001') or uid == '900'
-                return True, {'result': {'status': 'administrator' if admin else 'member', 'can_delete_messages': admin}}
+                return True, {'result': {'status': 'administrator' if admin else 'member',
+                                         'can_delete_messages': admin, 'user': {'id': int(uid), 'is_bot': uid == '900'}}}
             if method == 'getChatAdministrators':
                 return True, {'result': [{'user': {'id': int(uid)}, 'status': 'administrator'} for uid in self.group_admins]}
             if method == 'sendMessage':
@@ -59,7 +60,7 @@ class BSTTests(unittest.TestCase):
         self.patches = [patch('app.bst_service._telegram_api_post', side_effect=api),
                         patch('app.bst_bot._telegram_api_post', side_effect=api),
                         patch('app.notifications._telegram_api_post', side_effect=api),
-                        patch('app.bst_service.send_notification_message', return_value=True),
+                        patch('app.bst_service.send_notification_message', return_value='accepted'),
                         patch('app.bst_service.send_mailjet_message', return_value=True),
                         patch('app.bst_moderation.delete_telegram_message_outcome', return_value=DELETED)]
         for item in self.patches:
@@ -242,8 +243,12 @@ class BSTTests(unittest.TestCase):
             bst.preapprove(self.topic, '42', DATA, uid='7')
 
     def test_email_verification_required_for_submission_and_admin_created_posting(self):
+        from app import bst_applications as applications
+
         self.topic.options = dict(self.topic.options, verify_email=True)
         db.session.commit()
+        questions = '\n'.join(f'{key} | required | {label}' for key, label in bst.FIELDS.items())
+        applications.configure(self.topic, questions, '', True, self.topic.group.application_revision, uid='7')
         vendor = bst.preapprove(self.topic, '42', DATA, uid='7')
         self.assertFalse(bst.eligible(vendor))
         with patch('app.bst_service.send_mailjet_message', return_value=True) as mail:
@@ -280,9 +285,10 @@ class BSTTests(unittest.TestCase):
         db.session.commit()
         vendor = self.vendor()
         self.assertEqual([n.recipient for n in BSTNotice.query.all()], [f'gtm:{self.admin.id}'])
-        with patch('app.bst_service.send_notification_message', return_value=True) as deliver:
+        with patch('app.bst_service.send_notification_message', return_value='queued') as deliver:
             bst.deliver_notices()
         self.assertEqual(deliver.call_args.args[1], 'discord')
+        self.assertEqual(deliver.call_args.kwargs['discord_event_key'], f'bst-notice:{BSTNotice.query.one().id}')
         self.assertTrue(BSTNotice.query.one().complete)
 
     def test_every_unapproved_sender_is_removed_in_exact_topic_only(self):
@@ -307,12 +313,12 @@ class BSTTests(unittest.TestCase):
                  ({'text': None, 'photo': [{'file_id': 'p'}], 'caption': 'caption'}, {'allow_captions': False}),
                  ({'text': 'Text only'}, {'require_image': True}),
                  ({'forward_origin': {'type': 'user'}}, {})]
-        for message, override in cases:
+        for message_id, (message, override) in enumerate(cases, 100):
             with self.subTest(message=message, override=override):
                 self.topic.options = {key: default for key, (_, default) in bst.OPTIONS.items()} | override
                 db.session.commit()
                 with patch('app.bst_moderation.delete_telegram_message_outcome', return_value=DELETED) as delete:
-                    moderate(self.listing(**message))
+                    moderate(self.listing(message_id=message_id, **message))
                     self.assertTrue(delete.called)
 
     def test_image_document_checks_actual_bytes(self):
@@ -353,6 +359,191 @@ class BSTTests(unittest.TestCase):
             self.post(self.listing(text='/submitcoa https://example.com/coa.pdf'), edited=True)
         delete.assert_called_once()
         submit.assert_not_called()
+
+    def test_edits_reserve_once_and_cannot_revive_a_rejected_listing(self):
+        from app import bst_cooldowns as cooldowns
+        from app.models import BSTPosting
+
+        seller = self.vendor(approved=True)
+        self.topic.options = dict(self.topic.options, image_listings_only=True)
+        db.session.commit()
+        cooldowns.configure(self.topic, None, 'Daily', 60, 1, uid='7')
+        moderate(self.listing(message_id=104))
+        self.assertEqual(BSTPosting.query.count(), 0)
+        photo = [{'file_id': 'photo'}]
+        moderate(self.listing(message_id=104, photo=photo, text=None), edited=True)
+        moderate(self.listing(message_id=104, photo=photo, text=None), edited=True)
+        self.assertEqual(BSTPosting.query.filter_by(accepted=True).count(), 1)
+        preview = cooldowns.posting_eligibility(self.topic, seller)
+        self.assertEqual(preview.remaining, 0)
+        self.assertIsNotNone(preview.next_at)
+        self.assertEqual(BSTPosting.query.count(), 1)
+        with patch('app.bst_moderation.delete_telegram_message_outcome', return_value=DELETED) as delete:
+            moderate(self.listing(message_id=105, photo=photo, text=None), edited=True)
+            delete.assert_called_once()
+        self.assertEqual(BSTPosting.query.filter_by(accepted=False).count(), 1)
+        cooldowns.change_seller_allowance(seller, self.topic.cooldown_pool_id, 'reset', 'Test reset.',
+                                          None, None, None, uid='7')
+        moderate(self.listing(message_id=105, photo=photo, text=None), edited=True)
+        self.assertEqual(BSTPosting.query.filter_by(accepted=True).count(), 1)
+
+    def test_ordinary_group_and_general_only_match_their_configured_location(self):
+        ordinary = bst.save_topic('-1001', 0, 'Ordinary', {}, True, uid='7')
+        general = bst.save_topic('-1001', 1, 'General', {}, True, uid='7')
+        chat = {'id': -1001, 'type': 'supergroup', 'is_forum': True}
+        self.assertEqual(bst.topic_for_message({'chat': chat}), general)
+        self.assertIsNone(bst.topic_for_message({'chat': chat, 'message_thread_id': 4242}))
+        self.assertEqual(bst.topic_for_message({'chat': dict(chat, is_forum=False)}), ordinary)
+        self.assertIsNone(bst.outgoing_thread(general))
+        self.assertIsNone(bst.outgoing_thread(ordinary))
+
+    def test_telegram_setup_resumes_draft_and_requires_current_authority_to_activate(self):
+        self.dm('/bstsetup -1001 9', uid=7)
+        topic = BSTTopic.query.filter_by(thread_id=9).one()
+        self.assertFalse(topic.enabled)
+        self.dm('/bstsetup -1001 9', uid=7)
+        self.assertEqual(BSTTopic.query.filter_by(thread_id=9).count(), 1)
+        version = topic.version
+        self.group_admins.clear()
+        self.callback(f'activate:{topic.id}:{version}', uid=7)
+        self.assertFalse(topic.enabled)
+        self.group_admins.add('7')
+        self.callback(f'activate:{topic.id}:{version}', uid=7)
+        self.assertTrue(topic.enabled)
+
+    def test_old_application_link_cannot_create_a_seller_for_a_former_member(self):
+        result = True, {'result': {'status': 'left', 'user': {'id': 42, 'is_bot': False}}}
+        with patch('app.bst_service._telegram_api_post', return_value=result):
+            self.dm('/start bst_code')
+        self.assertIsNone(BSTVendor.query.filter_by(telegram_user_id='42').first())
+
+    def test_application_review_keeps_submitted_definition_and_rules_revision(self):
+        from app import bst_applications as applications
+
+        applications.configure(self.topic, 'vendor_name | required | Name\nservice | required | Service',
+                               'Follow the group rules.', False, 1, uid='7')
+        seller = bst.get_vendor(self.topic, '42')
+        bst.save_answer(seller, 'vendor_name', 'Vendor', seller.version)
+        bst.save_answer(seller, 'service', 'Repairs', seller.version)
+        with self.assertRaisesRegex(bst.BSTError, 'acknowledge'):
+            bst.submit(seller, seller.version)
+        bst.acknowledge_rules(seller, 2, seller.version)
+        bst.submit(seller, seller.version)
+        applications.configure(self.topic, 'vendor_name | required | Name\nnew | required | New Question',
+                               'Updated rules.', False, 2, uid='7')
+        bst.decide(seller, 'approve', seller.version, uid='7')
+        self.assertEqual(seller.approved['service'], 'Repairs')
+        self.assertEqual(seller.application_revision, 2)
+
+    def test_granular_reviewer_and_auditor_cannot_suspend_and_decision_is_attributed(self):
+        seller = self.vendor()
+        bst.set_delegate(self.topic, '43', ['reviewer'], uid='7')
+        bst.set_delegate(self.topic, '44', ['auditor'], uid='7')
+        with self.assertRaises(bst.BSTError):
+            bst.decide(seller, 'approve', seller.version, uid='44')
+        bst.decide(seller, 'approve', seller.version, uid='43')
+        decision = BSTEvent.query.filter_by(vendor_id=seller.id, action='approve').one()
+        self.assertEqual(decision.details['authorization_source'], 'delegated')
+        self.assertEqual(decision.details['group_id'], seller.group_id)
+        with self.assertRaises(bst.BSTError):
+            bst.decide(seller, 'suspend', seller.version, 'Unauthorized.', uid='43')
+
+    def test_database_rejects_cross_group_posting_ownership(self):
+        from sqlalchemy.exc import IntegrityError
+        from app.models import BSTPosting
+
+        seller = self.vendor(approved=True)
+        other = bst.save_topic('-1002', 7, 'Other group', {}, True, uid='99')
+        seller_id, other_group_id, other_topic_id = seller.id, other.group_id, other.id
+        db.session.remove()
+        with db.engine.connect() as conn:
+            conn.exec_driver_sql('PRAGMA foreign_keys = ON')
+            with self.assertRaises(IntegrityError):
+                conn.execute(BSTPosting.__table__.insert().values(
+                    group_id=other_group_id, topic_id=other_topic_id, vendor_id=seller_id,
+                    listing_key='cross-group', posted_at=datetime.utcnow(), accepted=True,
+                ))
+            conn.rollback()
+            conn.exec_driver_sql('PRAGMA foreign_keys = OFF')
+
+    def test_lifting_one_suspension_preserves_the_other_and_prior_reputation(self):
+        seller = self.vendor(approved=True)
+        bst.decide(seller, 'suspend', seller.version, 'First restriction.', uid='7', suspension_hours=2)
+        bst.decide(seller, 'suspend', seller.version, 'Second restriction.', uid='7')
+        first, second = bst.active_suspensions(seller).all()
+        bst.decide(seller, 'reinstate', seller.version, 'First restriction reviewed.', uid='7', suspension_id=first.id)
+        self.assertFalse(bst.eligible(seller))
+        self.assertTrue(seller.is_approved)
+        bst.decide(seller, 'reinstate', seller.version, 'Second restriction reviewed.', uid='7', suspension_id=second.id)
+        self.assertTrue(bst.eligible(seller))
+
+    def test_observed_membership_resets_on_leave_and_applies_only_to_vouches(self):
+        from app import bst_reputation as reputation
+        from datetime import timezone
+
+        seller = self.vendor(approved=True)
+        reputation.configure(self.topic, '0 | Starter | |', False, observed_days=2, allow_unknown=False, uid='7')
+        def member_update(status, days):
+            moment = datetime.now(timezone.utc) - timedelta(days=days)
+            reputation.observe_member({'chat': {'id': -1001, 'type': 'supergroup'}, 'date': int(moment.timestamp()),
+                                       'new_chat_member': {'status': status, 'user': {'id': 43, 'is_bot': False}}})
+        response = True, {'result': {'status': 'member', 'user': {'id': 43, 'is_bot': False}}}
+        with patch('app.bst_service._telegram_api_post', return_value=response):
+            with self.assertRaisesRegex(bst.BSTError, 'no observed'):
+                reputation.require_vouch_eligibility(seller, '43')
+            member_update('member', 5)
+            reputation.require_vouch_eligibility(seller, '43')
+            member_update('left', 4)
+            member_update('member', 1)
+            with self.assertRaisesRegex(bst.BSTError, '2 days'):
+                reputation.require_vouch_eligibility(seller, '43')
+
+    def test_private_report_information_and_resolution_require_the_correct_actor(self):
+        from app import bst_seller_moderation as moderation
+        from app.models import BSTSellerReport
+
+        seller = self.vendor(approved=True)
+        original = bst._telegram_api_post
+        def telegram(method, payload, **kwargs):
+            if method == 'getChatMember' and payload['user_id'] in {43, 44}:
+                return True, {'result': {'status': 'member', 'user': {'id': payload['user_id'], 'is_bot': False}}}
+            return original(method, payload, **kwargs)
+        with patch('app.bst_service._telegram_api_post', side_effect=telegram):
+            moderation.report(seller, '43', 'Private concern.', category='transaction', evidence='Private reference.')
+            row = BSTSellerReport.query.one()
+            bst.set_delegate(self.topic, '44', ['reports'], uid='7')
+            moderation.request_information(seller, row.id, 'What occurred?', uid='44')
+            with self.assertRaises(bst.BSTError):
+                moderation.submit_information(row, '44', 'Another member’s response.')
+            moderation.submit_information(row, '43', 'Private additional information.')
+            moderation.close_report(seller, row.id, 'Reviewed.', uid='44', resolution='no_action')
+            self.assertEqual((row.state, row.resolution), ('resolved', 'no_action'))
+            self.assertFalse(any('Private additional information' in notice.body for notice in BSTNotice.query.all()))
+
+    def test_private_strike_appeal_reverses_selected_record_and_audits_decision(self):
+        from app import bst_seller_moderation as moderation
+        from app.models import BSTSellerStrike
+
+        seller = self.vendor(approved=True)
+        moderation.discipline(seller, 'strike', 'Internal reason.', uid='7', category='listing',
+                              severity='serious', public_summary='Approved summary.', expiry_days=2)
+        strike = BSTSellerStrike.query.one()
+        original = bst._telegram_api_post
+
+        def telegram(method, payload, **kwargs):
+            if method == 'getChatMember' and payload['user_id'] == 42:
+                return True, {'result': {'status': 'member', 'user': {'id': 42, 'is_bot': False}}}
+            return original(method, payload, **kwargs)
+
+        with patch('app.bst_service._telegram_api_post', side_effect=telegram):
+            moderation.appeal(seller, strike.id, '42', 'Private appeal.')
+            with self.assertRaises(bst.BSTError):
+                moderation.appeal(seller, strike.id, '42', 'Duplicate appeal.')
+            item = BSTEvent.query.filter_by(action='strike_appeal').one()
+            moderation.resolve_appeal(seller, item.id, True, 'Revised finding.', uid='7')
+        self.assertIsNotNone(strike.removed_at)
+        self.assertEqual(moderation.active_strikes(seller).count(), 0)
+        self.assertEqual(BSTEvent.query.filter_by(action='strike_appeal_resolved').one().details['accepted'], True)
 
     def test_failed_deletion_retries_without_falsely_sending_removal_notice(self):
         with patch('app.bst_moderation.delete_telegram_message_outcome',
@@ -442,6 +633,12 @@ class BSTTests(unittest.TestCase):
         self.assertEqual(response.status_code, 302)
         topic = BSTTopic.query.filter_by(thread_id=9).one()
         self.assertTrue(bst.options(topic)['verify_email'])
+        self.assertFalse(topic.enabled)
+        activation = f'/admin/bst/topics/{topic.id}/activate'
+        self.client.post(activation, data={'version': topic.version - 1})
+        self.assertFalse(topic.enabled)
+        self.client.post(activation, data={'version': topic.version})
+        self.assertTrue(topic.enabled)
         response = self.client.post('/admin/bst/vendors/new', data=dict(DATA, topic_id=topic.id, telegram_user_id='45678'))
         self.assertEqual(response.status_code, 302)
         vendor = BSTVendor.query.filter_by(topic_id=topic.id).one()
@@ -473,7 +670,7 @@ class BSTTests(unittest.TestCase):
         vendor.draft = dict(DATA, vendor_name='<img src=x onerror=alert(1)>')
         db.session.commit()
         bst.submit(vendor, vendor.version)
-        with patch('app.bst_service.send_notification_message', return_value=True) as deliver:
+        with patch('app.bst_service.send_notification_message', return_value='accepted') as deliver:
             bst.deliver_notices()
         email_body = deliver.call_args.kwargs['email_body']
         self.assertNotIn('<img', email_body)
@@ -482,6 +679,423 @@ class BSTTests(unittest.TestCase):
                 patch('app.notifications.send_mailjet_message', return_value=True) as email:
             send_notification_message(self.admin, 'discord', 'Subject', '<img src=x>', email_body=email_body)
         self.assertEqual(email.call_args.args[2], email_body)
+
+    def test_group_approval_applies_to_another_topic_but_not_another_group(self):
+        same = bst.save_topic('-1001', 8, 'Second topic', {}, True, uid='7')
+        other = bst.save_topic('-1002', 8, 'Other group', {}, True, uid='99')
+        approved = bst.preapprove(self.topic, '42', DATA, uid='7')
+        self.assertEqual(bst.get_vendor(same, '42').id, approved.id)
+        self.assertFalse(bst.get_vendor(other, '42').is_approved)
+        self.assertTrue(bst.eligible(approved, same))
+        self.assertFalse(bst.eligible(approved, other))
+        same.options = {'verify_email': True}
+        self.assertFalse(bst.eligible(approved, same))
+        self.assertTrue(bst.eligible(approved, self.topic))
+
+    def test_simple_approval_reuses_the_group_draft_and_can_be_revoked(self):
+        vendor = bst.get_vendor(self.topic, '42')
+        bst.set_approval_mode(self.topic, 'simple', uid='7')
+        with self.assertRaises(bst.BSTError):
+            bst.submit(vendor, vendor.version)
+        approved = bst.preapprove(self.topic, '42', {}, uid='7')
+        self.assertEqual(vendor.id, approved.id)
+        self.assertTrue(bst.eligible(approved))
+        bst.decide(approved, 'revoke', approved.version, 'Terms violated.', uid='7')
+        self.assertFalse(bst.eligible(approved))
+
+    def test_chat_migration_keeps_the_seller_group_identity(self):
+        from app.telegram_migration import migrate_configured_chat
+
+        vendor = bst.preapprove(self.topic, '42', DATA, uid='7')
+        vendor_id, group_id = vendor.id, vendor.group_id
+        migrate_configured_chat('-1001', '-1001001')
+        self.assertEqual(self.topic.chat_id, '-1001001')
+        self.assertEqual(self.topic.group.chat_id, '-1001001')
+        self.assertEqual(self.topic.group_id, group_id)
+        self.assertEqual(bst.get_vendor(self.topic, '42').id, vendor_id)
+
+    def test_shared_cooldown_counts_each_listing_once_across_topics(self):
+        from app import bst_cooldowns as cooldowns
+
+        second = bst.save_topic('-1001', 8, 'Shared topic', {}, True, uid='7')
+        independent = bst.save_topic('-1001', 9, 'Independent topic', {}, True, uid='7')
+        vendor = bst.preapprove(self.topic, '42', DATA, uid='7')
+        cooldowns.configure(self.topic, None, 'Shared', 60, 1, uid='7')
+        cooldowns.configure(second, self.topic.cooldown_pool_id, '', None, None, uid='7')
+        cooldowns.configure(independent, None, 'Independent', 60, 1, uid='7')
+        self.assertIsNone(cooldowns.reserve(self.topic, vendor, 'album:1'))
+        db.session.commit()
+        self.assertIsNone(cooldowns.reserve(self.topic, vendor, 'album:1'))
+        self.assertIn(cooldowns.COOLDOWN_REASON, cooldowns.reserve(second, vendor, 'message:2'))
+        self.assertIsNone(cooldowns.reserve(independent, vendor, 'message:3'))
+        db.session.commit()
+        self.assertEqual(cooldowns.reserve(second, vendor, 'message:2'), cooldowns.REJECTED_LISTING)
+        db.session.commit()
+        cooldowns.configure_rank_benefits(self.topic, '0 | 2 | 60', uid='7')
+        self.assertIsNone(cooldowns.reserve(second, vendor, 'message:4'))
+        db.session.commit()
+        self.assertIn(cooldowns.COOLDOWN_REASON, cooldowns.reserve(self.topic, vendor, 'message:5'))
+        db.session.commit()
+        cooldowns.change_seller_allowance(vendor, self.topic.cooldown_pool_id, 'override', 'Approved exception.',
+                                          3, 60, 2, uid='7')
+        self.assertIsNone(cooldowns.reserve(second, vendor, 'message:6'))
+        db.session.commit()
+        cooldowns.change_seller_allowance(vendor, self.topic.cooldown_pool_id, 'clear', 'Exception ended.',
+                                          None, None, None, uid='7')
+        self.assertIn(cooldowns.COOLDOWN_REASON, cooldowns.reserve(second, vendor, 'message:7'))
+        db.session.commit()
+        cooldowns.change_seller_allowance(vendor, self.topic.cooldown_pool_id, 'reset', 'Operator reset.',
+                                          None, None, None, uid='7')
+        self.assertIsNone(cooldowns.reserve(second, vendor, 'message:8'))
+
+    def test_moving_a_topic_preserves_usage_in_both_pools_without_counting_future_posts_in_the_old_pool(self):
+        from app import bst_cooldowns as cooldowns
+
+        staying = bst.save_topic('-1001', 8, 'Staying in shared pool', {}, True, uid='7')
+        destination = bst.save_topic('-1001', 9, 'Destination', {}, True, uid='7')
+        vendor = bst.preapprove(self.topic, '42', DATA, uid='7')
+        cooldowns.configure(self.topic, None, 'Shared', 60, 2, uid='7')
+        cooldowns.configure(staying, self.topic.cooldown_pool_id, '', None, None, uid='7')
+        cooldowns.configure(destination, None, 'Destination', 60, 1, uid='7')
+        self.assertIsNone(cooldowns.reserve(self.topic, vendor, 'message:21'))
+        db.session.commit()
+
+        cooldowns.configure(self.topic, destination.cooldown_pool_id, '', None, None, uid='7')
+        self.assertEqual(cooldowns.posting_eligibility(staying, vendor).remaining, 1)
+        self.assertIn(cooldowns.COOLDOWN_REASON, cooldowns.reserve(destination, vendor, 'message:22'))
+        db.session.commit()
+
+        cooldowns.configure(self.topic, destination.cooldown_pool_id, 'Destination', 60, 2, uid='7')
+        self.assertIsNone(cooldowns.reserve(self.topic, vendor, 'message:23'))
+        db.session.commit()
+        self.assertEqual(cooldowns.posting_eligibility(staying, vendor).remaining, 1)
+
+        cooldowns.configure(self.topic, staying.cooldown_pool_id, '', None, None, uid='7')
+        cooldowns.configure(staying, self.topic.cooldown_pool_id, 'Shared', 60, 3, uid='7')
+        self.assertEqual(cooldowns.posting_eligibility(staying, vendor).remaining, 1)
+
+    def test_cooldown_preview_names_affected_topics_and_rejects_stale_confirmation(self):
+        from app import bst_cooldowns as cooldowns
+
+        staying = bst.save_topic('-1001', 8, 'Staying in shared pool', {}, True, uid='7')
+        destination = bst.save_topic('-1001', 9, 'Destination', {}, True, uid='7')
+        cooldowns.configure(self.topic, None, 'Shared', 60, 2, uid='7')
+        old_pool = self.topic.cooldown_pool_id
+        cooldowns.configure(staying, old_pool, '', None, None, uid='7')
+        cooldowns.configure(destination, None, 'Destination', 60, 1, uid='7')
+        new_pool = destination.cooldown_pool_id
+        with self.assertRaisesRegex(bst.BSTError, 'unique in this group'):
+            cooldowns.preview(self.topic, new_pool, 'Shared', 120, 2, uid='7')
+        preview = cooldowns.preview(self.topic, new_pool, 'Renamed', 120, 2, uid='7')
+
+        for expected in [self.topic.name, staying.name, destination.name, 'Renamed', '120 minutes']:
+            self.assertIn(expected, preview.summary)
+        self.assertEqual(self.topic.cooldown_pool_id, old_pool)
+
+        cooldowns.configure(destination, new_pool, 'Destination', 240, 1, uid='7')
+        with self.assertRaisesRegex(bst.BSTError, 'changed since'):
+            cooldowns.configure(self.topic, new_pool, 'Renamed', 120, 2, uid='7', expected=preview.token)
+        db.session.rollback()
+        self.assertEqual(self.topic.cooldown_pool_id, old_pool)
+        preview = cooldowns.preview(self.topic, new_pool, 'Renamed', 120, 2, uid='7')
+        cooldowns.configure(self.topic, new_pool, 'Renamed', 120, 2, uid='7', expected=preview.token)
+        self.assertEqual(self.topic.cooldown_pool_id, new_pool)
+
+    def test_telegram_cooldown_confirmation_cannot_apply_a_different_preview_or_survive_revocation(self):
+        prefix = f'savesetting:{self.topic.id}:pool:'
+
+        def telegram_preview(value):
+            self.callback(f'manage:{self.topic.id}:pool', uid=7)
+            self.dm(value, uid=7)
+            return prefix + bst.conversation('7')['preview_token'][:16]
+
+        old_button = telegram_preview('Old | 60 | 1')
+        new_button = telegram_preview('New | 30 | 2')
+        self.callback(old_button, uid=7)
+        self.assertIsNone(self.topic.cooldown_pool_id)
+        self.callback(new_button, uid=7)
+        self.assertIsNotNone(self.topic.cooldown_pool_id)
+        original_pool = self.topic.cooldown_pool_id
+
+        disable_button = telegram_preview('0')
+        self.group_admins.clear()
+        self.callback(disable_button, uid=7)
+        self.assertEqual(self.topic.cooldown_pool_id, original_pool)
+
+    def test_delegation_is_scoped_and_rechecked_after_revocation(self):
+        other = bst.save_topic('-1002', 8, 'Other group', {}, True, uid='99')
+        seller = bst.preapprove(self.topic, '42', DATA, uid='7')
+        bst.set_delegate(self.topic, '43', ['topics'], uid='7')
+        bst.set_approval_mode(self.topic, 'simple', uid='43')
+        with self.assertRaises(bst.BSTError):
+            bst.decide(seller, 'revoke', seller.version, 'Rule violation.', uid='43')
+        with self.assertRaises(bst.BSTError):
+            bst.set_delegate(self.topic, '44', ['topics'], uid='43')
+        with self.assertRaises(bst.BSTError):
+            bst.set_approval_mode(other, 'simple', uid='43')
+        bst.set_delegate(self.topic, '43', [], uid='7')
+        with self.assertRaises(bst.BSTError):
+            bst.set_approval_mode(self.topic, 'formal', uid='43')
+
+    def test_suspension_blocks_approved_seller_across_topics_until_expiry(self):
+        second = bst.save_topic('-1001', 8, 'Second topic', {}, True, uid='7')
+        seller = bst.preapprove(self.topic, '42', DATA, uid='7')
+        bst.decide(seller, 'suspend', seller.version, 'Moderation review.', uid='7', suspension_hours=1)
+        self.assertTrue(seller.is_approved)
+        self.assertFalse(bst.eligible(seller, second))
+        expiry = datetime.utcnow() - timedelta(seconds=1)
+        bst.active_suspensions(seller).one().ends_at = expiry
+        seller.suspended_until = expiry
+        self.assertTrue(bst.eligible(seller, second))
+        bst.decide(seller, 'suspend', seller.version, 'Second review.', uid='7')
+        self.assertFalse(bst.eligible(seller, second))
+        bst.decide(seller, 'reinstate', seller.version, 'Review closed.', uid='7')
+        self.assertTrue(bst.eligible(seller, second))
+
+    def test_worker_applies_suspension_tag_and_restores_the_rank(self):
+        from app import bst_reputation as rep
+        from app.bst_tags import maintain_tags
+
+        seller = bst.preapprove(self.topic, '42', DATA, uid='7')
+        rep.configure(self.topic, '0 | Starter | 🌱 | Starter', True, uid='7')
+        remote_tag = None
+
+        def telegram(method, payload):
+            nonlocal remote_tag
+            if method == 'getMe':
+                return True, {'result': {'id': 900}}
+            if method == 'getChatMember' and payload['user_id'] == 900:
+                return True, {'result': {'status': 'administrator', 'can_manage_tags': True}}
+            if method == 'getChatMember' and payload['user_id'] == 7:
+                return True, {'result': {'status': 'administrator'}}
+            if method == 'getChatMember':
+                return True, {'result': {'status': 'member', 'tag': remote_tag}}
+            if method == 'setChatMemberTag':
+                remote_tag = payload['tag']
+                return True, {'result': True}
+            return True, {'result': True}
+
+        with patch('app.bst_service._telegram_api_post', side_effect=telegram):
+            maintain_tags()
+            self.assertEqual(remote_tag, 'Starter')
+            bst.decide(seller, 'suspend', seller.version, 'Review.', uid='7')
+            maintain_tags()
+            self.assertEqual(remote_tag, 'Suspended')
+            bst.decide(seller, 'reinstate', seller.version, 'Review complete.', uid='7')
+            maintain_tags()
+            self.assertEqual(remote_tag, 'Starter')
+            remote_tag = 'Manual'
+            bst.decide(seller, 'suspend', seller.version, 'Second review.', uid='7')
+            maintain_tags()
+            self.assertEqual(remote_tag, 'Manual')
+
+    def test_tag_sync_retries_a_rate_limited_permission_check_without_applying_a_tag_early(self):
+        from app import bst_reputation as rep
+        from app.bst_tags import maintain_tags
+
+        seller = bst.preapprove(self.topic, '42', DATA, uid='7')
+        rep.configure(self.topic, '0 | Starter | 🌱 | Starter', True, uid='7')
+        member = {'status': 'administrator', 'can_manage_tags': True}
+        with patch('app.bst_service._telegram_api_post') as api:
+            for successes_before_limit in ([], [(True, {'result': {'id': 900}})]):
+                with self.subTest(successes_before_limit=successes_before_limit):
+                    seller.tag_due_at = datetime.utcnow()
+                    db.session.commit()
+                    api.reset_mock()
+                    api.side_effect = [*successes_before_limit, (False, {'error': 'flood_control', 'retry_after': 120})]
+                    checked_at = datetime.utcnow()
+                    maintain_tags()
+                    self.assertEqual(seller.tag_sync_status, 'flood_control')
+                    self.assertIsNone(seller.tag_synced_at)
+                    self.assertGreaterEqual(seller.tag_due_at, checked_at + timedelta(seconds=120))
+                    self.assertEqual(api.call_count, len(successes_before_limit) + 1)
+
+            seller.tag_due_at = datetime.utcnow()
+            db.session.commit()
+            api.side_effect = [(True, {'result': {'id': 900}}), (True, {'result': member}),
+                               (True, {'result': {'status': 'member'}}), (True, {'result': True})]
+            maintain_tags()
+            self.assertEqual(seller.tag_applied, 'Starter')
+            self.assertIsNotNone(seller.tag_synced_at)
+
+    def test_inflight_tag_result_preserves_the_newer_desired_state(self):
+        from app import bst_reputation as rep
+        from app.bst_tags import maintain_tags
+
+        seller = bst.preapprove(self.topic, '42', DATA, uid='7')
+        rep.configure(self.topic, '0 | Starter | | Starter', True, uid='7')
+        remote = []
+        original = bst._telegram_api_post
+
+        def telegram(method, payload, **kwargs):
+            if method == 'getChatMember' and payload['user_id'] == 900:
+                return True, {'result': {'status': 'administrator', 'can_manage_tags': True}}
+            if method == 'getChatMember' and payload['user_id'] == 42:
+                return True, {'result': {'status': 'member', 'tag': remote[-1] if remote else None}}
+            if method == 'setChatMemberTag':
+                remote.append(payload['tag'])
+                if len(remote) == 1:
+                    bst.decide(seller, 'suspend', seller.version, 'Temporary review.', uid='7')
+                return True, {'result': True}
+            return original(method, payload, **kwargs)
+
+        with patch('app.bst_service._telegram_api_post', side_effect=telegram):
+            maintain_tags()
+            self.assertEqual(seller.tag_desired, 'Suspended')
+            self.assertEqual(seller.tag_sync_status, 'pending')
+            maintain_tags()
+            self.assertEqual(remote, ['Starter', 'Suspended'])
+            self.assertEqual(seller.tag_confirmed, 'Suspended')
+            self.assertEqual(seller.tag_sync_status, 'synced')
+
+    def test_directory_and_leaderboard_are_independent_and_group_scoped(self):
+        from app import bst_reputation as rep
+
+        other = bst.save_topic('-1002', 8, 'Other group', {}, True, uid='99')
+        seller = bst.preapprove(self.topic, '42', DATA, uid='7')
+        bst.preapprove(other, '44', DATA, uid='99')
+        bst.get_vendor(self.topic, '45')
+        rep.configure_marketplace(self.topic, show_directory=True, show_leaderboard=False, uid='7')
+        member = {'status': 'member', 'user': {'id': 43, 'is_bot': False}}
+        with patch('app.bst_service._telegram_api_post', return_value=(True, {'result': member})):
+            matches = rep.marketplace_sellers(self.topic, '43', 'directory', 0, 'vendor')
+            self.assertEqual(matches, [(seller, 0)])
+            with self.assertRaises(bst.BSTError):
+                rep.marketplace_sellers(self.topic, '43', 'leaderboard', 0)
+            with self.assertRaises(bst.BSTError):
+                rep.marketplace_sellers(other, '43', 'directory', 0)
+
+    def test_member_web_marketplace_hides_private_fields_and_rechecks_group_membership(self):
+        from app import bst_reputation as rep
+        from app import bst_seller_moderation as moderation
+
+        member = User(username='market-member', email='market@example.com', telegram_user_id='43')
+        member.set_password('secret')
+        db.session.add(member)
+        db.session.commit()
+        seller = bst.preapprove(self.topic, '42', DATA, uid='7')
+        restricted = bst.save_topic('-1001', 9, 'Needs verified email', {'verify_email': True}, True, uid='7')
+        other = bst.save_topic('-1002', 8, 'Other group', {}, True, uid='99')
+        other_seller = bst.preapprove(other, '44', dict(DATA, vendor_name='Other seller'), uid='99')
+        rep.configure_marketplace(other, True, False, uid='99')
+        rep.configure_marketplace(self.topic, True, False, show_strike_count=True, uid='7')
+        rep.set_public_description(seller, '42', '<b>Public seller bio</b>')
+        moderation.report(seller, '43', 'Never publish this report')
+        moderation.discipline(seller, 'strike', 'Never publish this reason', public_summary='Approved summary', uid='7')
+
+        listing = f'/bst/market/{self.topic.code}'
+        profile = f'{listing}/sellers/{seller.id}'
+        self.assertEqual(self.client.get(profile).status_code, 302)
+        self.client.post('/login', data={'username': 'market-member', 'password': 'secret'})
+        self.assertIn(DATA['vendor_name'], self.client.get(listing + '?q=vendor').get_data(as_text=True))
+        self.assertEqual(self.client.get(listing + '?view=leaderboard').status_code, 404)
+        self.assertEqual(self.client.get(f'{listing}/sellers/{other_seller.id}').status_code, 404)
+        response = self.client.get(profile)
+        self.assertEqual(response.status_code, 200)
+        body = response.get_data(as_text=True)
+        for expected in ('&lt;b&gt;Public seller bio&lt;/b&gt;', '1 active strikes', 'Report privately in Telegram'):
+            self.assertIn(expected, body)
+        for private in (DATA['email'], DATA['dispute_process'], restricted.name, 'Never publish', 'Approved summary'):
+            self.assertNotIn(private, body)
+        rep.configure_marketplace(self.topic, True, False, show_strike_count=True, show_strike_summaries=True, uid='7')
+        self.assertIn('Approved summary', self.client.get(profile).get_data(as_text=True))
+        former = {'status': 'left', 'user': {'id': 43, 'is_bot': False}}
+        with patch('app.bst_service._telegram_api_post', return_value=(True, {'result': former})):
+            self.assertEqual(self.client.get(profile).status_code, 404)
+            self.assertEqual(self.client.get(listing).status_code, 404)
+        rep.configure_marketplace(self.topic, False, False, uid='7')
+        self.assertEqual(self.client.get(profile).status_code, 404)
+
+    def test_private_reports_and_strike_actions_respect_group_authority(self):
+        from app import bst_seller_moderation as moderation
+        from app.models import BSTSellerReport, BSTSellerStrike
+
+        seller = bst.preapprove(self.topic, '42', DATA, uid='7')
+        original_api = bst._telegram_api_post
+
+        def telegram(method, payload, **kwargs):
+            if method == 'getChatMember' and payload['user_id'] == 43:
+                return True, {'result': {'status': 'member', 'user': {'id': 43, 'is_bot': False}}}
+            return original_api(method, payload, **kwargs)
+
+        with patch('app.bst_service._telegram_api_post', side_effect=telegram):
+            moderation.report(seller, '43', 'Private transaction concern.')
+            with self.assertRaises(bst.BSTError):
+                moderation.report(seller, '43', 'Duplicate.')
+            report = BSTSellerReport.query.one()
+            self.assertFalse(any('Private transaction concern' in row.body for row in BSTNotice.query.all()))
+            with self.assertRaises(bst.BSTError):
+                moderation.close_report(seller, report.id, 'Close.', uid='43')
+            moderation.close_report(seller, report.id, 'Reviewed.', uid='7')
+            self.assertIsNotNone(report.closed_at)
+            moderation.discipline(seller, 'strike', 'Selling rules violated.', uid='7')
+            strike = BSTSellerStrike.query.one()
+            moderation.discipline(seller, 'remove', 'Appeal accepted.', uid='7', strike_id=strike.id)
+            self.assertIsNotNone(strike.removed_at)
+
+    def test_first_time_reporter_can_recover_in_private_and_must_confirm_before_submission(self):
+        from app.models import BSTSellerReport
+
+        seller = bst.preapprove(self.topic, '42', DATA, uid='7')
+        original_api = bst._telegram_api_post
+
+        def telegram(method, payload, **kwargs):
+            if method == 'sendMessage' and kwargs.get('require_private_interaction'):
+                return False, {'error': 'destination_not_started'}
+            return original_api(method, payload, **kwargs)
+
+        with patch('app.bst_bot._telegram_api_post', side_effect=telegram):
+            self.post(self.listing(uid=43, text='/report', reply_to_message={'message_id': 10, 'from': {'id': 42}}))
+        token = bst.conversation('43')['token']
+        self.dm(f'/start bsr_{token}', uid=44)
+        self.assertFalse(bst.conversation('44'))
+        self.dm(f'/start bsr_{token}', uid=43)
+        self.callback(f'reportcat:{seller.id}:listing', uid=43)
+        self.dm('Private test concern', uid=43)
+        self.dm('skip', uid=43)
+        pending = bst.conversation('43')
+        self.assertEqual(pending['mode'], 'confirm_report')
+        self.assertEqual(BSTSellerReport.query.count(), 0)
+        self.callback(f'reportconfirm:{pending["token"]}', uid=44)
+        self.assertEqual(BSTSellerReport.query.count(), 0)
+        self.callback(f'reportconfirm:{pending["token"]}', uid=43)
+        self.callback(f'reportconfirm:{pending["token"]}', uid=43)
+        row = BSTSellerReport.query.one()
+        self.assertEqual((row.reporter_id, row.vendor_id, row.description), ('43', seller.id, 'Private test concern'))
+        self.assertFalse(any('Private test concern' in payload.get('text', '') for method, payload in self.calls
+                             if method == 'sendMessage' and str(payload.get('chat_id')) == self.topic.chat_id))
+
+    def test_vouches_require_membership_and_can_be_withdrawn(self):
+        from app import bst_reputation as rep
+
+        seller = bst.preapprove(self.topic, '42', DATA, uid='7')
+        with self.assertRaises(bst.BSTError):
+            rep.record_vouch(seller, '42', 'add', uid='42', expected_version=0)
+        with patch('app.bst_service._telegram_api_post', return_value=(True, {'result': {
+                'status': 'left', 'user': {'id': 43, 'is_bot': False}}})):
+            with self.assertRaises(bst.BSTError):
+                rep.record_vouch(seller, '43', 'add', uid='43', expected_version=0)
+        with patch('app.bst_service._telegram_api_post', return_value=(True, {'result': {
+                'status': 'member', 'user': {'id': 43, 'is_bot': False}}})):
+            rep.record_vouch(seller, '43', 'add', uid='43', expected_version=0)
+            with self.assertRaises(bst.BSTError):
+                rep.record_vouch(seller, '43', 'add', uid='43', expected_version=0)
+        self.assertEqual(rep.reputation(seller), (1, 'New Seller'))
+        rep.record_vouch(seller, '43', 'withdraw', uid='43', expected_version=1)
+        self.assertEqual(rep.reputation(seller), (0, 'New Seller'))
+        self.assertEqual(BSTEvent.query.filter(BSTEvent.action.like('vouch_%')).count(), 2)
+
+    def test_vouch_rate_limit_covers_multiple_sellers_in_the_group(self):
+        from app import bst_reputation as rep
+
+        first = bst.preapprove(self.topic, '42', DATA, uid='7')
+        second = bst.preapprove(self.topic, '44', DATA, uid='7')
+        rep.configure(self.topic, '0 | Starter | |', False, daily_limit=1, uid='7')
+        with patch('app.bst_service._telegram_api_post', return_value=(True, {'result': {
+                'status': 'member', 'user': {'id': 43, 'is_bot': False}}})):
+            rep.record_vouch(first, '43', 'add', uid='43', expected_version=0)
+            with self.assertRaisesRegex(bst.BSTError, 'limit'):
+                rep.record_vouch(second, '43', 'add', uid='43', expected_version=0)
 
     def test_bst_draft_does_not_capture_reply_to_unrelated_bot_workflow(self):
         self.dm('/start bst_code')
@@ -538,16 +1152,18 @@ class BSTTests(unittest.TestCase):
         self.dm('This is not a denial reason.', uid=7)
         self.assertEqual(vendor.status, 'pending')
 
-    def test_notification_exceptions_are_bounded_and_do_not_retry_forever(self):
+    def test_notice_is_not_replayed_after_an_exception_during_send(self):
         self.vendor()
         row = BSTNotice.query.one()
-        with patch('app.bst_service.send_notification_message', side_effect=RuntimeError('transport unavailable')):
-            for _ in range(5):
-                row.next_attempt_at = datetime.utcnow() - timedelta(seconds=1)
-                db.session.commit()
-                bst.deliver_notices()
+        with patch('app.bst_service.send_notification_message', side_effect=RuntimeError('receipt lost')) as send:
+            bst.deliver_notices()
+            row.next_attempt_at = datetime.utcnow() - timedelta(seconds=1)
+            db.session.commit()
+            bst.deliver_notices()
+        send.assert_called_once()
         self.assertTrue(row.complete)
-        self.assertEqual(row.attempts, 5)
+        self.assertEqual(row.attempts, 1)
+        self.assertEqual(row.delivery_error, 'uncertain')
 
     def test_vendor_notice_respects_flood_pause_and_stops_on_permanent_failure(self):
         notice_event = bst.event(self.topic, 'decision')
@@ -592,7 +1208,7 @@ class BSTTests(unittest.TestCase):
         db.session.commit()
         self.vendor()
         self.assertEqual(BSTNotice.query.filter_by(recipient=f'gtm:{group_admin.id}').count(), 1)
-        with patch('app.bst_service.send_notification_message', return_value=True) as send:
+        with patch('app.bst_service.send_notification_message', return_value='accepted') as send:
             bst.deliver_notices()
         channels = [call.args[1] for call in send.call_args_list]
         self.assertIn('email', channels)
@@ -600,7 +1216,7 @@ class BSTTests(unittest.TestCase):
         self.assertFalse(group_admin.is_admin)
 
     def test_group_admin_authority_is_scoped_to_the_actual_group(self):
-        other = BSTTopic(chat_id='-1002', thread_id=7, name='Other group', code='other', options={})
+        other = BSTTopic(group=BSTGroup(chat_id='-1002'), chat_id='-1002', thread_id=7, name='Other group', code='other', options={})
         db.session.add(other)
         db.session.commit()
         self.assertFalse(bst.can_manage('7', other.chat_id))

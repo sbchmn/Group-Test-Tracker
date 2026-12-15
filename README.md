@@ -161,21 +161,81 @@ flask --app app create-admin --username admin --email admin@example.com --passwo
 python run.py
 ```
 
-Run the result-analysis worker in a separate terminal/process when automated analysis is enabled:
+Run one background worker in a separate terminal/process, including on Core deployments:
 
 ```bash
-python -m flask --app app:create_app result-analysis-worker
+python -m flask --app app:create_app run-worker
 ```
 
-Use `python -m flask --app app:create_app result-analysis-worker --once` for a single-job operational check. The included `Procfile` defines `result-analysis-worker` as a separate process type. In DigitalOcean's Run Command field, enter only the command after the Procfile process label; do not include `result-analysis-worker:`.
+The worker handles Telegram queues, certificate cleanup, and entitled Discord and
+AI services. Run `python -m flask --app app:create_app run-worker --once` to process
+one cycle without launching the Discord gateway. That command can perform real
+work; use a disposable database for a smoke test. Do not run the legacy
+`result-analysis-worker` or `run-discord-bot` commands alongside `run-worker`.
 
-Run the Discord gateway bot as a separate worker when Discord commands are enabled:
+The web and worker must use the same `DATABASE_URL` and `SECRET_KEY`. Discord commands
+synchronize when the application, command definitions, or configured scope changes,
+not on every gateway restart. Administrators can also use **Admin Settings →
+Bot Integrations → Discord → Synchronize Commands**; the worker checks for that
+request every five seconds, reloads active custom commands, and shows the latest
+result. With a Guild ID, commands synchronize to that guild and globally; without
+one, they synchronize globally only. Discord can take longer to propagate global
+commands. Existing schedules for the separate `send-user-digests` email command
+are unchanged.
 
-```bash
-python -m app.discord_bot
-```
+#### Scheduler ownership
 
-The web and Discord worker components must use the same `DATABASE_URL`. Discord commands synchronize when the worker starts. Administrators can also use **Admin Settings → Bot Integrations → Discord → Synchronize Commands**; the worker polls for that durable request every five seconds, reloads active custom commands, and reports the latest result on the Bot Integrations page. With a Discord Guild ID configured, commands are synchronized both to that guild for immediate availability and globally for bot DMs; without one, they are synchronized globally only. Discord can take longer to propagate global commands.
+| Work | Authoritative scheduler | Recovery and overlap |
+| --- | --- | --- |
+| Telegram intake and callbacks | Tenant worker inbox and callback lanes; Flask only authenticates and enqueues updates | Per-chat ordering, callback priority, durable claims, and expired/interrupted job reaping. |
+| Telegram replies, status digests, new-test announcements, and Root outbox handoff | Tenant worker response and delivery lanes | Encrypted deferred responses, serialized digest planning, per-provider/part delivery records, and retention reaping. Root publication itself is polled externally by the Root bridge. |
+| Telegram temporary-message and interaction cleanup; B/S/T moderation retries, notices, and expired conversations | Tenant worker interaction-maintenance lane | Time-based database records and per-operation backoff. Claimed notices with an unknown send outcome are not replayed. |
+| Discord gateway, command synchronization, and Discord outbox | Entitled Discord service in the tenant worker | Tenant-database gateway lease, bounded command retry and delivery expiration. |
+| AI analysis and removed certificate/object cleanup | Separate analysis and storage loops in the tenant worker | Analysis lease/attempt tracking; storage cleanup checks that a removed object is no longer referenced. Manual certificate handling does not require AI. |
+| Opt-in personal email digests | Existing operator-managed schedule invoking `flask --app run.py send-user-digests` | Run a single non-overlapping schedule per tenant; it is **not** started by `run-worker` or provisioned by the control plane. Mailjet acceptance is recorded per user. |
+| Account-link and password-reset expiration | Request-time validation, not a recurring worker job | Expired links are rejected on use. The repository does not schedule cleanup of old bot-link token rows or the Root nonce pruning helper. |
+| SaaS provisioning, lifecycle billing, support expiry, infrastructure checks, backups, and decommissioning | The separate SaaS **control-plane** worker | Hourly/daily idempotency keys and leased control-plane jobs; never duplicate these jobs in a tenant worker. |
+| Database schema upgrades | Managed `PRE_DEPLOY` job (manual CLI for standalone installs) | Deployment step, not a recurring job; normal Gunicorn startup does not run it. |
+
+On legacy topology, `result-analysis-worker` owns the Telegram, analysis, and
+storage loops, and `run-discord-bot` owns Discord. Do not run those entry points
+alongside `run-worker`. Check existing customer-side schedules before cutover:
+the repositories cannot show external schedules that operators configured separately.
+
+**Bot Integrations → Background processing** reports the general worker's last
+database-backed heartbeat, loop failures and recoveries, pool use, and AI queue
+state. It does not assert provider health from configuration alone. **Telegram
+Configuration** separates accepted updates from inbox activity, ownership
+observations, and outbound outcomes. If ownership is unverified after upgrading,
+check the live webhook and confirm that this deployment should own the bot before
+re-registering. The admin status check remains available during outbound
+suspension and does not register, unregister, or send anything.
+
+#### Discord operations
+
+- Configure one Discord bot per tenant. Gateway ownership is leased in the tenant
+  database. Two deployments with independent databases must not share a bot token;
+  tenant-local coordination cannot enforce ownership or a shared rate budget.
+- Background bot notices and explicitly configured public webhooks use the durable
+  queue. Private notices require a linked, active user who has selected Discord;
+  they never use the public webhook. Password reset links are not queued for Discord
+  and continue through the email fallback.
+- In **Bot Integrations**, review the gateway state, last connection, heartbeat
+  latency, command-sync status, queue age, rate pauses, and delivery outcomes.
+  The interaction latency values are means. Rate-limit counters only include
+  responses surfaced by discord.py, not every wait handled inside the library.
+- For invalid credentials, save a corrected token. For channel permission
+  failures, restore the bot's channel permissions; a relevant gateway permission
+  update can clear the block. A linked member can reopen a DM and use `/start` with
+  a profile link token. A blocked destination is not probed on a timer.
+- Use **Suspend Discord background delivery** to pause new background sends without
+  publishing interaction responses elsewhere. Pending messages still expire.
+  Investigate an uncertain result at the destination before resending. If a menu
+  expires or the worker restarts, reopen it with `/publicresults`.
+- A failed sync reports a retry or the need for review. Check the configured guild
+  and permissions before requesting it again. The worker refuses to overwrite a
+  scope containing unrecognized commands. If access to the former guild has been
+  removed, review its obsolete commands manually.
 
 ### 6. Complete the Legal Deployment Fields
 
@@ -465,6 +525,14 @@ If the user was previously denied for that test, the record is reactivated and a
 5. Use Edit to update values or manage certificates.
 6. Use Delete to remove entries.
 
+Public Result links open the application's result page, including links in
+Telegram and Discord. Login is required by default. To allow anyone with a link
+to view published Public Results and their certificates, enable the option in
+Admin -> Public Results -> Access Settings. Unpublished results and Group Test
+results remain protected. Previously issued signed URLs remain valid until they
+expire, and public storage objects may remain accessible independently. Bot
+links require a configured public service base URL.
+
 On the Group Test and Public Result edit pages, use **Certificates** to add,
 rename, reorder, or remove individual reports. A result can have up to eight
 certificates. Upload batches are limited by the app's request limit (at most
@@ -494,7 +562,7 @@ Initial setup:
 3. Configure one or more providers: OpenAI, xAI Grok, or Anthropic Claude. Environment variables are preferred over database-stored keys.
 4. Keep unused providers disabled and choose one active provider.
 5. Use each provider's text-only connection test. Connection tests do not transmit a report.
-6. Start the separate `result-analysis-worker` process.
+6. Confirm the shared `run-worker` process is running.
 7. Enable automatic analysis only after the selected provider passes the fixture/operational checks.
 
 Workflow:
@@ -502,6 +570,9 @@ Workflow:
 - Automatic analysis queues each eligible new Group Test or Public Result certificate separately after the upload commits.
 - Saving or changing a result link does not queue it automatically.
 - On an edit page, choose a certificate and use Analyze Uploaded File, or use Analyze Linked Result for an external link. A manual run can explicitly use any enabled provider.
+- Public links can point directly to a PDF/image or to a page with readable report text, an identifiable report download, or an unambiguous report image. Linked files may be on another public host; every request and redirect is subject to public-address, size, and timeout checks. ILS and SteriGenix public verification links also support structured results with supported sections.
+- Nexora verification links are submitted to its designated verification service to obtain the report PDF; treat links containing verification codes as sensitive. Replaced, withdrawn, and under-correction reports are rejected.
+- Other JavaScript-only pages, ambiguous images, private downloads, and browser/CAPTCHA challenges may not be accessible to the worker. Unsupported structured report sections are rejected rather than silently omitted. In these cases use an accessible certificate file or ask the laboratory for approved access; the worker does not run a browser or bypass verification.
 - Open Review Findings when processing completes. Accept or reject individual suggestions, edit accepted values if necessary, and optionally append report metadata to the description/summary.
 - Group Test analysis fills only blank existing lab-test rows. It never creates a Group Test row or overwrites a non-empty result.
 - Public Result analysis proposes canonical rows and does not replace an existing canonical result.
@@ -510,12 +581,13 @@ Workflow:
 - Recent sanitized provider diagnostics appear on Admin Settings -> Result Analysis. Entries contain bounded status/code/request-ID context, not API keys, report contents, or raw responses.
 - When enabled under Built-in Bot Commands, linked Telegram users can submit a PDF/image or public link with `/submitcoa`. Reviews stay in the invoking chat/thread unless a review chat/thread is configured. A linked active administrator names the result, selects or edits findings and metadata, then publishes or rejects it from the inline review; temporary messages are deleted best-effort and the retained review message links to the published Tracker result.
 - Users can also reply to the bot's COA instruction prompt with a file/link. Optional watching collects COAs without a command in explicitly allowed chats/topics. Telegram `/publicresults` menus support private ephemeral group replies and configurable automatic cleanup of the menu and initiating command. Cleanup shares the existing result-analysis process; no additional worker or hosting component is required. Apply database migrations and restart the existing processes. See [Telegram workflow configuration and BST moderation](docs/telegram-workflows.md).
-- B/S/T moderation supports Telegram-only vendor applications, per-topic content rules, optional email verification using the existing mail service, and admin-created approvals. Review applications in the mixed Admin Action Queue, B/S/T Vendors menu, or `/bstadmin`. Linked GTM admins receive configured-channel notifications; unlinked group admins can review on demand. No additional worker process is required. See [BST setup and operations](docs/telegram-workflows.md#bst-topic-moderation).
+- B/S/T supports group-wide vendor approvals by application or direct approval, per-topic listing rules, optional email verification, community vouches, and shared or independent cooldown pools. Review applications in the mixed Admin Action Queue, B/S/T Vendors menu, or `/bstadmin`. Cooldown changes show affected locations before confirmation and preserve recent usage when a topic moves. The existing worker handles background moderation and notices. See the [B/S/T upgrade and operations guide](docs/bst-group-sellers.md).
 - The diagnostic file defaults to 128 KiB, is hard-capped at 1 MiB even if misconfigured, and discards its oldest complete entries when full. It is operational and may reset on a redeploy or differ between separately deployed web/worker filesystems.
 
 Supported sources and limits:
 
 - Uploaded PDF/JPEG/PNG/WebP/GIF files use the effective Storage Config format allowlist. GIF analysis uses the first frame.
+- PDFs that open with an empty password are supported; PDFs requiring a password are not.
 - Regular public HTTP/HTTPS PDF, image, and bounded static HTML pages are supported. Login-required, cookie-dependent, authenticated, CAPTCHA, and anti-bot bypass workflows are not supported.
 - Defaults are 20 MB per report, 25 PDF pages, 2 MB HTML, three redirects, and three worker attempts. The admin settings may lower the document/page limits but not raise their safety ceilings.
 - Grok receives locally extracted PDF text and ordered PNG page renders. Claude receives inline base64 PDF/image blocks. Provider Files APIs and external search/tools are not used.
@@ -780,18 +852,29 @@ Check Admin -> Storage Config:
 3. Enable debug logging and inspect notification log in Admin -> Notification Config.
 4. For Telegram bot delivery, verify webhook registration status and that bot token includes full value (including colon separator).
 5. For Telegram status channel posts, verify status chat target format and optional thread suffix.
+6. For Discord, check **Bot Integrations** for an active gateway lease, invalid
+   credentials, and queue age. A queued notification has not been sent yet.
+   Confirm the worker uses the same database and secret as the web process.
+   Investigate uncertain sends before retrying them manually.
 
 ### Migration Errors
 
 1. Ensure virtual environment is active.
 2. Run `flask --app app db upgrade head`.
 3. Confirm DB URL credentials and network access.
+4. If logs show `operation=notices category=migration_required`, check
+   `python -m flask --app app:create_app db current` from the worker environment.
+   Revision `2b7c8de42f19` adds the required B/S/T notice fields. Apply migrations
+   through the normal pre-deploy process after confirming the database and backup.
+   Other `OperationalError` categories do not by themselves prove a missing migration.
 
 ### Result Analysis Stays Queued
 
-1. Confirm the `result-analysis-worker` process is running.
+1. Confirm the `run-worker` process is running and the tenant has the analysis entitlement.
 2. Confirm the selected provider is enabled and has a valid API key/model under Admin Settings -> Result Analysis.
-3. Run `python -m flask --app app:create_app result-analysis-worker --once` and inspect the safe run status shown on the edit page.
+3. If running an isolated check, stop the existing worker first and run
+   `python -m flask --app app:create_app run-worker --once`. Inspect the safe
+   run status shown on the edit page.
 4. Confirm object storage credentials can read uploaded reports; the web preview alone does not prove worker read access.
 
 ### Result Analysis Provider Test Fails

@@ -213,7 +213,7 @@ window.addEventListener('DOMContentLoaded', function() {
                                                 {% endfor %}
                                             </ul>
                                         {% endif %}
-                                        <a href="{{ (result.results_link | http_link) if result.results_link and not result.certificates else result.detail_url }}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">Open Results</a>
+                                        <a href="{{ (result.results_link | http_link) if result.kind == 'group_test' and result.results_link and not result.certificates else result.detail_url }}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">Open Results</a>
                                     </div>
                                     {% if result.results_image_url and not result.lab_item_results and not result.certificates %}
                                         <div class="flex-shrink-0 result-main-image">

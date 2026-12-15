@@ -18,10 +18,21 @@
             {% else %}Configured{% endif %}
         </p>
         {% if telegram_health.inbox is defined %}
+        {% if telegram_health.ownership == 'registration_required' %}
+        <p class="alert alert-warning"><strong>Webhook ownership is unverified.</strong> After upgrading, verify that this deployment should own the bot, then re-register the webhook here. Accepted updates do not mean the bot can reply.</p>
+        {% elif telegram_health.ownership == 'mismatch' %}
+        <p class="alert alert-danger"><strong>Webhook ownership could not be confirmed.</strong> Check whether another deployment owns this bot before re-registering.</p>
+        {% endif %}
+        {% if telegram_health.intake_without_processor %}
+        <p class="alert alert-danger">Telegram is accepting or has queued updates, but no current inbox processor heartbeat is available. Check the worker and its database.</p>
+        {% endif %}
         <div class="row g-3">
             <div class="col-md-6">
                 <h5 class="h6">Queues and worker</h5>
                 <dl>
+                    <dt>Webhook ownership</dt><dd>{{ telegram_health.ownership|replace('_', ' ')|capitalize }}{% if telegram_health.ownership_age is not none %} (checked {{ telegram_health.ownership_age }} s ago){% endif %}</dd>
+                    {% if not telegram_health.processing_enabled %}<dt>Processing</dt><dd>Disabled by subscription status</dd>{% endif %}
+                    <dt>Last accepted update</dt><dd>{% if telegram_health.last_intake_age is not none %}{{ telegram_health.last_intake_age }} s ago{% else %}Not observed{% endif %}</dd>
                     <dt>Inbox depth</dt><dd>{{ telegram_health.inbox.depth }} (oldest: {{ telegram_health.inbox.oldest_seconds if telegram_health.inbox.oldest_seconds is not none else 'none' }}{% if telegram_health.inbox.oldest_seconds is not none %} s{% endif %})</dd>
                     <dt>Outbound depth</dt><dd>{{ telegram_health.outbound.depth }} (oldest: {{ telegram_health.outbound.oldest_seconds if telegram_health.outbound.oldest_seconds is not none else 'none' }}{% if telegram_health.outbound.oldest_seconds is not none %} s{% endif %})</dd>
                     <dt>Worker heartbeat</dt>
@@ -31,6 +42,7 @@
                     <dt>Blocked or unavailable destinations</dt><dd>{{ telegram_health.blocked }}</dd>
                     <dt>Active permission blocks</dt><dd>{{ telegram_health.permission_blocks }}</dd>
                     <dt>Uncertain queue outcomes</dt><dd>{{ telegram_health.uncertain_inbox }} inbound / {{ telegram_health.uncertain_outbound }} outbound</dd>
+                    <dt>Expired responses</dt><dd>{{ telegram_health.expired_responses }}</dd>
                 </dl>
             </div>
             <div class="col-md-6">
@@ -40,6 +52,7 @@
                         ('delivered', 'Successful sends'), ('deferred', 'Deferred operations'),
                         ('flood_control', 'Flood-control responses or pauses'), ('permanent_failure', 'Permanent failures'),
                         ('credentials_invalid', 'Invalid credential failures'), ('permission_denied', 'Permission failures'),
+                        ('webhook_owner_unverified', 'Webhook ownership failures'), ('inbox_overflow', 'Inbox overflow'),
                         ('duplicate', 'Duplicate updates suppressed'), ('uncertain', 'Uncertain API outcomes')
                     ] %}
                     <dt>{{ label }}</dt><dd class="mb-1">{{ telegram_health.counts[key] }}</dd>

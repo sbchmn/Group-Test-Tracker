@@ -37,7 +37,7 @@ import html
 import re
 
 from .branding import brand_text, bot_credit
-from . import db, csrf, limiter
+from . import db, csrf, limiter, login_manager
 import os
 import json
 
@@ -72,7 +72,7 @@ from .system_accounts import is_reserved_identity
 from .links import safe_http_url, validate_http_link
 from .service_urls import public_url, public_base_url
 from .password_reset import RESET_BOUND_FIELDS, read_reset_token, reset_link, reset_token_matches
-from .telegram_client import TelegramFailure, TelegramFileReadDeferred
+from .telegram_client import TelegramFailure, TelegramFileReadDeferred, telegram_wire_dict
 from .telegram_dispatcher import HANDLED_UPDATES
 from .telegram_queue import bot_identity, enqueue_update, queue_guard
 from .saas import (
@@ -90,6 +90,7 @@ from .saas import (
 )
 from .export import generate_sanitized_test_export, generate_test_export
 from .notifications import (
+    _get_config,
     append_notification_log,
     read_notification_log,
     send_password_reset,
@@ -450,11 +451,14 @@ class BotIntegrationsForm(FlaskForm):
     telegram_digest_enabled = BooleanField('Enable Telegram Digest Mode')
     telegram_digest_window_minutes = FloatField('Telegram Digest Window (minutes)', validators=[Optional(), NumberRange(min=1, max=120)], default=10)
     service_base_url = StringField('Service Base URL', validators=[Optional(), URL(require_tld=False)])
-    discord_bot_token = StringField('Discord Bot Token', validators=[Optional()])
+    discord_bot_token = PasswordField('Discord Bot Token', validators=[Optional(), Length(max=500)])
+    discord_bot_token_remove = BooleanField('Remove configured Discord bot token')
     discord_application_id = StringField('Discord Application ID', validators=[Optional(), Length(max=80)])
     discord_guild_id = StringField('Discord Guild ID (optional for command sync)', validators=[Optional(), Length(max=80)])
     discord_status_channel_id = StringField('Discord Status Channel ID', validators=[Optional(), Length(max=120)])
-    discord_webhook_url = StringField('Discord Webhook URL', validators=[Optional(), URL(require_tld=False), Length(max=500)])
+    discord_webhook_url = PasswordField('Discord Webhook URL', validators=[Optional(), Length(max=500)])
+    discord_webhook_remove = BooleanField('Remove configured Discord webhook')
+    discord_outbound_suspended = BooleanField('Suspend Discord background delivery')
     discord_webhook_username = StringField('Discord Display Name', validators=[Optional(), Length(max=80)])
     root_community_id = StringField('Root Community ID', validators=[Optional(), Length(max=120)])
     root_status_channel_id = StringField('Root Status Channel ID', validators=[Optional(), Length(max=120)])
@@ -548,6 +552,11 @@ class BuiltinCommandConfigForm(FlaskForm):
     submitcoa_review_chat_id = StringField('Review Chat ID (blank uses submission chat)', validators=[Optional(), Length(max=120)])
     submitcoa_review_thread_id = StringField('Review Thread ID (optional)', validators=[Optional(), Length(max=80)])
     submit = SubmitField('Save Built-in Command Settings')
+
+
+class PublicResultAccessForm(FlaskForm):
+    allow_anonymous = BooleanField('Allow viewing published Public Results without login')
+    submit = SubmitField('Save Access Settings')
 
 
 class BotStatusTemplateForm(FlaskForm):
@@ -2125,6 +2134,11 @@ TELEGRAM_RESERVED_COMMANDS = {
     '/submitcoa',
     '/bst',
     '/bstadmin',
+    '/bstsetup',
+    '/vouch',
+    '/report',
+    '/reports',
+    '/cooldown',
 }
 
 TELEGRAM_RESERVED_PREFIXES = (
@@ -2425,13 +2439,10 @@ def _public_results_telegram_result_keyboard(results, tag_id, page, total_pages)
     rows = []
     config_map = _config_values_map()
     for result in results:
-        raw_url = str(result.results_link or '').strip()
-        result_url = safe_http_url(raw_url)
-        if raw_url.lower() in {'', '#', 'none', 'null', 'about:blank'}:
-            result_url = public_url('main.public_result_detail', config=config_map, fallback_scheme='https', result_id=result.id)
+        result_url = public_url('main.public_result_detail', config=config_map, fallback_scheme='https', result_id=result.id)
         if not result_url:
             append_notification_log(
-                f'telegram: publicresults invalid or missing result URL tag={tag_id} result={result.id}',
+                f'telegram: publicresults missing application URL tag={tag_id} result={result.id}',
             )
             rows.append([{'text': f'COA: {result.title}'[:64], 'callback_data': f'pr:view:{result.id}'}])
         else:
@@ -2854,19 +2865,21 @@ def telegram_webhook():
         db.session.rollback()
         current_app.logger.error('Telegram inbox write failed: %s', type(exc).__name__)
         return jsonify({'ok': False}), 503, {'Retry-After': '5'}
-    if result == 'full':
-        return jsonify({'ok': False}), 503, {'Retry-After': '5'}
     from .telegram_health import measure
     token = config_map.get('telegram_bot_token')
-    measure(token, 'webhook', elapsed=perf_counter() - started)
+    if result == 'full':
+        measure(token, 'inbox_overflow')
+        return jsonify({'ok': False}), 503, {'Retry-After': '5'}
     if result == 'duplicate':
         measure(token, 'duplicate')
         append_notification_log("telegram: duplicate webhook update ignored", debug=True)
+    else:
+        measure(token, 'webhook', elapsed=perf_counter() - started)
     return jsonify({'ok': True})
 
 
 def _handle_telegram_update(dispatched, config_map):
-    event = dispatched.event.model_dump(mode='json', by_alias=True, exclude_none=True)
+    event = telegram_wire_dict(dispatched.event)
     from .telegram_limits import observe_chat
     from .telegram_responses import inbound_received
     token = str(config_map.get('telegram_bot_token') or '').strip()
@@ -2898,9 +2911,13 @@ def _handle_telegram_update(dispatched, config_map):
                 return jsonify({'ok': True})
     if dispatched.kind == 'membership':
         return jsonify({'ok': True})
+    if dispatched.kind == 'group_member':
+        from .bst_reputation import observe_member
+        observe_member(event)
+        return jsonify({'ok': True})
     if dispatched.kind == 'edited':
         from .bst_moderation import moderate
-        moderate(event)
+        moderate(event, edited=True)
         db.session.commit()
         return jsonify({'ok': True})
 
@@ -2980,7 +2997,7 @@ def _handle_telegram_update(dispatched, config_map):
                     result = PublicResult.query.get(int(parts[2]))
                     handled = bool(result and result.publication_status == 'published')
                     if handled:
-                        callback_notice = 'Configure an HTTPS service base URL to open this certificate from Telegram.'
+                        callback_notice = 'Configure an HTTPS service base URL to open this result from Telegram.'
                 if not handled:
                     callback_notice = 'Unable to load that Public Results page. Check the bot log.'
         except TelegramFailure as exc:
@@ -3018,7 +3035,9 @@ def _handle_telegram_update(dispatched, config_map):
     if not from_user.get('is_bot') and not addressed_elsewhere and handle_bst_message(message, command, command_args):
         db.session.commit()
         return jsonify({'ok': True})
-    if moderate(message):
+    known_command = not addressed_elsewhere and (
+        command in TELEGRAM_RESERVED_COMMANDS or command.startswith(TELEGRAM_RESERVED_PREFIXES))
+    if not known_command and moderate(message):
         db.session.commit()
         return jsonify({'ok': True})
     if from_user.get('is_bot') is True:
@@ -3321,12 +3340,28 @@ def serve_group_test_result_image(test_id):
     return redirect(secure_url)
 
 
-@main_bp.route('/result-image/public/<int:result_id>')
-@login_required
-def serve_public_result_image(result_id):
-    result = PublicResult.query.get_or_404(result_id)
-    if result.publication_status != 'published' and not current_user.is_admin:
+def _public_results_allow_anonymous():
+    return str(_get_config('public_results_allow_anonymous', 'false')).strip().lower() == 'true'
+
+
+def _public_result_login_redirect():
+    if not current_user.is_authenticated and not _public_results_allow_anonymous():
+        return login_manager.unauthorized()
+    return None
+
+
+def _check_public_result_publication(result):
+    if result.publication_status != 'published' and not (current_user.is_authenticated and current_user.is_admin):
         abort(404)
+
+
+@main_bp.route('/result-image/public/<int:result_id>')
+def serve_public_result_image(result_id):
+    login_redirect = _public_result_login_redirect()
+    if login_redirect is not None:
+        return login_redirect
+    result = PublicResult.query.get_or_404(result_id)
+    _check_public_result_publication(result)
     if not result.results_image_key:
         abort(404)
 
@@ -3338,15 +3373,19 @@ def serve_public_result_image(result_id):
 
 
 @main_bp.route('/result-attachments/<int:attachment_id>')
-@login_required
 def serve_result_attachment(attachment_id):
+    login_redirect = _public_result_login_redirect()
+    if login_redirect is not None:
+        return login_redirect
     attachment = ResultAttachment.query.filter_by(id=attachment_id, removed_at=None).first_or_404()
     target = attachment.target
     if isinstance(target, GroupTest):
+        if not current_user.is_authenticated:
+            return login_manager.unauthorized()
         if not _can_user_view_group_test_results(target, current_user):
             abort(403)
-    elif target.publication_status != 'published' and not current_user.is_admin:
-        abort(404)
+    else:
+        _check_public_result_publication(target)
     try:
         if request.args.get('download') == '1':
             filename = attachment.original_filename or f'certificate{PurePosixPath(attachment.storage_key).suffix}'
@@ -3357,11 +3396,12 @@ def serve_result_attachment(attachment_id):
 
 
 @main_bp.route('/public-results/<int:result_id>')
-@login_required
 def public_result_detail(result_id):
+    login_redirect = _public_result_login_redirect()
+    if login_redirect is not None:
+        return login_redirect
     result = PublicResult.query.get_or_404(result_id)
-    if result.publication_status != 'published' and not current_user.is_admin:
-        abort(404)
+    _check_public_result_publication(result)
     return render_template(
         'result_detail.html',
         result=result,
@@ -3434,15 +3474,24 @@ def test_detail(test_id):
 
     if current_user.is_admin and form.validate_on_submit():
         template = NotificationTemplate.query.get_or_404(form.template_id.data)
-        sent = 0
+        outcomes = dict.fromkeys(('delivered', 'accepted', 'queued', 'rejected', 'deferred', 'uncertain', 'suppressed'), 0)
         for part in parts:
-            if part.user_id and part.user and part.approved and part.user.receive_group_test_notifications:
+            if part.user_id and part.user and part.approved:
+                if not part.user.receive_group_test_notifications:
+                    outcomes['suppressed'] += 1
+                    continue
                 amount_owed = part.amount_owed
                 if amount_owed is None:
                     amount_owed = 0
-                send_group_test_notification(test, part.user, template, amount_owed=amount_owed)
-                sent += 1
-        flash(f'Sent notifications to {sent} participant(s).', 'success')
+                outcome = send_group_test_notification(test, part.user, template, amount_owed=amount_owed, report_outcome=True)
+                outcomes[outcome if outcome in outcomes else 'rejected'] += 1
+        attempted = sum(outcomes.values()) - outcomes['suppressed']
+        warning = any(outcomes[key] for key in ('rejected', 'deferred', 'uncertain'))
+        flash(f"Participant notifications: {attempted} attempted, {outcomes['delivered']} sent, "
+              f"{outcomes['accepted']} accepted by email provider, {outcomes['queued']} queued, "
+              f"{outcomes['suppressed']} suppressed by preferences, {outcomes['rejected']} rejected, "
+              f"{outcomes['deferred']} deferred but not queued, "
+              f"{outcomes['uncertain']} uncertain.", 'warning' if warning else 'success')
         return redirect(url_for('main.test_detail', test_id=test_id))
     
     return render_template(
@@ -4984,19 +5033,32 @@ def _builtin_submitcoa_scope_allowed(chat_id, chat_type, message_thread_id=None)
 @login_required
 @admin_required
 def bot_integrations():
+    from .discord_delivery import delivery_dashboard, webhook_config
+    from .notifications import _get_config
+    from .telegram_health import dashboard as telegram_dashboard
+    from .telegram_ownership import SETTING
+    from .worker_health import analysis_dashboard, worker_dashboard
+
     form = BotIntegrationsForm()
     discord_in_plan = entitlement_enabled(entitlement_for('discord'))
     root_in_plan = entitlement_enabled(entitlement_for('root'))
     configs = {config.key: config.value for config in NotificationConfig.query.all()}
     existing_discord_bot_token = str(configs.get('discord_bot_token') or '').strip()
+    existing_discord_webhook = str(configs.get('discord_webhook_url') or '').strip()
     existing_telegram_bot_token = str(configs.get('telegram_bot_token') or '').strip()
     existing_webhook_secret = str(configs.get('telegram_webhook_secret') or '').strip()
     existing_root_bridge_secret = str(configs.get('root_bridge_secret') or '').strip()
     existing_root_bridge_key_id = str(configs.get('root_bridge_key_id') or '').strip()
 
     if form.validate_on_submit():
+        webhook = str(form.discord_webhook_url.data or '').strip()
+        if discord_in_plan and webhook and not webhook_config(webhook):
+            flash('Enter a valid Discord HTTPS webhook URL.', 'danger')
+            return redirect(url_for('main.bot_integrations'))
         submitted_discord_bot_token = (form.discord_bot_token.data or '').strip()
-        if submitted_discord_bot_token == mask_secret(existing_discord_bot_token):
+        if form.discord_bot_token_remove.data:
+            submitted_discord_bot_token = None
+        elif not submitted_discord_bot_token or submitted_discord_bot_token == mask_secret(existing_discord_bot_token):
             submitted_discord_bot_token = existing_discord_bot_token
         submitted_telegram_bot_token = (form.telegram_bot_token.data or '').strip()
         if submitted_telegram_bot_token == mask_secret(existing_telegram_bot_token):
@@ -5026,7 +5088,10 @@ def bot_integrations():
             'discord_application_id': form.discord_application_id.data if discord_in_plan else configs.get('discord_application_id'),
             'discord_guild_id': form.discord_guild_id.data if discord_in_plan else configs.get('discord_guild_id'),
             'discord_status_channel_id': form.discord_status_channel_id.data if discord_in_plan else configs.get('discord_status_channel_id'),
-            'discord_webhook_url': form.discord_webhook_url.data if discord_in_plan else configs.get('discord_webhook_url'),
+            'discord_webhook_url': (
+                None if form.discord_webhook_remove.data else webhook or existing_discord_webhook
+            ) if discord_in_plan else existing_discord_webhook,
+            'discord_outbound_suspended': str(bool(form.discord_outbound_suspended.data)).lower() if discord_in_plan else configs.get('discord_outbound_suspended'),
             'discord_webhook_username': form.discord_webhook_username.data if discord_in_plan else configs.get('discord_webhook_username'),
             'root_community_id': form.root_community_id.data if root_in_plan else configs.get('root_community_id'),
             'root_status_channel_id': form.root_status_channel_id.data if root_in_plan else configs.get('root_status_channel_id'),
@@ -5055,11 +5120,10 @@ def bot_integrations():
         except (TypeError, ValueError):
             form.telegram_digest_window_minutes.data = 10
         form.service_base_url.data = configs.get('service_base_url')
-        form.discord_bot_token.data = mask_secret(existing_discord_bot_token)
         form.discord_application_id.data = configs.get('discord_application_id')
         form.discord_guild_id.data = configs.get('discord_guild_id')
         form.discord_status_channel_id.data = configs.get('discord_status_channel_id')
-        form.discord_webhook_url.data = configs.get('discord_webhook_url')
+        form.discord_outbound_suspended.data = configs.get('discord_outbound_suspended') == 'true'
         form.discord_webhook_username.data = configs.get('discord_webhook_username')
         form.root_community_id.data = configs.get('root_community_id')
         form.root_status_channel_id.data = configs.get('root_status_channel_id')
@@ -5078,6 +5142,12 @@ def bot_integrations():
             'status': configs.get('discord_command_sync_status'),
         },
         integration_status=configured_status(configs, chat_channels()),
+        worker_health=worker_dashboard(),
+        telegram_health=telegram_dashboard(_get_config('telegram_bot_token'), configs.get(SETTING)),
+        analysis_health=analysis_dashboard(),
+        discord_health=delivery_dashboard(_get_config('discord_bot_token'), webhook_config(_get_config('discord_webhook_url'))),
+        discord_token_configured=bool(existing_discord_bot_token),
+        discord_webhook_configured=bool(existing_discord_webhook),
         discord_in_plan=discord_in_plan,
         root_in_plan=root_in_plan,
         root_bridge_enabled=root_in_plan and is_configured('root', configs),
@@ -5088,10 +5158,11 @@ def bot_integrations():
 @login_required
 @admin_required
 def synchronize_discord_commands():
-    if not entitlement_enabled(entitlement_for('discord')):
+    from .notifications import _get_config
+
+    if not subscription_access_allowed(entitlement_for('discord')) or subscription_is_readonly():
         abort(404)
-    bot_token = NotificationConfig.query.filter_by(key='discord_bot_token').first()
-    if not bot_token or not str(bot_token.value or '').strip():
+    if not str(_get_config('discord_bot_token') or '').strip():
         flash('Configure and save a Discord bot token before synchronizing commands.', 'danger')
         return redirect(url_for('main.bot_integrations'))
 
@@ -5537,6 +5608,7 @@ def notification_config():
 @admin_required
 def telegram_config():
     from .telegram_health import dashboard
+    from .telegram_ownership import SETTING
 
     form = TelegramConfigForm()
     configs = {cfg.key: cfg.value for cfg in NotificationConfig.query.all()}
@@ -5622,7 +5694,7 @@ def telegram_config():
         form=form,
         webhook_secret_mask=mask_secret(existing_webhook_secret),
         effective_telegram_webhook_url=_resolve_telegram_webhook_url(configs),
-        telegram_health=dashboard(existing_telegram_bot_token),
+        telegram_health=dashboard(existing_telegram_bot_token, configs.get(SETTING)),
     )
 
 
@@ -5703,20 +5775,31 @@ def unregister_telegram_webhook_action():
 @admin_required
 def telegram_webhook_status():
     from .notifications import _telegram_api_post
-    from .telegram_ownership import SETTING
+    from .telegram_client import TelegramFailure
+    from .telegram_health import measure
+    from .telegram_ownership import SETTING, record_webhook_observation
 
     configs = _config_values_map()
-    ok, info = _telegram_api_post('getMe', {}, settings=configs)
+    ok, info = _telegram_api_post('getMe', {}, settings=configs, read_only_diagnostic=True)
     if ok:
-        ok, info = _telegram_api_post('getWebhookInfo', {}, settings=configs)
+        ok, info = _telegram_api_post('getWebhookInfo', {}, settings=configs, read_only_diagnostic=True)
     if not ok:
         flash(f'Telegram webhook could not be checked ({info.get("error", "provider_rejected")}).', 'warning')
     else:
         webhook = info.get('result') or {}
         pending = webhook.get('pending_update_count', 0)
+        token = str(configs.get('telegram_bot_token') or '').strip()
+        owner = configs.get(SETTING)
+        matched = bool(owner and owner == webhook.get('url'))
+        try:
+            record_webhook_observation(token, owner, matched)
+        except TelegramFailure as exc:
+            current_app.logger.warning('Telegram ownership observation could not be recorded: %s', exc.code)
+        if not matched:
+            measure(token, 'webhook_owner_unverified')
         if not webhook.get('url'):
             flash('Telegram webhook is not registered.', 'warning')
-        elif configs.get(SETTING) != webhook['url']:
+        elif not matched:
             flash('Telegram reports a webhook owned by a different or unverified deployment.', 'danger')
         else:
             flash(f'Telegram webhook is registered to this deployment. Provider backlog: {pending}.', 'success')
@@ -6551,6 +6634,21 @@ def manage_public_results():
         tag_suggestions=get_all_tag_names(),
         storage_settings=get_storage_settings(),
     )
+
+
+@main_bp.route('/admin/public-results/access', methods=['GET', 'POST'])
+@login_required
+@admin_required
+def public_result_access_settings():
+    form = PublicResultAccessForm()
+    if form.validate_on_submit():
+        _save_config_value('public_results_allow_anonymous', 'true' if form.allow_anonymous.data else 'false')
+        db.session.commit()
+        flash('Public Results access settings saved.', 'success')
+        return redirect(url_for('main.public_result_access_settings'))
+    if not form.is_submitted():
+        form.allow_anonymous.data = _public_results_allow_anonymous()
+    return render_template('admin/public_result_access.html', form=form)
 
 
 @main_bp.route('/admin/public-results/<int:result_id>/edit', methods=['GET', 'POST'])

@@ -15,6 +15,41 @@
     <strong>Shared command behavior:</strong> Manage command names, authorization, arguments, rate limits, and reply content in the <a href="{{ url_for('main.bot_commands') }}">Bot Command Registry</a>. Provider pages contain transport-specific settings only.
 </div>
 
+<section class="card mb-4" aria-labelledby="worker-health-heading">
+    <div class="card-body">
+        <h4 id="worker-health-heading" class="h5">Background processing</h4>
+        <dl>
+            <dt>General worker</dt><dd>{{ worker_health.state }}{% if worker_health.age is defined %} · version {{ worker_health.version }} · heartbeat {{ worker_health.age }} s ago · uptime at last report {{ worker_health.uptime }} s{% endif %}</dd>
+            {% if worker_health.connections is defined and worker_health.connections is not none %}
+            <dt>Worker database pool</dt><dd>{{ worker_health.connections }} checked out; base size {{ worker_health.pool_size if worker_health.pool_size is not none else 'unknown' }}</dd>
+            {% endif %}
+            <dt>Telegram processing</dt>
+            <dd>
+                {% if not telegram_health.configured %}Not configured
+                {% elif telegram_health.invalid %}Invalid credentials
+                {% elif telegram_health.unavailable %}Health storage unavailable
+                {% elif not telegram_health.processing_enabled %}Disabled by subscription status
+                {% elif telegram_health.intake_without_processor %}Updates accepted or queued; no recent inbox processor heartbeat
+                {% elif telegram_health.processor_available %}Inbox processor heartbeat recorded
+                {% else %}No recent inbox processor heartbeat{% endif %}
+                {% if telegram_health.ownership is defined %} · webhook ownership: {{ telegram_health.ownership|replace('_', ' ') }}{% endif %}
+                <a href="{{ url_for('main.telegram_config') }}">Telegram health details</a>
+            </dd>
+            <dt>AI result analysis</dt><dd>{{ analysis_health.state }}{% if analysis_health.queued is defined %} · {{ analysis_health.queued }} queued{% if analysis_health.oldest_seconds is not none %} (oldest {{ analysis_health.oldest_seconds }} s){% endif %} · {{ analysis_health.active }} analyzing · {{ analysis_health.completed }} completed · {{ analysis_health.failed }} failed{% endif %}</dd>
+        </dl>
+        {% if worker_health.services %}
+        <details>
+            <summary>Last reported worker service states</summary>
+            <ul class="mb-0">
+                {% for service, detail in worker_health.services|dictsort %}
+                <li>{{ service|replace('_', ' ') }}: {{ detail.state }} ({{ detail.age }} s ago; {{ detail.failures }} errors, {{ detail.recoveries }} recoveries)</li>
+                {% endfor %}
+            </ul>
+        </details>
+        {% endif %}
+    </div>
+</section>
+
 <form method="POST" novalidate>
     {{ form.hidden_tag() }}
     <div class="row g-4">
@@ -87,9 +122,39 @@
                 {% if not discord_in_plan %}
                 <p class="alert alert-secondary py-2">Discord isn't included in the current plan.</p>
                 {% endif %}
+                {% if discord_in_plan and discord_health.depth is defined %}
+                <dl class="small border rounded p-2 mb-3">
+                    <dt>Gateway worker</dt>
+                    <dd>{{ discord_health.status|capitalize }}{% if discord_health.heartbeat_ms is not none %} ({{ discord_health.heartbeat_ms }} ms heartbeat){% endif %}; {{ discord_health.reconnects }} reconnects</dd>
+                    {% if discord_health.last_connected %}<dt>Last connection</dt><dd>{{ discord_health.last_connected }}</dd>{% endif %}
+                    <dt>Outbound queue</dt>
+                    <dd>{{ discord_health.depth }} pending{% if discord_health.oldest_seconds is not none %} (oldest: {{ discord_health.oldest_seconds }} s){% endif %}</dd>
+                    {% if discord_health.pause_seconds %}<dt>Delivery pause</dt><dd>{{ discord_health.pause_seconds }} s remaining</dd>{% endif %}
+                    <dt>Delivery outcomes (last 24 hours)</dt>
+                    <dd>{{ discord_health.states.get('delivered', 0) }} sent,
+                        {{ discord_health.states.get('failed', 0) }} failed,
+                        {{ discord_health.states.get('uncertain', 0) }} uncertain,
+                        {{ discord_health.states.get('suppressed', 0) }} suppressed,
+                        {{ discord_health.states.get('expired', 0) }} expired</dd>
+                    {% set metrics = discord_health.metrics %}
+                    <dt>API outcomes (last 24 hours)</dt>
+                    <dd>{{ metrics.get('flood_control', 0) }} rate limits, {{ metrics.get('malformed_request', 0) }} invalid requests,
+                        {{ metrics.get('permission_denied', 0) + metrics.get('missing_access', 0) }} permission failures,
+                        {{ metrics.get('private_delivery_unavailable', 0) }} unavailable DMs</dd>
+                    <dt>Interaction latency (last 24 hours)</dt>
+                    <dd class="mb-0">
+                        {% if metrics.get('ack') %}{{ (metrics.ack_ms / metrics.ack)|round|int }} ms mean acknowledgment{% else %}No acknowledgment samples{% endif %};
+                        {% if metrics.get('completion') %}{{ (metrics.completion_ms / metrics.completion)|round|int }} ms mean completion{% else %}no completion samples{% endif %};
+                        {{ metrics.get('interaction_expired', 0) }} expired
+                    </dd>
+                </dl>
+                {% endif %}
                 <div class="mb-3">
                     {{ form.discord_bot_token.label(class="form-label") }}
                     {{ form.discord_bot_token(class="form-control", disabled=not discord_in_plan) }}
+                    {% if discord_token_configured %}<div class="form-text">Token configured. Leave blank to keep it.</div>{% endif %}
+                    {{ form.discord_bot_token_remove(class="form-check-input", disabled=not discord_in_plan) }}
+                    {{ form.discord_bot_token_remove.label(class="form-check-label") }}
                 </div>
                 <div class="mb-3">
                     {{ form.discord_application_id.label(class="form-label") }}
@@ -106,6 +171,13 @@
                 <div class="mb-3">
                     {{ form.discord_webhook_url.label(class="form-label") }}
                     {{ form.discord_webhook_url(class="form-control", placeholder="https://discord.com/api/webhooks/...", disabled=not discord_in_plan) }}
+                    {% if discord_webhook_configured %}<div class="form-text">Webhook configured. Leave blank to keep it.</div>{% endif %}
+                    {{ form.discord_webhook_remove(class="form-check-input", disabled=not discord_in_plan) }}
+                    {{ form.discord_webhook_remove.label(class="form-check-label") }}
+                </div>
+                <div class="form-check mt-3">
+                    {{ form.discord_outbound_suspended(class="form-check-input", disabled=not discord_in_plan) }}
+                    {{ form.discord_outbound_suspended.label(class="form-check-label") }}
                 </div>
                 <div class="mb-3">
                     {{ form.discord_webhook_username.label(class="form-label") }}

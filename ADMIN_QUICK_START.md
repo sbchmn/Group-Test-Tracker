@@ -119,19 +119,19 @@ Automated analysis extracts reported laboratory values into an administrator rev
 5. Choose the active provider used for automatic upload runs.
 6. Keep automatic analysis disabled initially and run the provider's Connection Test. It sends minimal text, not a report.
    - If it fails, inspect Recent Provider Diagnostics on the same page for the sanitized HTTP status, provider code, parameter, and request ID.
-7. Deploy/start the separate worker process:
-`python -m flask --app app:create_app result-analysis-worker`
+7. Confirm the tenant's general worker is running:
+`python -m flask --app app:create_app run-worker`
 8. Upload a synthetic/sample report, use Analyze Uploaded File on its edit page, and review the extracted suggestions.
 9. Enable automatic analysis after the dry run behaves correctly.
 
 DigitalOcean/Procfile process type:
-- Procfile entry: `result-analysis-worker: python -m flask --app app:create_app result-analysis-worker --poll-seconds 5`
-- DigitalOcean Run Command: `python -m flask --app app:create_app result-analysis-worker --poll-seconds 5` (omit the `result-analysis-worker:` Procfile label)
+- Procfile entry: `worker: python -m flask --app app:create_app run-worker`
+- Managed topology 2 run command: `flask --app run.py run-worker`. Legacy topology 1 still uses the older commands. Do not start them alongside the general worker. See [scheduler ownership](README.md#scheduler-ownership).
 
-Discord bot worker:
+Discord service:
 
-- DigitalOcean Run Command: `python -m app.discord_bot`
-- Give the web and Discord worker components the same `DATABASE_URL` and bot configuration environment.
+- In topology 2 the general worker runs Discord when entitled; no separate Discord component is required.
+- Give the web and worker the same `DATABASE_URL`, `SECRET_KEY`, and managed integration settings.
 - After saving a new or changed command, open Admin Settings -> Bot Integrations and click **Synchronize Commands** in the Discord card. The running worker normally processes the request within five seconds and writes its status back to that page.
 - A configured Discord Guild ID produces fast guild-scoped registration and also publishes global commands for bot DMs. Leaving it blank registers commands globally only. Global command propagation can take longer than guild registration.
 - Custom-command text and configured images, GIFs, or MP4 loops are shared with Discord. Media is attached from private storage with an 8 MiB per-response limit; keep reply text configured when a textual fallback is desired.
@@ -249,9 +249,9 @@ Migrations fail:
 3. Verify DATABASE_URL and DB access.
 
 Result analysis remains queued or fails:
-1. Confirm the `result-analysis-worker` process is running.
+1. Check Admin Settings → Bot Integrations → Background processing for the last worker heartbeat and AI queue age.
 2. Confirm the run's selected provider is enabled and configured.
-3. Run `python -m flask --app app:create_app result-analysis-worker --once` for one safe status check.
+3. Use `python -m flask --app app:create_app run-worker --once` only to exercise one cycle against a disposable database. It can process and send real work against a configured tenant.
 4. Confirm the worker can read the private object-storage bucket.
 5. For linked sources, confirm the page is public and does not require login, cookies, or anti-bot interaction.
 6. Review Recent Provider Diagnostics under Admin Settings -> Result Analysis. The log excludes credentials/report content and automatically drops old entries at 128 KiB by default (1 MiB hard maximum).
@@ -297,3 +297,9 @@ python -m unittest
 6. Use webhook IP allowlists where possible and re-check after infrastructure changes.
 7. Keep unused analysis providers disabled and store provider keys in deployment secrets.
 8. Review every extracted value and its evidence before applying it.
+
+## B/S/T seller approvals in 5.0
+
+Open **B/S/T Vendors** to add or configure a selling topic. Save it as a draft, review the saved rules, and select **Confirm activation** when ready to enforce moderation. Use **Group seller approval** on the topic page to choose formal applications or direct administrator approval. That setting applies to every configured topic in the group.
+
+Choose a separate cooldown pool for each independent topic, or assign multiple topics to the same pool to share an allowance. Review the current and proposed policy and the affected locations before confirming a move. A move does not refund recent listings in the former pool. Use the vendor detail page to review migration history, suspend a seller, or invalidate a vouch with a reason. See the [B/S/T upgrade and operations guide](docs/bst-group-sellers.md).

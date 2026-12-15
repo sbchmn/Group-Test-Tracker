@@ -3,19 +3,20 @@
 import html
 import math
 from datetime import datetime, timedelta
-from hashlib import sha256
 
 from flask import current_app
 from sqlalchemy import select, update
 from sqlalchemy.orm import aliased
 
 from . import db
+from .discord_delivery import discord_queue_room, token_fingerprint, valid_snowflake, webhook_config, webhook_destination
 from .models import RootOutbox, TelegramDelivery, TelegramStatusDigestEvent
 from .notifications import (
-    _build_discord_message_payloads, _discord_api_post, _parse_telegram_channel_target,
-    _root_status_text, _telegram_api_post, root_plain_text,
+    _build_discord_message_payloads, _parse_telegram_channel_target,
+    _root_status_text, _telegram_api_post, discord_webhook_username, root_plain_text,
 )
 from .root_bridge import BRIDGE_STATUS_CHANNEL_KEY
+from .saas import subscription_access_allowed
 from .telegram_batching import batch_announcement, plain_html
 from .telegram_client import DeliveryOutcome, TelegramFailure
 from .telegram_limits import canonical_chat
@@ -35,8 +36,11 @@ def status_targets(config):
         result['telegram'] = f'{telegram_bot}:{telegram}'
     discord = _setting(config, 'discord_status_channel_id')
     discord_token = _setting(config, 'discord_bot_token')
-    if discord and discord_token:
-        result['discord'] = f'{sha256(discord_token.encode()).hexdigest()[:32]}:{discord}'
+    if subscription_access_allowed('discord_bot') and _setting(config, 'discord_outbound_suspended') != 'true':
+        if discord_token and valid_snowflake(discord):
+            result['discord'] = f'{token_fingerprint(discord_token)}:{discord}'
+        elif not discord_token and (webhook := webhook_config(config.get('discord_webhook_url'))):
+            result['disc_hook'] = f'{token_fingerprint(webhook)}:{webhook_destination(webhook)}'
     root = _setting(config, BRIDGE_STATUS_CHANNEL_KEY)
     if root:
         result['root'] = root
@@ -91,14 +95,20 @@ def add_broadcast(key, targets, lines, mentions, participant_line, buttons, crea
                         for button in buttons[i:min(i + 5, 25)]
                     ],
                 } for i in range(0, min(len(buttons), 25), 5)]
+        elif provider == 'disc_hook':
+            payloads = [{**part, 'username': discord_webhook_username()}
+                        for part in _build_discord_message_payloads(_root_status_text(body, buttons))]
         else:
             text = root_plain_text(_root_status_text(body, buttons))
             payloads = _build_discord_message_payloads(text)
+        error = None
+        if provider in {'discord', 'disc_hook'} and payloads and not discord_queue_room(len(payloads)):
+            payloads, error = [], 'queue_full'
         for part, payload in enumerate(payloads or [None]):
             db.session.add(TelegramDelivery(
                 event_key=key, provider=provider, part=part, destination=destination, payload=payload,
                 created_at=created_at, available_at=now, expires_at=created_at + _TTL,
-                state='pending' if payload else 'failed', error=None if payload else 'empty_broadcast',
+                state='pending' if payload else 'failed', error=None if payload else error or 'empty_broadcast',
                 finished_at=None if payload else now,
             ))
 
@@ -150,7 +160,7 @@ def process_next_delivery():
         earlier.part < TelegramDelivery.part, earlier.state.in_(_ACTIVE),
     ).exists()
     row = claim(TelegramDelivery, select(TelegramDelivery.id).where(
-        TelegramDelivery.provider.in_(('telegram', 'discord', 'root')),
+        TelegramDelivery.provider.in_(('telegram', 'root')),
         TelegramDelivery.state.in_(('pending', 'preparing')), TelegramDelivery.available_at <= now,
         TelegramDelivery.expires_at > now, ~blocked,
     ).order_by(TelegramDelivery.id), now)
@@ -172,18 +182,13 @@ def process_next_delivery():
         return True
     if not begin(TelegramDelivery, row.id, row.attempts, datetime.utcnow()):
         return True
-    if row.provider == 'telegram':
-        if str(row.payload.get('chat_id') or '').isdigit():
-            ok, info = _telegram_api_post('sendMessage', row.payload, personal=True,
-                                          require_private_interaction=True, settings=config)
-        else:
-            ok, info = _telegram_api_post('sendMessage', row.payload, settings=config)
+    if str(row.payload.get('chat_id') or '').isdigit():
+        ok, info = _telegram_api_post('sendMessage', row.payload, personal=True,
+                                      require_private_interaction=True, settings=config)
     else:
-        channel = row.destination.split(':', 1)[1]
-        ok, info = _discord_api_post(f'channels/{channel}/messages', row.payload,
-                                     queued_token=_setting(config, 'discord_bot_token'))
+        ok, info = _telegram_api_post('sendMessage', row.payload, settings=config)
     if ok:
-        message_id = info.get('result', info).get('message_id' if row.provider == 'telegram' else 'id')
+        message_id = info.get('result', info).get('message_id')
         finish(TelegramDelivery, row.id, row.attempts, 'delivered',
                message_id=str(message_id)[:40] if message_id is not None else None)
     else:

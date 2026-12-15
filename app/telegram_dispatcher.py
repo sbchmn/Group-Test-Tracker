@@ -14,7 +14,7 @@ from .telegram_client import TelegramFailure, _Runtime, _process_runtime
 
 @dataclass(frozen=True)
 class WebhookDispatch:
-    kind: Literal['message', 'edited', 'callback', 'membership']
+    kind: Literal['message', 'edited', 'callback', 'membership', 'group_member']
     event: Message | CallbackQuery | ChatMemberUpdated
     command: str = ''
     args: str = ''
@@ -55,6 +55,11 @@ async def _callback(event: CallbackQuery):
 @_router.my_chat_member()
 async def _membership(event: ChatMemberUpdated):
     return WebhookDispatch('membership', event)
+
+
+@_router.chat_member()
+async def _group_member(event: ChatMemberUpdated):
+    return WebhookDispatch('group_member', event)
 
 
 _dispatcher = Dispatcher(disable_fsm=True)

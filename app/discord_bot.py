@@ -4,16 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
+import math
 import os
 import re
+import time
+from collections import Counter
+from contextlib import AsyncExitStack
+from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import discord
+import regex
+from aiohttp import ClientError, ClientSession, ClientTimeout
 from discord import app_commands
 from discord.ext import commands
 from sqlalchemy.exc import IntegrityError
 
 from . import create_app, db
-from .saas import entitlement_enabled
+from .saas import subscription_access_allowed
 from .service_urls import public_url
 from .models import (
     DiscordCommandInvocation,
@@ -25,55 +34,69 @@ from .models import (
 )
 from .branding import brand_text, bot_credit
 from .bot_identity import claim_link_token
-from .links import safe_http_url
-from .notifications import append_notification_log, render_notification_template, send_discord_status_channel_message
+from .discord_delivery import INVALID_TOKEN_KEY, gateway_lease, poll_discord_delivery, retry_after, token_fingerprint, valid_snowflake, webhook_config
+from .discord_state import clear_destination_block, gateway_health, metric_totals, read_state, reserve_interaction, set_setting, write_state
+from .notifications import _get_config, append_notification_log, render_notification_template, send_discord_status_channel_message
 from .public_results_bot import public_result_tag_page, public_results_for_tag_page
 from .storage import StorageConfigurationError, StorageReadError, read_result_file
+from .telegram_queue import queue_guard
 
-APP = create_app()
-
-if not entitlement_enabled('discord_bot'):
-    raise RuntimeError('Discord bot is not enabled for this managed tenant.')
+APP = None
+_OWNING_APP = ContextVar('discord_owning_app', default=None)
 
 COMMAND_SYNC_REQUEST_KEY = 'discord_command_sync_request_id'
 COMMAND_SYNC_PROCESSED_KEY = 'discord_command_sync_processed_id'
 COMMAND_SYNC_STATUS_KEY = 'discord_command_sync_status'
+COMMAND_SYNC_STATE_KEY = 'discord_command_sync_state'
 COMMAND_SYNC_POLL_SECONDS = 5
+COMMAND_DEFINITION_REFRESH_SECONDS = 60
 DISCORD_COMMAND_MEDIA_MAX_BYTES = 8 * 1024 * 1024
 
 
 def _append_bot_log(message, debug=False):
     """Write through Flask-backed notification logging from bot lifecycle hooks."""
-    with APP.app_context():
+    with _owning_app().app_context():
         return append_notification_log(message, debug=debug)
 
 
 def _send_bot_status_message(body):
     """Send a configured status message from outside a Flask request context."""
-    with APP.app_context():
+    with _owning_app().app_context():
         return send_discord_status_channel_message(body)
 
 
 def _config_value(key, default=None):
-    with APP.app_context():
-        item = NotificationConfig.query.filter_by(key=key).first()
-        if item is None:
-            return default
-        return item.value
+    with _owning_app().app_context():
+        return _get_config(key, default)
 
 
-def _record_command_sync_result(request_id, status):
+def _record_command_sync_result(request_id, status, state, *, completed):
     """Persist the latest processed request so web and worker processes can coordinate."""
-    with APP.app_context():
-        values = {
-            COMMAND_SYNC_PROCESSED_KEY: request_id,
-            COMMAND_SYNC_STATUS_KEY: str(status or '')[:500],
-        }
-        for key, value in values.items():
-            item = NotificationConfig.query.filter_by(key=key).first() or NotificationConfig(key=key)
-            item.value = value
-            db.session.add(item)
+    with _owning_app().app_context():
+        queue_guard('discord-command-sync')
+        if completed and request_id:
+            set_setting(COMMAND_SYNC_PROCESSED_KEY, request_id)
+        if not request_id or request_id == _get_config(COMMAND_SYNC_REQUEST_KEY):
+            set_setting(COMMAND_SYNC_STATUS_KEY, str(status or '')[:500])
+        write_state(COMMAND_SYNC_STATE_KEY, state)
         db.session.commit()
+
+
+def _command_sync_inputs():
+    return (
+        str(_get_config('discord_guild_id') or '').strip(),
+        str(_get_config(COMMAND_SYNC_REQUEST_KEY) or '').strip(),
+        str(_get_config(COMMAND_SYNC_PROCESSED_KEY) or '').strip(),
+        read_state(COMMAND_SYNC_STATE_KEY),
+    )
+
+
+def _command_scope_owned(commands_found, current_names, owned_ids):
+    return all(
+        command.type == discord.AppCommandType.chat_input
+        and (command.name in current_names or str(command.id) in owned_ids)
+        for command in commands_found
+    )
 
 
 def _builtin_enabled(command_name):
@@ -130,7 +153,7 @@ def _build_help_text():
         "/status <test id> - check a test status",
         "/join <test id> - request to join a recruiting test",
     ]
-    with APP.app_context():
+    with _owning_app().app_context():
         custom_commands = TelegramCommandTemplate.query.filter_by(is_active=True).filter(TelegramCommandTemplate.command != '/publicresults').order_by(TelegramCommandTemplate.command.asc()).all()
         if custom_commands:
             base_lines.append("")
@@ -148,8 +171,12 @@ async def _run_db(fn, *args, **kwargs):
 
 
 def _run_db_sync(fn, *args, **kwargs):
-    with APP.app_context():
+    with _owning_app().app_context():
         return fn(*args, **kwargs)
+
+
+def _owning_app():
+    return _OWNING_APP.get() or APP
 
 
 def _linked_user_response(discord_user_id, builder, *args):
@@ -206,16 +233,15 @@ def _public_results_discord_page(tag_id=None, page=1):
     for result in results:
         lines.append(f'- {result.title} ({result.created_at.strftime("%Y-%m-%d")})')
     service_base_url = str(_config_value('service_base_url') or '').strip()
-    return '\n'.join(lines), ('results', tag.id, page, total_pages), [
+    items = [
         (result.title, _discord_public_result_url(result, service_base_url)) for result in results
     ]
+    if any(not url for _, url in items):
+        lines.append('Result links are unavailable. Ask an administrator to configure the public application URL.')
+    return '\n'.join(lines), ('results', tag.id, page, total_pages), items
 
 
 def _discord_public_result_url(result, service_base_url=''):
-    direct_url = safe_http_url(result.results_link)
-    if direct_url:
-        return direct_url
-
     return public_url('main.public_result_detail', config={'service_base_url': service_base_url},
                       result_id=result.id) or None
 
@@ -250,11 +276,61 @@ def _discord_public_results_access(user_id, channel_id, guild_id):
     return True, None
 
 
+def _is_expired_error(error):
+    return isinstance(error, discord.HTTPException) and error.code in {10015, 10062, 50027}
+
+
+def _interaction_metric(interaction, category):
+    if isinstance(interaction, discord.Interaction) and isinstance(interaction.client, DiscordBot):
+        samples = interaction.client.interaction_samples
+        samples[category] += 1
+        if category in {'ack', 'completion'}:
+            elapsed = (datetime.now(timezone.utc) - interaction.created_at).total_seconds()
+            samples[f'{category}_ms'] += max(0, round(elapsed * 1000))
+
+
+async def _interaction_operation(interaction, category, action, **kwargs):
+    try:
+        await action(**kwargs)
+    except discord.HTTPException as exc:
+        if not _is_expired_error(exc):
+            raise
+        _interaction_metric(interaction, 'interaction_expired')
+        return False
+    _interaction_metric(interaction, category)
+    return True
+
+
+async def _defer(interaction, **kwargs):
+    if not await _interaction_operation(interaction, 'ack', interaction.response.defer, **kwargs):
+        return False
+    if isinstance(interaction, discord.Interaction) and isinstance(interaction.client, DiscordBot):
+        if not interaction.client.has_gateway_lease() or not subscription_access_allowed('discord_bot'):
+            await _edit_response(interaction, content='Discord is restarting. Please run the command again shortly.')
+            return False
+    return True
+
+
+async def _edit_response(interaction, **kwargs):
+    return await _interaction_operation(interaction, 'completion', interaction.edit_original_response, **kwargs)
+
+
 class PublicResultsView(discord.ui.View):
-    def __init__(self, state, timeout=900):
+    def __init__(self, state, timeout=900, *, owner_id=None):
         super().__init__(timeout=timeout)
         self.state = state
+        self.owner_id = owner_id
         self._build_buttons()
+
+    async def interaction_check(self, interaction):
+        if self.owner_id is None or self.owner_id == interaction.user.id:
+            return True
+        await _interaction_operation(interaction, 'ack', interaction.response.send_message,
+                                     content='Reopen /publicresults to use your own menu.', ephemeral=True)
+        return False
+
+    async def on_error(self, interaction, error, item):
+        await _interaction_error_response(interaction, error, 'Discord could not update that menu. Run /publicresults again.')
 
     def _build_buttons(self):
         if self.state[0] == 'tags':
@@ -317,7 +393,8 @@ class PublicResultsView(discord.ui.View):
 
     def _render_callback(self, tag_id, page):
         async def callback(button_interaction):
-            await button_interaction.response.defer()
+            if not await _defer(button_interaction):
+                return
             try:
                 allowed, message = await _run_db(
                     _discord_public_results_access,
@@ -326,23 +403,23 @@ class PublicResultsView(discord.ui.View):
                     button_interaction.guild_id,
                 )
                 if not allowed:
-                    await button_interaction.edit_original_response(content=message, view=None)
+                    await _edit_response(button_interaction, content=message, view=None)
                     return
                 body, state, items = await _run_db(_public_results_discord_page, tag_id, page)
                 if state and state[0] in {'tags', 'results'}:
-                    next_view = PublicResultsView((*state, items))
+                    next_view = PublicResultsView((*state, items), owner_id=self.owner_id)
                 elif state:
-                    next_view = PublicResultsView(state)
+                    next_view = PublicResultsView(state, owner_id=self.owner_id)
                 else:
                     next_view = None
-                await button_interaction.edit_original_response(content=body, view=next_view)
+                await _edit_response(button_interaction, content=body, view=next_view)
             except Exception as exc:
                 _append_bot_log(
                     'discord: publicresults callback failed '
                     f'tag={tag_id or "tags"} page={page} error={type(exc).__name__}'
                 )
-                await button_interaction.edit_original_response(
-                    content='Discord could not load those Public Results. Please try again.',
+                await _interaction_error_response(
+                    button_interaction, exc, 'Discord could not load those Public Results. Please try again.',
                     view=self,
                 )
         return callback
@@ -358,8 +435,8 @@ class PublicResultsView(discord.ui.View):
 
     def _close_callback(self):
         async def callback(button_interaction):
-            await button_interaction.response.defer()
-            await button_interaction.delete_original_response()
+            if await _defer(button_interaction):
+                await _interaction_operation(button_interaction, 'completion', button_interaction.delete_original_response)
         return callback
 
 
@@ -487,7 +564,13 @@ def _request_join_test(user, test_id):
         approved=False,
     )
     db.session.add(participation)
-    db.session.commit()
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        if Participation.query.filter_by(group_test_id=test_id, user_id=user.id).first() is None:
+            raise
+        return test, "You already have a request for this test."
     return test, "Your request was submitted successfully."
 
 
@@ -508,20 +591,24 @@ def _check_custom_command_scope(template, interaction):
 
 def _check_custom_command_args(template, args_text):
     args_text = str(args_text or "").strip()
+    if len(args_text) > 2000:
+        return False, 'This command accepts at most 2000 characters.'
     policy = str(template.args_policy or 'any').strip().lower()
     if policy == 'none' and args_text:
         return False, 'This command does not accept arguments.'
     if policy == 'required' and not args_text:
         return False, 'This command requires arguments.'
     if policy == 'regex':
-        regex = str(template.args_regex or '').strip()
-        if not regex:
+        pattern = str(template.args_regex or '').strip()
+        if not pattern:
             return True, None
         try:
-            if not re.fullmatch(regex, args_text):
+            if not regex.fullmatch(pattern, args_text, timeout=0.025):
                 return False, template.args_help_text or 'The provided arguments do not match the required format.'
-        except re.error:
+        except regex.error:
             return False, 'This command has an invalid argument pattern.'
+        except TimeoutError:
+            return False, 'This command could not validate the supplied arguments. Contact an administrator.'
     return True, None
 
 
@@ -532,16 +619,19 @@ def _custom_command_rate_limited(template, channel_id):
         return False
 
     threshold = datetime.utcnow() - timedelta(seconds=int(window_seconds))
-    call_count = (
+    calls = (
         DiscordCommandInvocation.query
+        .with_entities(DiscordCommandInvocation.id)
         .filter(
             DiscordCommandInvocation.command_template_id == template.id,
             DiscordCommandInvocation.channel_id == str(channel_id),
             DiscordCommandInvocation.created_at >= threshold,
         )
-        .count()
+        .with_for_update()
+        .limit(int(max_calls))
+        .all()
     )
-    return call_count >= int(max_calls)
+    return len(calls) >= int(max_calls)
 
 
 def _record_custom_command_invocation(template, channel_id):
@@ -629,7 +719,9 @@ def _run_dynamic_command(template_id, discord_user_id, display_name, channel_id,
     if not args_ok:
         return args_message
 
-    if _custom_command_rate_limited(template, channel_id):
+    queue_guard(f'discord-command:{template.id}')
+    if _custom_command_rate_limited(template, channel_id) or not reserve_interaction(discord_user_id, channel_id, guild_id):
+        db.session.rollback()
         return template.rate_limit_message or 'This command is temporarily rate limited.'
 
     reply_text = _render_custom_command_reply(template, command_interaction, args_text)
@@ -655,31 +747,37 @@ def _run_dynamic_command(template_id, discord_user_id, display_name, channel_id,
     }
 
 
+async def _interaction_error_response(interaction, error, message, **kwargs):
+    original = getattr(error, 'original', error)
+    if _is_expired_error(original):
+        _interaction_metric(interaction, 'interaction_expired')
+        return
+    try:
+        if interaction.response.is_done():
+            await _edit_response(interaction, content=message, **kwargs)
+        else:
+            await _interaction_operation(interaction, 'ack', interaction.response.send_message,
+                                         content=message, ephemeral=True)
+    except (discord.HTTPException, discord.RateLimited, TimeoutError, ClientError, OSError) as exc:
+        _append_bot_log(f'discord: interaction error response failed: {type(exc).__name__}')
+
+
 class DiscordBot(commands.Bot):
+    credential_identity = ''
+    has_gateway_lease = staticmethod(lambda: True)
+
     async def on_app_command_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError):
         _append_bot_log(f"discord: application command failed: {type(error).__name__}")
-        message = "Discord could not complete that command. Please try again shortly."
-        if interaction.response.is_done():
-            await interaction.edit_original_response(content=message)
-        else:
-            await interaction.response.send_message(message, ephemeral=True)
+        await _interaction_error_response(interaction, error, 'Discord could not complete that command. Please try again shortly.')
 
     async def setup_hook(self):
+        self.interaction_samples = Counter()
+        self.tree.on_error = self.on_app_command_error
         self._dynamic_command_names = set()
         self._register_static_commands()
-        self._register_dynamic_commands()
-        synced_commands, sync_scope = await self._sync_commands()
-        _append_bot_log(
-            f"discord: synchronized {len(synced_commands)} command(s) to {sync_scope}"
-        )
-
-        request_id = str(_config_value(COMMAND_SYNC_REQUEST_KEY) or '').strip()
-        self._last_command_sync_request_id = request_id
-        if request_id:
-            _record_command_sync_result(
-                request_id,
-                self._command_sync_status(len(synced_commands), sync_scope),
-            )
+        self._register_dynamic_commands(await _run_db(_command_definitions))
+        self._next_definition_refresh = 0
+        self._sync_observed_request = None
         self._command_sync_watcher_task = asyncio.create_task(
             self._watch_command_sync_requests(),
             name='discord-command-sync-watcher',
@@ -688,105 +786,112 @@ class DiscordBot(commands.Bot):
     def _register_static_commands(self):
         @self.tree.command(name="help", description="Show available commands")
         async def help_command(interaction: discord.Interaction):
-            await interaction.response.defer(ephemeral=True)
+            if not await _defer(interaction, ephemeral=True):
+                return
             text = await _run_db(_build_help_text)
-            await interaction.edit_original_response(content=text)
+            await _edit_response(interaction, content=text)
 
         @self.tree.command(name="start", description="Link this Discord account with your website account")
         @app_commands.describe(token="Link token from your profile page")
         async def start_command(interaction: discord.Interaction, token: str | None = None):
             token_value = str(token or "").strip()
+            if not await _defer(interaction, ephemeral=True):
+                return
             if not token_value:
-                await interaction.response.send_message(
-                    brand_text("Open your Group Test Manager profile, generate a Discord link token, then run /start <token>."),
-                    ephemeral=True,
-                )
+                text = await _run_db(brand_text, "Open your Group Test Manager profile, generate a Discord link token, then run /start <token>.")
+                await _edit_response(interaction, content=text)
                 return
 
-            await interaction.response.defer(ephemeral=True)
             text = await _run_db(
                 _link_discord_account,
                 token_value,
                 interaction.user.id,
                 str(interaction.user.name),
             )
-            await interaction.edit_original_response(content=text)
+            if self.application_id and interaction.guild_id is None:
+                await _run_db(_recover_private_destination, interaction.user.id, self.credential_identity)
+            await _edit_response(interaction, content=text)
 
         @self.tree.command(name="tests", description="List visible tests")
         async def tests_command(interaction: discord.Interaction):
-            if not await _run_db(_builtin_enabled, 'tests'):
-                await interaction.response.send_message('This command is currently disabled.', ephemeral=True)
+            if not await _defer(interaction, ephemeral=True):
                 return
-            await interaction.response.defer(ephemeral=True)
+            if not await _run_db(_builtin_enabled, 'tests'):
+                await _edit_response(interaction, content='This command is currently disabled.')
+                return
             text = await _run_db(
                 _linked_user_response,
                 interaction.user.id,
                 _build_tests_text,
             )
-            await interaction.edit_original_response(content=text)
+            await _edit_response(interaction, content=text)
 
         @self.tree.command(name="mytests", description="List your participation requests")
         async def mytests_command(interaction: discord.Interaction):
-            if not await _run_db(_builtin_enabled, 'mytests'):
-                await interaction.response.send_message('This command is currently disabled.', ephemeral=True)
+            if not await _defer(interaction, ephemeral=True):
                 return
-            await interaction.response.defer(ephemeral=True)
+            if not await _run_db(_builtin_enabled, 'mytests'):
+                await _edit_response(interaction, content='This command is currently disabled.')
+                return
             text = await _run_db(
                 _linked_user_response,
                 interaction.user.id,
                 _build_mytests_text,
             )
-            await interaction.edit_original_response(content=text)
+            await _edit_response(interaction, content=text)
 
         @self.tree.command(name="status", description="Check a test status")
         @app_commands.describe(test_id="Test ID")
         async def status_command(interaction: discord.Interaction, test_id: int):
-            if not await _run_db(_builtin_enabled, 'status'):
-                await interaction.response.send_message('This command is currently disabled.', ephemeral=True)
+            if not await _defer(interaction, ephemeral=True):
                 return
-            await interaction.response.defer(ephemeral=True)
+            if not await _run_db(_builtin_enabled, 'status'):
+                await _edit_response(interaction, content='This command is currently disabled.')
+                return
             text = await _run_db(
                 _linked_user_response,
                 interaction.user.id,
                 _build_status_response,
                 test_id,
             )
-            await interaction.edit_original_response(content=text)
+            await _edit_response(interaction, content=text)
 
         @self.tree.command(name="join", description="Request to join a recruiting test")
         @app_commands.describe(test_id="Test ID")
         async def join_command(interaction: discord.Interaction, test_id: int):
-            if not await _run_db(_builtin_enabled, 'join'):
-                await interaction.response.send_message('This command is currently disabled.', ephemeral=True)
+            if not await _defer(interaction, ephemeral=True):
                 return
-            await interaction.response.defer(ephemeral=True)
+            if not await _run_db(_builtin_enabled, 'join'):
+                await _edit_response(interaction, content='This command is currently disabled.')
+                return
             text = await _run_db(
                 _linked_user_response,
                 interaction.user.id,
                 _build_join_response,
                 test_id,
             )
-            await interaction.edit_original_response(content=text)
+            await _edit_response(interaction, content=text)
 
-        @self.tree.command(name="publicresults", description="Browse public result tags and COA links")
+        @self.tree.command(name="publicresults", description="Browse public result tags and result pages")
         async def publicresults_command(interaction: discord.Interaction):
-            await interaction.response.defer(ephemeral=True)
+            if not await _defer(interaction, ephemeral=True):
+                return
             text, view_state = await _run_db(
                 _run_discord_public_results,
                 interaction.user.id,
                 interaction.channel_id,
                 interaction.guild_id,
             )
-            view = PublicResultsView(view_state) if view_state else None
-            await interaction.edit_original_response(content=text, view=view)
+            view = PublicResultsView(view_state, owner_id=interaction.user.id) if view_state else None
+            await _edit_response(interaction, content=text, view=view)
 
-    def _register_dynamic_commands(self):
+    def _register_dynamic_commands(self, templates=None):
         for command_name in getattr(self, '_dynamic_command_names', set()):
             self.tree.remove_command(command_name)
         self._dynamic_command_names = set()
 
-        with APP.app_context():
-            templates = TelegramCommandTemplate.query.filter_by(is_active=True).order_by(TelegramCommandTemplate.command.asc()).all()
+        if templates is None:
+            templates = _run_db_sync(_command_definitions)
 
         reserved_names = {"help", "start", "tests", "mytests", "status", "join", "publicresults"}
 
@@ -798,7 +903,8 @@ class DiscordBot(commands.Bot):
 
             def _make_dynamic_command(template):
                 async def dynamic_command(interaction: discord.Interaction, args: str | None = None):
-                    await interaction.response.defer(ephemeral=True)
+                    if not await _defer(interaction, ephemeral=True):
+                        return
                     response = await _run_db(
                         _run_dynamic_command,
                         template.id,
@@ -808,7 +914,14 @@ class DiscordBot(commands.Bot):
                         interaction.guild_id,
                         str(args or "").strip(),
                     )
-                    await _edit_discord_command_response(interaction, response)
+                    try:
+                        await _edit_discord_command_response(interaction, response)
+                    except discord.HTTPException as exc:
+                        if not _is_expired_error(exc):
+                            raise
+                        _interaction_metric(interaction, 'interaction_expired')
+                    else:
+                        _interaction_metric(interaction, 'completion')
 
                 return dynamic_command
 
@@ -822,19 +935,18 @@ class DiscordBot(commands.Bot):
             )
             self._dynamic_command_names.add(command_name)
 
-    async def _sync_commands(self):
-        guild_id = str(_config_value('discord_guild_id') or '').strip()
+    async def _sync_commands(self, guild_id):
         if guild_id:
             guild = discord.Object(id=int(guild_id))
             self.tree.clear_commands(guild=guild)
             self.tree.copy_global_to(guild=guild)
             guild_commands = await self.tree.sync(guild=guild)
+            if not self.has_gateway_lease():
+                raise TimeoutError('Discord gateway lease ended during synchronization')
             global_commands = await self.tree.sync()
-            return (
-                guild_commands,
-                f'guild {guild_id} and {len(global_commands)} global command(s)',
-            )
-        return await self.tree.sync(), 'global scope'
+            return guild_commands, f'guild {guild_id} and {len(global_commands)} global command(s)', global_commands
+        global_commands = await self.tree.sync()
+        return global_commands, 'global scope', global_commands
 
     @staticmethod
     def _command_sync_status(command_count, sync_scope):
@@ -845,7 +957,8 @@ class DiscordBot(commands.Bot):
         await self.wait_until_ready()
         while not self.is_closed():
             try:
-                await self._process_pending_command_sync()
+                if self.is_ready() and self.has_gateway_lease():
+                    await self._process_pending_command_sync()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -855,29 +968,74 @@ class DiscordBot(commands.Bot):
             await asyncio.sleep(COMMAND_SYNC_POLL_SECONDS)
 
     async def _process_pending_command_sync(self):
-        request_id = str(
-            await _run_db(_config_value, COMMAND_SYNC_REQUEST_KEY, '') or ''
-        ).strip()
-        if not request_id or request_id == self._last_command_sync_request_id:
+        guild, request, processed, state = await _run_db(_command_sync_inputs)
+        now = time.monotonic()
+        if request != self._sync_observed_request or now >= self._next_definition_refresh:
+            self._register_dynamic_commands(await _run_db(_command_definitions))
+            self._sync_observed_request = request
+            self._next_definition_refresh = now + COMMAND_DEFINITION_REFRESH_SECONDS
+        app_id = str(self.application_id)
+        serialized = sorted((cmd.to_dict(self.tree) for cmd in self.tree.get_commands()), key=lambda item: item['name'])
+        signature = token_fingerprint(json.dumps([app_id, guild, serialized], sort_keys=True))
+        pending = request if request != processed else ''
+        if state.get('successful') == signature and not pending:
             return False
+        if state.get('rate_limit_application') == app_id and time.time() < state.get('rate_limit_until', 0):
+            return False
+        job = f'{signature}:{pending}'
+        if state.get('job') == job and time.time() < state.get('retry_at', 0):
+            return False
+        attempts = state.get('attempts', 0) + 1 if state.get('job') == job else 1
+        state.update(job=job, attempts=attempts)
 
-        # Mark first so a failed request does not create an unbounded retry loop.
-        self._last_command_sync_request_id = request_id
         try:
-            self._register_dynamic_commands()
-            synced_commands, sync_scope = await self._sync_commands()
+            if guild and not valid_snowflake(guild):
+                raise ValueError('invalid scope')
+            current_names = {item['name'] for item in serialized}
+            managed = state.get('application') == app_id
+            scopes = [None, discord.Object(id=int(guild))] if guild else [None]
+            for scope in scopes:
+                existing = await self.tree.fetch_commands(guild=scope)
+                owned_ids = state.get('global_command_ids', []) if managed and scope is None else (
+                    state.get('guild_command_ids', []) if managed and guild == state.get('guild') else [])
+                if not _command_scope_owned(existing, current_names, set(owned_ids)):
+                    raise ValueError('scope contains unmanaged commands')
+            if not self.has_gateway_lease():
+                return False
+            synced_commands, sync_scope, global_commands = await self._sync_commands(guild)
+            old_guild = state.get('guild') if state.get('application') == app_id else ''
             status = self._command_sync_status(len(synced_commands), sync_scope)
-            _append_bot_log(f'discord: {status.lower()}')
-        except Exception as exc:
-            status = (
-                'Command synchronization failed at '
-                f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')} "
-                f'({type(exc).__name__}). Check the Discord worker log.'
-            )
-            _append_bot_log(
-                f'discord: requested command synchronization failed: {type(exc).__name__}'
-            )
-        await _run_db(_record_command_sync_result, request_id, status)
+            if old_guild and old_guild != guild and state.get('guild_command_ids'):
+                try:
+                    old_commands = await self.tree.fetch_commands(guild=discord.Object(id=int(old_guild)))
+                    for command in old_commands:
+                        if str(command.id) in state['guild_command_ids'] and self.has_gateway_lease():
+                            await command.delete()
+                except (discord.HTTPException, discord.RateLimited, TimeoutError, ClientError, OSError):
+                    status += ' Old guild cleanup unavailable; review the former scope manually.'
+            state = {
+                'successful': signature, 'application': app_id, 'guild': guild,
+                'last_success': int(time.time()),
+                'global_command_ids': [str(cmd.id) for cmd in global_commands if cmd.name in current_names],
+                'guild_command_ids': [str(cmd.id) for cmd in synced_commands] if guild else [],
+            }
+        except (discord.HTTPException, discord.RateLimited, TimeoutError, ClientError, OSError, ValueError) as exc:
+            if not self.has_gateway_lease():
+                return False
+            category = 'invalid_or_unmanaged_scope' if isinstance(exc, ValueError) else type(exc).__name__
+            retry = isinstance(exc, (discord.RateLimited, TimeoutError, ClientError, OSError)) or (
+                isinstance(exc, discord.HTTPException) and (exc.status == 429 or exc.status >= 500))
+            delay = min(300, 5 * 2 ** min(attempts, 6))
+            if isinstance(exc, discord.RateLimited) or (isinstance(exc, discord.HTTPException) and exc.status == 429):
+                delay = max(delay, retry_after(exc))
+                state.update(rate_limit_application=app_id, rate_limit_until=time.time() + delay)
+            state.update(failure=category, retry_at=time.time() + delay if retry and attempts < 6 else 253402300799)
+            status = f'Command synchronization failed ({category}). ' + (
+                'Retry scheduled.' if retry and attempts < 6 else 'Review permissions and scope, then request synchronization.')
+            await _run_db(_record_command_sync_result, pending, status, state, completed=False)
+        else:
+            if self.has_gateway_lease():
+                await _run_db(_record_command_sync_result, pending, status, state, completed=True)
         return True
 
     async def close(self):
@@ -890,31 +1048,142 @@ class DiscordBot(commands.Bot):
                 pass
         await super().close()
 
+    async def on_guild_channel_update(self, before, after):
+        await self._recover_channel(after)
 
-async def _run_bot():
-    token = str(_config_value('discord_bot_token') or '').strip()
-    if not token:
-        _append_bot_log('discord: bot token missing, bot process exiting')
-        return
+    async def on_thread_update(self, before, after):
+        await self._recover_channel(after)
 
-    intents = discord.Intents.default()
-    bot = DiscordBot(command_prefix=commands.when_mentioned_or('/'), intents=intents)
-
-    @bot.event
-    async def on_ready():
-        _append_bot_log(f'discord: bot ready as {bot.user}')
+    async def on_guild_role_update(self, before, after):
         try:
-            channel_id = str(_config_value('discord_status_channel_id') or '').strip()
-            if channel_id:
-                _send_bot_status_message('Discord bot connected and ready.')
-        except Exception:
-            pass
+            target = int(await _run_db(_config_value, 'discord_status_channel_id') or 0)
+        except ValueError:
+            return
+        channel = after.guild.get_channel(target)
+        if channel is not None:
+            await self._recover_channel(channel)
 
-    await bot.start(token)
+    async def _recover_channel(self, channel):
+        if not self.has_gateway_lease() or channel.guild.me is None:
+            return
+        target = await _run_db(_config_value, 'discord_status_channel_id')
+        permissions = channel.permissions_for(channel.guild.me)
+        can_send = permissions.send_messages_in_threads if isinstance(channel, discord.Thread) else permissions.send_messages
+        if str(target or '').strip() == str(channel.id) and permissions.view_channel and can_send:
+            await _run_db(clear_destination_block, self.credential_identity, channel.id, 'channel')
 
 
-def main():
-    asyncio.run(_run_bot())
+def _command_definitions():
+    return TelegramCommandTemplate.query.filter_by(is_active=True).order_by(TelegramCommandTemplate.command.asc()).all()
+
+def _recover_private_destination(user_id, identity):
+    user = _get_user_by_discord_id(user_id)
+    if user is not None and user.is_active:
+        clear_destination_block(identity, user_id, 'dm')
+
+
+async def _run_bot(token, stopped, webhook_url=''):
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=2, thread_name_prefix='discord-db'))
+    intents = discord.Intents.none()
+    intents.guilds = True
+    lease = await _run_db(gateway_lease)
+    if lease is None:
+        return
+    identity = token_fingerprint(token or webhook_url)
+    try:
+        await _run_db(gateway_health, identity, 'connecting' if token else 'webhook only')
+        async with AsyncExitStack() as stack:
+            bot = None
+            webhook = None
+            if token:
+                bot = await stack.enter_async_context(DiscordBot(
+                    command_prefix=commands.when_mentioned_or('/'), intents=intents,
+                    allowed_mentions=discord.AllowedMentions.none(), max_ratelimit_timeout=30,
+                ))
+                bot.credential_identity = identity
+                bot.has_gateway_lease = lambda: not stopped.is_set() and time.time() < lease
+            if webhook_url:
+                session = await stack.enter_async_context(ClientSession(timeout=ClientTimeout(total=30)))
+                webhook = discord.Webhook.from_url(webhook_url, session=session)
+
+            async def deliver():
+                if bot:
+                    await bot.wait_until_ready()
+                await poll_discord_delivery(bot, token, _run_db, webhook_url=webhook_url,
+                                            webhook=webhook, lease=lambda: lease, stopped=stopped)
+
+            tasks = [asyncio.create_task(deliver())]
+            if bot:
+                tasks.append(asyncio.create_task(bot.start(token)))
+            try:
+                loop = asyncio.get_running_loop()
+                next_check = loop.time()
+                connected = False
+                while not stopped.is_set():
+                    done, _ = await asyncio.wait(tasks, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+                    if done:
+                        for task in done:
+                            await task
+                        break
+                    if loop.time() >= next_check:
+                        if (token, webhook_url) != await asyncio.wait_for(_run_db(_gateway_config), timeout=5):
+                            break
+                        renewed = await asyncio.wait_for(_run_db(gateway_lease, lease), timeout=5)
+                        if renewed is None:
+                            _owning_app().logger.warning('Discord gateway ownership expired')
+                            break
+                        lease = renewed
+                        ready = bot is not None and bot.is_ready()
+                        connected = connected or ready
+                        status = 'connected' if ready else 'reconnecting' if connected else 'connecting' if bot else 'webhook only'
+                        latency = round(bot.latency * 1000) if ready and math.isfinite(bot.latency) else None
+                        await asyncio.wait_for(_run_db(gateway_health, identity, status, latency=latency), timeout=5)
+                        if bot and getattr(bot, 'interaction_samples', None):
+                            samples = bot.interaction_samples
+                            bot.interaction_samples = Counter()
+                            await asyncio.wait_for(_run_db(metric_totals, samples), timeout=5)
+                        next_check = loop.time() + 5
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        if time.time() < lease:
+            await _run_db(gateway_health, identity, 'shutting down')
+            await _run_db(gateway_lease, lease, release=True)
+
+
+def _gateway_config():
+    if not subscription_access_allowed('discord_bot'):
+        return '', ''
+    token = str(_get_config('discord_bot_token') or '').strip()
+    if token and _get_config(INVALID_TOKEN_KEY) == token_fingerprint(token):
+        token = ''
+    return token, webhook_config(_get_config('discord_webhook_url'))
+
+
+def run_gateway(app, stopped):
+    owner = _OWNING_APP.set(app)
+    try:
+        token, webhook_url = _run_db_sync(_gateway_config)
+        if not token and not webhook_url:
+            return
+        try:
+            asyncio.run(_run_bot(token, stopped, webhook_url))
+        except discord.LoginFailure:
+            with app.app_context():
+                queue_guard('discord-state')
+                set_setting(INVALID_TOKEN_KEY, token_fingerprint(token))
+                db.session.commit()
+            app.logger.error('Discord gateway disabled: invalid credentials; configure a corrected bot token')
+    finally:
+        _OWNING_APP.reset(owner)
+
+
+def main(app=None):
+    from threading import Event
+
+    run_gateway(app if app is not None else create_app(), Event())
 
 
 if __name__ == '__main__':

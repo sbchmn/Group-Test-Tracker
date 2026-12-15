@@ -1,0 +1,28 @@
+{% extends 'base.html' %}
+{% block title %}Seller profile{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
+  <h3 class="text-break">{{ profile.name }}</h3>
+  <a class="btn btn-outline-secondary" href="{{ url_for('bst.marketplace', code=topic.code) }}">Marketplace</a>
+</div>
+<p>Approved seller{% if profile.approved_at %} since {{ profile.approved_at.strftime('%Y-%m-%d') }}{% endif %}
+   {% if profile.username %} · @{{ profile.username }}{% endif %}</p>
+{% if profile.description %}<p class="text-break" style="white-space: pre-line;">{{ profile.description }}</p>{% endif %}
+<h4>Reputation</h4>
+<p>{{ profile.emoji }} {{ profile.level }} · {{ profile.count }} active vouches</p>
+{% if profile.next_level %}<p>Next level: {{ profile.next_level[0] }} ({{ profile.next_level[1] }} more vouches)</p>{% endif %}
+{% if profile.rank_benefit %}<p>Rank benefit here: {{ profile.rank_benefit[0] }} listings per {{ profile.rank_benefit[1] }} minutes.</p>{% endif %}
+{% if profile.strikes is not none %}
+<p>{{ profile.strikes }} active strikes</p>
+{% if profile.summaries %}<ul>{% for summary in profile.summaries %}<li>{{ summary }}</li>{% endfor %}</ul>{% endif %}
+{% endif %}
+<h4>Eligible selling locations</h4>
+{% if profile.locations %}<ul>{% for name in profile.locations %}<li class="text-break">{{ name }}</li>{% endfor %}</ul>
+{% else %}<p>None currently eligible.</p>{% endif %}
+{% if not profile.is_own %}
+<div class="d-flex flex-wrap gap-2">
+  {% if vouch_url %}<a class="btn btn-outline-primary" href="{{ vouch_url }}">Vouch or withdraw in Telegram</a>{% endif %}
+  {% if report_url %}<a class="btn btn-outline-secondary" href="{{ report_url }}">Report privately in Telegram</a>{% endif %}
+</div>
+{% endif %}
+{% endblock %}

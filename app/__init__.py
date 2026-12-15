@@ -297,6 +297,33 @@ def create_app(config_overrides=None):
             db.create_all()
             click.echo("Development tables created/verified.")
 
+    @app.cli.command('preview-bst-migration')
+    def preview_bst_migration():
+        """List legacy B/S/T seller records that would merge or need review."""
+        from pathlib import Path
+        from alembic.config import Config
+        from alembic.script import ScriptDirectory
+        from sqlalchemy import inspect
+
+        config = Config()
+        config.set_main_option('script_location', str(Path(__file__).resolve().parents[1] / 'migrations'))
+        migration = ScriptDirectory.from_config(config).get_revision('8bc2d49e1f30')
+        with db.engine.connect() as connection:
+            inspector = inspect(connection)
+            if inspector.has_table('bst_groups'):
+                click.echo('This database already uses group-wide B/S/T seller records.')
+                return
+            if not inspector.has_table('bst_vendors'):
+                click.echo('This database has no legacy B/S/T sellers.')
+                return
+            merged = conflicts = 0
+            for ids, conflict in migration.module.preview(connection):
+                merged += 1
+                conflicts += int(conflict)
+                status = 'review' if conflict else 'merge'
+                click.echo(f'{status}: legacy seller records {", ".join(map(str, ids))}')
+            click.echo(f'{merged} duplicate identities and {conflicts} conflicts.')
+
     @app.cli.command('send-user-digests')
     def send_user_digests():
         """Send due hourly/daily digest emails for users who opted in via profile settings."""
@@ -305,6 +332,15 @@ def create_app(config_overrides=None):
         with app.app_context():
             result = send_due_user_digests()
             click.echo(f"Digest delivery complete: users={result.get('users', 0)} events={result.get('events', 0)}")
+
+    @app.cli.command('run-worker')
+    @click.option('--once', is_flag=True, help='Run one polling cycle without connecting a Discord gateway.')
+    @click.option('--poll-seconds', type=click.IntRange(1, 60), default=5, show_default=True)
+    def general_worker(once, poll_seconds):
+        """Run the tenant's supervised background services."""
+        from .worker import run_worker
+
+        run_worker(app, once=once, poll_seconds=poll_seconds)
 
     @app.cli.command('result-analysis-worker')
     @click.option('--once', is_flag=True, help='Poll each Telegram queue and process at most one analysis run, then exit.')
@@ -381,7 +417,7 @@ def create_app(config_overrides=None):
         report_instance_event('status', {
             **instance_status_payload(component='discord-bot-worker', ready=True),
         })
-        discord_bot.main()
+        discord_bot.main(app)
 
     # === Shell context for easy debugging ===
     @app.shell_context_processor

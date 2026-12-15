@@ -1,0 +1,18 @@
+{% extends 'base.html' %}
+{% block title %}B/S/T Integration Health{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-start gap-3 mb-3">
+  <h3>Integration health · {{ topic.name }}</h3>
+  <a class="btn btn-outline-secondary" href="{{ url_for('bst.topic_settings', topic_id=topic.id) }}">Location settings</a>
+</div>
+<p>{{ verification }}</p>
+<dl class="row">
+  {% for label, count in counters.items() %}
+  <dt class="col-sm-8">{{ label }}</dt><dd class="col-sm-4">{{ count }}</dd>
+  {% endfor %}
+</dl>
+<form method="POST">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <button class="btn btn-primary">Retry up to 25 failed deletions</button>
+</form>
+{% endblock %}

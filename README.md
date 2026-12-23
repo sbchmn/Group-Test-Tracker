@@ -555,6 +555,33 @@ existing covers as certificates without copying stored files. Back up the
 database and report objects before a downgrade: older versions can read only
 the cover and do not retain the additional certificate records.
 
+### Tag pages and public result conversations
+
+Open a public result's tag in My Results or on its detail page to see every published
+result and its certificates, newest first. Admin → Tags → Copy results link copies
+the same page URL. These links use the existing Public Results access setting.
+
+Run `flask --app app db upgrade` and restart the app, worker and Discord bot.
+In Admin → Settings → Built-in Bot Commands, enable public result conversations
+and configure the public results chat and topic restrictions. Conversations start
+disabled. Configure the public service URL and the active Result Analysis provider
+and key. A blank conversation model uses that provider's configured model. The
+provider parses the question. The app retrieves and quotes published values locally.
+Public replies can include findings even when opening a page requires login.
+Private mode uses Telegram ephemeral group responses and Discord direct messages.
+
+- Telegram needs the configured bot username and delivery of group messages. Grant
+  admin access or disable group privacy in BotFather and re-add the bot if needed.
+- Discord needs View Channel and Send Messages, plus Send Messages in Threads where
+  applicable. Direct mentions work with the message events enabled by the bot.
+  To receive follow-ups with the reply ping turned off, enable Message Content Intent
+  in the Discord developer portal and set `DISCORD_MESSAGE_CONTENT=true` before restarting.
+- Ask `@BotName what were the results for Shed GB#3 Tirz 30?` or compare batches.
+  Select a suggested batch when prompted. Reply to an answer within 15 minutes to
+  continue. Separate M/P and Endo records for the same item appear together.
+  Configure additional aliases one per line, e.g. `tz = tirzepatide`. Defaults allow
+  five questions per user per minute and 500 total per UTC day.
+
 ### Configure and Review Automated Result Analysis
 
 Result analysis extracts what a laboratory report states; it does not make medical or safety judgments. Nothing is written into published result fields until an administrator reviews and applies it.

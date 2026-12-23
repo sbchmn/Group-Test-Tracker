@@ -129,6 +129,13 @@ class SchemaMigrationTests(unittest.TestCase):
         self.assertIn("merged_into_id", migration_text)
         self.assertIn("hidden_from_bots", migration_text)
 
+    def test_upgrade_preserves_application_logging(self):
+        migration_dir = Path(__file__).resolve().parent.parent / 'migrations'
+        with self.app.app_context(), self.assertLogs(self.app.logger, level='WARNING') as logs:
+            upgrade(directory=str(migration_dir))
+            self.app.logger.warning('application warning after migration')
+        self.assertIn('application warning after migration', logs.output[-1])
+
     def test_alembic_upgrade_adds_tag_retirement_fields(self):
         migration_dir = Path(__file__).resolve().parent.parent / 'migrations'
         with self.app.app_context():

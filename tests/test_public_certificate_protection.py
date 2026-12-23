@@ -229,6 +229,36 @@ def test_admin_validation_keeps_existing_turnstile_settings(certificate_site):
     assert 'Configure shared rate limiting before enabling' in unavailable.get_data(as_text=True)
 
 
+def test_tag_page_respects_certificate_grants_and_original_access(certificate_site):
+    from app.models import Tag
+
+    app, _, (result_id, _, file_id), _, storage = certificate_site
+    with app.app_context():
+        tag = Tag(name='Shed GB#3', normalized_name='shed gb#3')
+        result = db.session.get(PublicResult, result_id)
+        result.tags.append(tag)
+        db.session.commit()
+        url = f'/public-results/tag/{tag.id}'
+
+    client = app.test_client()
+    page = client.get(url)
+    assert page.status_code == 200
+    assert page.headers['Cache-Control'] == 'private, no-store'
+    assert 'Cookie' in page.vary
+    assert 'Preview certificate' not in page.text and '<iframe' not in page.text
+    assert 'Download original' not in page.text
+    assert not storage.called
+    _grant(client, f'/result-attachments/{file_id}')
+    granted = client.get(url).text
+    assert 'Preview certificate' in granted
+    assert f'<iframe src="/result-image/public/{result_id}"' in granted
+    assert 'Download original' not in granted
+    _login(client, 'admin')
+    admin = client.get(url).text
+    assert 'Preview certificate' not in admin
+    assert admin.count('Download original') == 2
+
+
 def test_certificate_grants_expire_and_are_revoked_on_identity_change(certificate_site):
     app, _, (result, _, file_id), _, storage = certificate_site
     cover = f'/result-image/public/{result}'

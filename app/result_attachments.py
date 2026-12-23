@@ -28,18 +28,38 @@ def active_attachments(target, *, lock=False):
 
 def certificate_report_context(target):
     files = active_attachments(target)
+    return {'certificate_files': files, 'certificate_findings': _reviewed_findings(files)}
+
+
+def public_certificate_contexts(results):
+    files = (ResultAttachment.query.filter(
+        ResultAttachment.public_result_id.in_([row.id for row in results]),
+        ResultAttachment.group_test_id.is_(None), ResultAttachment.removed_at.is_(None),
+    ).order_by(ResultAttachment.position, ResultAttachment.id).all())
+    findings = _reviewed_findings(files)
+    contexts = {row.id: {'certificate_files': [], 'certificate_findings': {}} for row in results}
+    for file in files:
+        context = contexts[file.public_result_id]
+        context['certificate_files'].append(file)
+        context['certificate_findings'][file.id] = findings.get(file.id, {})
+    return contexts
+
+
+def _reviewed_findings(files):
     findings = {}
     if files:
         rows = db.session.execute(db.select(ResultAnalysisRun.attachment_id, ResultAnalysisFinding)
-                                  .join(ResultAnalysisRun.findings).where(
+                                  .join(ResultAnalysisRun.findings).join(ResultAnalysisRun.attachment).where(
             ResultAnalysisRun.attachment_id.in_([item.id for item in files]),
+            db.or_(ResultAnalysisRun.public_result_id == ResultAttachment.public_result_id,
+                   ResultAnalysisRun.group_test_id == ResultAttachment.group_test_id),
             ResultAnalysisRun.status == 'applied', ResultAnalysisFinding.review_decision == 'accepted',
             ResultAnalysisFinding.reviewed_value.isnot(None),
         ).order_by(ResultAnalysisRun.id.desc(), ResultAnalysisFinding.id))
         for attachment_id, finding in rows:
             label = finding.canonical_type or finding.source_label
             findings.setdefault(attachment_id, {}).setdefault(label, finding.reviewed_value)
-    return {'certificate_files': files, 'certificate_findings': findings}
+    return findings
 
 
 def add_attachment(target, storage_key, filename, uploader, *, size=None, digest=None):

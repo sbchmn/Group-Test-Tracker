@@ -3537,6 +3537,7 @@ def public_result_detail(result_id):
     return private_response(render_template(
         'result_detail.html',
         result=result,
+        public_certificate=True,
         **certificate_report_context(result),
         result_file_kind=_result_file_kind(result.results_image_key),
         result_file_url=url_for('main.serve_public_result_image', result_id=result.id) if result.results_image_key else None,
@@ -3553,6 +3554,7 @@ def group_test_result_detail(test_id):
         abort(404)
     return render_template(
         'result_detail.html',
+        public_certificate=False,
         result={
             'title': test.title,
             'summary': test.description,

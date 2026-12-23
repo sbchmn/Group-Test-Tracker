@@ -16,25 +16,31 @@
         {% if result.results_link | http_link %}<a class="btn btn-primary" href="{{ result.results_link | http_link }}" rel="noopener noreferrer">Open Source</a>{% endif %}
     </div>
 </div>
-{% if result_file_url and result.results_image_key not in certificate_files|map(attribute='storage_key')|list %}
+{% set show_cover = not certificate_files %}
+{% if public_certificate %}
+    {% set show_cover = result.results_image_key not in certificate_files|map(attribute='storage_key')|list %}
+{% endif %}
+{% if result_file_url and show_cover %}
 <div class="card mt-4">
     <div class="card-header">Attached Report</div>
     <div class="card-body">
-        {% if certificate_granted() and result_file_kind == 'pdf' %}
+        {% set preview_allowed = not public_certificate or certificate_granted() %}
+        {% if preview_allowed and result_file_kind == 'pdf' %}
             <iframe src="{{ result_file_url }}" title="{{ result.title }} report" class="w-100 border rounded" style="height: 720px;"></iframe>
-        {% elif certificate_granted() %}
+        {% elif preview_allowed %}
             <img src="{{ result_file_url }}" alt="{{ result.title }} report" class="img-fluid d-block mx-auto" style="max-height: 720px;">
         {% endif %}
         <div class="mt-3">
             <a class="btn btn-outline-primary" href="{{ result_file_url }}" target="_blank" rel="noopener noreferrer">Open Attached Report</a>
-            <a class="btn btn-outline-secondary" href="{{ url_for('main.serve_public_result_image', result_id=result.id, download=1) }}">Download</a>
-            {% if current_user.is_admin and not result.is_telegram_draft %}
-            <a class="btn btn-outline-secondary" href="{{ url_for('main.download_public_certificate_original', result_id=result.id) }}">Download original</a>
+            {% if public_certificate %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.serve_public_result_image', result_id=result.id, download=1) }}">Download</a>
+                {% if current_user.is_admin and not result.is_telegram_draft %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.download_public_certificate_original', result_id=result.id) }}">Download original</a>
+                {% endif %}
             {% endif %}
         </div>
     </div>
 </div>
 {% endif %}
-{% set public_certificate = true %}
 {% include '_certificate_links.html' %}
 {% endblock %}

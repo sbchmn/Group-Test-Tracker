@@ -14,7 +14,7 @@ from PIL import Image
 from werkzeug.datastructures import FileStorage
 
 from app import create_app, db
-from app.models import CertificateAccessGrant, CertificateDownloadAudit, NotificationConfig, PublicResult, User
+from app.models import CertificateAccessGrant, CertificateDownloadAudit, GroupTest, NotificationConfig, PublicResult, User
 from app.result_analysis.service import enqueue_analysis
 from app.result_analysis.settings import get_analysis_settings
 from app.result_analysis.sources import acquire_run_source
@@ -322,3 +322,23 @@ def test_preflight_flags_an_original_readable_without_credentials(certificate_si
     assert report.exit_code == 1
     assert f'Original is publicly readable for Public Result #{result}' in report.output
     assert 'Checked 2 certificates. 1 failed.' in report.output
+
+
+def test_group_test_certificates_keep_existing_delivery_with_turnstile_enabled(certificate_site, monkeypatch):
+    app, *_ = certificate_site
+    with app.app_context():
+        admin = User.query.filter_by(username='admin').one()
+        test = GroupTest(title='Private Group Test', status='closed', created_by=admin.id,
+                         results_image_key='group.pdf')
+        db.session.add(test)
+        db.session.commit()
+        test_id = test.id
+    client = app.test_client()
+    _login(client, 'admin')
+    detail_url = f'/test/{test_id}/results'
+    cover_url = f'/result-image/group-test/{test_id}'
+    detail = client.get(detail_url).get_data(as_text=True)
+    assert f'<iframe src="{cover_url}"' in detail
+    assert 'Download original' not in detail
+    monkeypatch.setattr('app.routes.generate_result_image_presigned_url', lambda key: 'https://storage.example/group')
+    assert client.get(cover_url).location == 'https://storage.example/group'

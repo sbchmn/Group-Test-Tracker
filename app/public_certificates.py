@@ -80,7 +80,8 @@ def _viewer_code(user_id):
 def lookup_watermark_viewers(value, users):
     parts = [part.strip() for part in value.strip().rsplit('|', 2)]
     if len(parts) != 1 and (
-        len(parts) != 3 or not parts[0] or not re.fullmatch(r'Public\s+Result\s+#\s*[0-9]+', parts[1], re.IGNORECASE)
+        len(parts) != 3 or not parts[0]
+        or not re.fullmatch(r'(?:Public\s+Result|Group\s+Test)\s+#\s*[0-9]+', parts[1], re.IGNORECASE)
     ):
         raise ValueError('Enter a viewer code or the full signed-in certificate watermark.')
     code = parts[-1].lower()

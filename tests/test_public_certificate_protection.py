@@ -109,7 +109,7 @@ def test_admin_can_look_up_inactive_viewer_by_code_or_full_watermark(certificate
     page = client.get('/admin/users').get_data(as_text=True)
     assert 'Certificate watermark lookup' in page
     assert code.lower() not in page
-    for value in (f' {code} ', watermark):
+    for value in (f' {code} ', watermark, watermark.replace('Public Result', 'Group Test')):
         response = client.post('/admin/users', data={'watermark': value})
         assert response.headers['Cache-Control'] == 'private, no-store'
         body = response.get_data(as_text=True)

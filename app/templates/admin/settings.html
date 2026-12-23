@@ -11,6 +11,13 @@
 </div>
 
 <div class="row g-4">
+    <div class="col-lg-6">
+        <div class="card h-100"><div class="card-body">
+            <h5 class="card-title">Turnstile</h5>
+            <p class="card-text">Configure CAPTCHA for account forms and protected certificate access.</p>
+            <a class="btn btn-outline-primary" href="{{ url_for('main.turnstile_config') }}">Open Turnstile Settings</a>
+        </div></div>
+    </div>
     <div class="col-lg-6"><div class="card h-100"><div class="card-body"><h5 class="card-title">B/S/T Moderation</h5><p class="card-text">Configure vendor-only Telegram topics, review applications, and manage vendor approvals.</p><a class="btn btn-outline-primary" href="{{ url_for('bst.index') }}">Open B/S/T Vendors</a></div></div></div>
     <div class="col-lg-6">
         <div class="card h-100"><div class="card-body">

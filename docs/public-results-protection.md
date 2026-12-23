@@ -17,13 +17,17 @@ externally hosted files follow their existing access paths.
 
 ## Configuration
 
+Create a widget on Cloudflare's [Turnstile Free plan](https://developers.cloudflare.com/turnstile/plans/).
+Then open **Admin → Settings → Turnstile**, enter the site key, secret key, and exact allowed
+hostname, and enable Turnstile. Settings take effect on the next request. The app
+encrypts the saved secret and leaves it out of the form. Leave the secret field blank
+to keep the current secret.
+
 | Environment variable | Value |
 | --- | --- |
-| `TURNSTILE_ENABLED` | Set to `true` to require Turnstile on signup, login, password-reset requests, and protected certificate access. Defaults to off until keys are provisioned. |
-| `TURNSTILE_SITE_KEY` | Cloudflare widget site key. Configure the site's hostname on the widget. |
-| `TURNSTILE_SECRET_KEY` | Cloudflare verification secret. Store it in the deployment's secret manager. |
-| `TURNSTILE_HOSTNAME` | Exact expected hostname in lowercase, without scheme or port. |
-| `RATELIMIT_STORAGE_URI` | Shared Redis URI for all workers, preferably `rediss://` for a remote service. Required with Turnstile. Use a dedicated Redis database or rate-limit prefix per site. |
+| `TURNSTILE_ENABLED`, `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY`, `TURNSTILE_HOSTNAME` | Existing deployment values remain defaults until an administrator saves Turnstile settings in GTM. |
+| `TURNSTILE_FORCE_DISABLED` | Set to `true` to recover access if saved widget settings prevent signing in. Clear it after correcting the settings. |
+| `RATELIMIT_STORAGE_URI` | PostgreSQL and MySQL deployments use the existing application database by default. An explicitly configured `redis://` or `rediss://` backend still works. Local SQLite deployments default to in-memory limits and need shared storage before enabling Turnstile. |
 | `TRUSTED_PROXY_HOPS` | Exact number of trusted proxies that set forwarded headers. Use `0` for direct connections. Defaults to the previous one-proxy deployment behavior. |
 | `PUBLIC_RESULTS_RATE_LIMIT` | Shared rate for My Results and Public Result detail per account or guest IP. Default `60 per minute`. |
 | `PUBLIC_CERTIFICATE_RATE_LIMIT` | Shared rate for cover files, named attachments, and original downloads. Default `120 per minute`. |
@@ -35,8 +39,7 @@ for one site and a different secret per site. Certificate verification lasts 15 
 and is bound to the current browser session and account. Signing in or out revokes the
 current grant. A valid grant still counts toward the rate limit.
 
-The private derivative cache uses local disk and SQLite. Redis stores shared
-rate-limit counters. The derivative cache expires entries after one hour and limits
+The private derivative cache uses local disk and SQLite. The derivative cache expires entries after one hour and limits
 storage to approximately 512 MiB per replica. Workers on the same replica share its
 directory. Applications check the current attachment and publication status before
 consulting the cache, so replaced or removed files lose access immediately and
@@ -64,7 +67,7 @@ to verify signatures, since rendering produces a derivative.
    without credentials and renders or warms guest watermarks for published hosted
    files. It exits with an error if a check fails. Check unpublished legacy objects
    separately if they were ever public.
-4. Configure the Turnstile widget and shared Redis, then enable Turnstile. Verify
+4. Configure the Turnstile widget in GTM with the database migration applied, then enable Turnstile. Verify
    signup, login, password-reset requests, guest and signed-in PDF previews, and an
    explicit admin original download on the deployed instance.
 

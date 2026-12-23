@@ -86,8 +86,8 @@ def create_app(config_overrides=None):
 
     if database_url:
         # Normalize common cloud provider URL schemes for SQLAlchemy
-        if database_url.startswith('postgres://'):
-            database_url = database_url.replace('postgres://', 'postgresql://', 1)
+        if database_url.startswith(('postgres://', 'postgresql://')):
+            database_url = 'postgresql+psycopg2://' + database_url.split('://', 1)[1]
         elif database_url.startswith('mysql://'):
             database_url = database_url.replace('mysql://', 'mysql+pymysql://', 1)
             # DigitalOcean MySQL often uses ssl-mode=REQUIRED → convert to ssl_mode
@@ -121,11 +121,12 @@ def create_app(config_overrides=None):
     app.config['WTF_CSRF_TIME_LIMIT'] = 3600  # 1 hour forms
     app.config['MAX_CONTENT_LENGTH'] = int(os.environ.get('MAX_CONTENT_LENGTH_MB', '12')) * 1024 * 1024
     app.config['RATELIMIT_ENABLED'] = not testing_mode
-    app.config['RATELIMIT_STORAGE_URI'] = os.environ.get('RATELIMIT_STORAGE_URI', 'memory://')
+    app.config['RATELIMIT_STORAGE_URI'] = os.environ.get('RATELIMIT_STORAGE_URI')
     app.config['RATELIMIT_KEY_PREFIX'] = os.environ.get('RATELIMIT_KEY_PREFIX', '')
     app.config['RATELIMIT_HEADERS_ENABLED'] = True
     app.config['TRUSTED_PROXY_HOPS'] = int(os.environ.get('TRUSTED_PROXY_HOPS', '1'))
     app.config['TURNSTILE_ENABLED'] = os.environ.get('TURNSTILE_ENABLED', '').lower() in {'true', '1', 'yes'}
+    app.config['TURNSTILE_FORCE_DISABLED'] = os.environ.get('TURNSTILE_FORCE_DISABLED', '').lower() in {'true', '1', 'yes'}
     app.config['TURNSTILE_SITE_KEY'] = os.environ.get('TURNSTILE_SITE_KEY', '').strip()
     app.config['TURNSTILE_SECRET_KEY'] = os.environ.get('TURNSTILE_SECRET_KEY', '').strip()
     app.config['TURNSTILE_HOSTNAME'] = os.environ.get('TURNSTILE_HOSTNAME', '').strip().lower()
@@ -143,18 +144,23 @@ def create_app(config_overrides=None):
     # Apply any test overrides
     if config_overrides:
         app.config.update(config_overrides)
+    if not app.config['RATELIMIT_STORAGE_URI']:
+        db_scheme = make_url(app.config['SQLALCHEMY_DATABASE_URI']).get_backend_name()
+        app.config['RATELIMIT_STORAGE_URI'] = 'gtm-db://' if db_scheme in {'postgresql', 'mysql'} else 'memory://'
     if app.config['TURNSTILE_ENABLED'] and not app.testing:
         app.config['SESSION_COOKIE_SECURE'] = True
 
-    from .abuse_protection import certificate_granted, configure_abuse_protection
+    from . import rate_limit_storage  # Registers gtm-db:// with Flask-Limiter.
+    from .abuse_protection import HTTPSCookieSessionInterface, certificate_granted, turnstile_site_key
     from .public_certificates import check_public_certificates
 
     proxy_hops = app.config['TRUSTED_PROXY_HOPS']
     if proxy_hops < 0:
         raise RuntimeError('TRUSTED_PROXY_HOPS must be non-negative.')
     app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxy_hops, x_proto=proxy_hops, x_host=proxy_hops)
-    configure_abuse_protection(app)
+    app.session_interface = HTTPSCookieSessionInterface()
     app.jinja_env.globals['certificate_granted'] = certificate_granted
+    app.jinja_env.globals['turnstile_site_key'] = turnstile_site_key
     app.cli.add_command(check_public_certificates)
 
     # === Initialize Extensions ===
@@ -372,6 +378,7 @@ def create_app(config_overrides=None):
         from threading import Event, Thread
         from sqlalchemy.exc import SQLAlchemyError
         from .abuse_protection import purge_expired_grants
+        from .rate_limit_storage import purge_expired_rate_limits
         from .result_analysis.jobs import process_next_run
         from .telegram_worker import poll_callbacks, poll_deliveries, poll_inbox, poll_interactions, poll_responses, run_queue
         from .result_attachments import purge_removed_attachments
@@ -403,6 +410,7 @@ def create_app(config_overrides=None):
                         try:
                             purge_removed_attachments()
                             purge_expired_grants()
+                            purge_expired_rate_limits()
                         except (SQLAlchemyError, StorageConfigurationError):
                             db.session.rollback()
                             app.logger.exception('Certificate cleanup failed; retrying on the next analysis poll')

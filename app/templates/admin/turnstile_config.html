@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Turnstile Settings{% endblock %}
+{% block content %}
+<div class="page-header mb-3">
+    <h3>Turnstile Settings</h3>
+    <a href="{{ url_for('main.admin_settings') }}" class="btn btn-outline-secondary">Back to Settings</a>
+</div>
+<div class="card">
+    <div class="card-body">
+        {% if forced_disabled %}
+            <p class="alert alert-warning">The deployment has Turnstile forced off.</p>
+        {% elif not shared_limits %}
+            <p class="alert alert-warning">Turnstile requires shared rate limiting. Configure GTM with a shared PostgreSQL, MySQL, or Redis rate-limit backend to enable it.</p>
+        {% endif %}
+        <form method="POST">
+            {{ form.hidden_tag() }}
+            <div class="form-check mb-2">
+                {{ form.enabled(class="form-check-input") }}
+                {{ form.enabled.label(class="form-check-label") }}
+            </div>
+            <p class="form-text mb-3">Require CAPTCHA on signup, login, password reset requests, and protected certificate access.</p>
+            {% for error in form.enabled.errors %}<p class="text-danger small">{{ error }}</p>{% endfor %}
+            {% for field in (form.site_key, form.secret_key, form.hostname) %}
+            <div class="mb-3">
+                {{ field.label(class="form-label") }}
+                {% if field == form.secret_key %}
+                    {{ field(class="form-control" + (" is-invalid" if field.errors else ""), autocomplete="new-password") }}
+                    {% if has_secret %}<div class="form-text">A secret is configured. Leave this blank to keep it.</div>{% endif %}
+                {% else %}
+                    {{ field(class="form-control" + (" is-invalid" if field.errors else ""), spellcheck="false") }}
+                    {% if field == form.hostname %}<div class="form-text">Use the exact hostname configured in the Cloudflare widget.</div>{% endif %}
+                {% endif %}
+                {% for error in field.errors %}<div class="invalid-feedback">{{ error }}</div>{% endfor %}
+            </div>
+            {% endfor %}
+            {{ form.submit(class="btn btn-primary") }}
+        </form>
+    </div>
+</div>
+{% endblock %}

@@ -126,6 +126,57 @@ def test_account_forms_verify_before_side_effects(certificate_site, monkeypatch)
         assert '_user_id' not in session
 
 
+def test_admin_turnstile_settings_apply_without_restart_and_keep_secret_private(certificate_site, monkeypatch):
+    app, _, _, _, _ = certificate_site
+    admin = app.test_client()
+    _login(admin, 'admin')
+    url = '/admin/settings/turnstile'
+    page = admin.get(url).get_data(as_text=True)
+    assert 'widget-key' in page
+    assert 'test-secret' not in page
+    assert app.test_client().get(url).status_code == 302
+
+    data = {'site_key': 'new-site-key', 'secret_key': 'new-private-secret', 'hostname': 'localhost'}
+    assert admin.post(url, data=data).status_code == 302
+    assert 'cf-turnstile' not in app.test_client().get('/login').get_data(as_text=True)
+    with app.app_context():
+        stored = NotificationConfig.query.filter_by(key='turnstile_widget_settings').one()
+        assert 'new-private-secret' not in stored.value
+        assert json.loads(stored.value)['secret']
+
+    data.update(enabled='y', secret_key='')
+    assert admin.post(url, data=data).status_code == 302
+    page = app.test_client().get('/login').get_data(as_text=True)
+    assert 'data-sitekey="new-site-key"' in page
+    assert 'new-private-secret' not in page
+
+    def verify(request, timeout):
+        assert parse_qs(request.data.decode())['secret'] == ['new-private-secret']
+        return io.BytesIO(b'{"success":true,"action":"login","hostname":"localhost"}')
+
+    monkeypatch.setattr('app.abuse_protection.urlopen', verify)
+    _login(app.test_client(), 'member-one')
+    app.config['TURNSTILE_FORCE_DISABLED'] = True
+    assert 'cf-turnstile' not in app.test_client().get('/login').get_data(as_text=True)
+    assert 'forced off' in admin.get(url).get_data(as_text=True)
+
+
+def test_admin_validation_keeps_existing_turnstile_settings(certificate_site):
+    app, *_ = certificate_site
+    admin = app.test_client()
+    _login(admin, 'admin')
+    url = '/admin/settings/turnstile'
+    page = admin.post(url, data={'enabled': 'y', 'site_key': 'candidate', 'hostname': 'https://example.net'})
+    assert 'Enter a hostname' in page.get_data(as_text=True)
+    assert 'data-sitekey="widget-key"' in app.test_client().get('/login').get_data(as_text=True)
+    member = app.test_client()
+    _login(member, 'member-one')
+    assert member.post(url, data={'site_key': 'candidate'}).location.endswith('/dashboard')
+    app.config['RATELIMIT_ENABLED'] = True
+    unavailable = admin.post(url, data={'enabled': 'y', 'site_key': 'candidate', 'hostname': 'localhost'})
+    assert 'Configure shared rate limiting before enabling' in unavailable.get_data(as_text=True)
+
+
 def test_certificate_grants_expire_and_are_revoked_on_identity_change(certificate_site):
     app, _, (result, _, file_id), _, storage = certificate_site
     cover = f'/result-image/public/{result}'
@@ -361,6 +412,18 @@ def test_redis_limiter_and_grant_apply_across_app_instances(certificate_site):
     assert first.get('/my-results').status_code == 200
     second.set_cookie('session', first.get_cookie('session').value)
     assert second.get(f'/public-results/{result}').status_code == 429
+
+
+def test_database_limiter_applies_across_app_instances_without_redis(certificate_site):
+    _, config, (result, _, file_id), _, _ = certificate_site
+    settings = dict(config, RATELIMIT_ENABLED=True, RATELIMIT_STORAGE_URI='gtm-db://',
+                    PUBLIC_CERTIFICATE_RATE_LIMIT='2 per minute')
+    first, second = [create_app(settings).test_client() for _ in range(2)]
+    cover = f'/result-image/public/{result}'
+    _grant(first, cover)
+    second.set_cookie('session', first.get_cookie('session').value)
+    assert second.get(f'/result-attachments/{file_id}').status_code == 200
+    assert first.get(cover).status_code == 429
 
 
 def test_preflight_flags_an_original_readable_without_credentials(certificate_site, monkeypatch):

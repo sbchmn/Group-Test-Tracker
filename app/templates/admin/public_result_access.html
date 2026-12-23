@@ -18,7 +18,7 @@
                 {{ form.certificate_protection.label(class="form-label") }}
                 {{ form.certificate_protection(class="form-select") }}
                 {% for error in form.certificate_protection.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
-                <div class="form-text">Enabled requires watermarks and applies CAPTCHA when Turnstile is configured. Disabled restores unwatermarked certificate delivery and allows new originals to use the storage public-read setting. Before re-enabling, make existing originals private and clear any public CDN copies.</div>
+                <div class="form-text">Enabled requires watermarks and applies CAPTCHA when <a href="{{ url_for('main.turnstile_config') }}">Turnstile</a> is configured. Disabled restores unwatermarked certificate delivery and allows new originals to use the storage public-read setting. Before re-enabling, make existing originals private and clear any public CDN copies.</div>
             </div>
             {{ form.submit(class="btn btn-primary") }}
         </form>

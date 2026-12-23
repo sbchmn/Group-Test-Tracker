@@ -39,8 +39,9 @@ import re
 from .branding import brand_text, bot_credit
 from . import db, csrf, limiter, login_manager
 from .abuse_protection import (
-    certificate_granted, grant_certificate_access, public_certificate_protection_enabled, rate_identity,
-    revoke_certificate_grant, verify_challenge,
+    TurnstileSettings, certificate_granted, grant_certificate_access, public_certificate_protection_enabled,
+    rate_identity, revoke_certificate_grant, save_turnstile_settings, shared_rate_limits_available,
+    turnstile_settings, verify_challenge,
 )
 from .public_certificates import (
     certificate_limit, certificate_return_path, deliver_original, deliver_watermarked, private_response,
@@ -576,6 +577,14 @@ class PublicResultAccessForm(FlaskForm):
         ('enabled', 'Enabled'), ('disabled', 'Disabled'),
     ], default='enabled')
     submit = SubmitField('Save Access Settings')
+
+
+class TurnstileSettingsForm(FlaskForm):
+    enabled = BooleanField('Enable Turnstile')
+    site_key = StringField('Site key', validators=[Optional(), Length(max=255)])
+    secret_key = PasswordField('New secret key', validators=[Optional(), Length(max=255)])
+    hostname = StringField('Allowed hostname', validators=[Optional(), Length(max=253)])
+    submit = SubmitField('Save Turnstile settings')
 
 
 class BotStatusTemplateForm(FlaskForm):
@@ -4958,6 +4967,39 @@ def admin_settings():
             'discord_in_plan': entitlement_enabled(entitlement_for('discord')),
         },
     )
+
+
+@main_bp.route('/admin/settings/turnstile', methods=['GET', 'POST'])
+@login_required
+@admin_required
+def turnstile_config():
+    current = turnstile_settings()
+    shared_limits = shared_rate_limits_available()
+    form = TurnstileSettingsForm(enabled=current.enabled, site_key=current.site_key, hostname=current.hostname)
+    if form.validate_on_submit():
+        site_key = (form.site_key.data or '').strip()
+        secret_key = (form.secret_key.data or '').strip() or current.secret_key
+        hostname = (form.hostname.data or '').strip().lower()
+        if hostname and any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                            for label in hostname.split('.')):
+            form.hostname.errors.append('Enter a hostname such as gtt.example.com.')
+        if form.enabled.data:
+            for field, value in ((form.site_key, site_key), (form.secret_key, secret_key), (form.hostname, hostname)):
+                if not value:
+                    field.errors.append('Required to enable Turnstile.')
+            if not shared_limits:
+                form.enabled.errors.append('Configure shared rate limiting before enabling Turnstile.')
+            if not current_app.testing and not request.is_secure:
+                form.enabled.errors.append('Open this page over HTTPS before enabling Turnstile.')
+        if not form.errors:
+            save_turnstile_settings(TurnstileSettings(form.enabled.data, site_key, secret_key, hostname))
+            db.session.commit()
+            flash('Turnstile settings saved.', 'success')
+            return redirect(url_for('main.turnstile_config'))
+    return private_response(render_template(
+        'admin/turnstile_config.html', form=form, has_secret=bool(current.secret_key),
+        shared_limits=shared_limits, forced_disabled=current_app.config['TURNSTILE_FORCE_DISABLED'],
+    ))
 
 
 def _save_notification_config_values(values):

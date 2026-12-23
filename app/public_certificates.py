@@ -35,6 +35,7 @@ from .storage import (
 WATERMARK_VERSION = 1
 CACHE_BYTES = 512 * 1024 * 1024
 CACHE_SECONDS = 3600
+VIEWER_CODE_LENGTH = 20
 CONTENT_TYPES = {'pdf': 'application/pdf', 'png': 'image/png', 'webp': 'image/webp'}
 
 
@@ -73,7 +74,20 @@ def _viewer_code(user_id):
     secret = current_app.secret_key
     if isinstance(secret, str):
         secret = secret.encode()
-    return hmac.new(secret, f'public-certificate-viewer:{user_id}'.encode(), hashlib.sha256).hexdigest()[:20]
+    return hmac.new(secret, f'public-certificate-viewer:{user_id}'.encode(), hashlib.sha256).hexdigest()[:VIEWER_CODE_LENGTH]
+
+
+def lookup_watermark_viewers(value, users):
+    parts = [part.strip() for part in value.strip().rsplit('|', 2)]
+    if len(parts) != 1 and (
+        len(parts) != 3 or not parts[0]
+        or not re.fullmatch(r'(?:Public\s+Result|Group\s+Test)\s+#\s*[0-9]+', parts[1], re.IGNORECASE)
+    ):
+        raise ValueError('Enter a viewer code or the full signed-in certificate watermark.')
+    code = parts[-1].lower()
+    if not re.fullmatch(rf'[0-9a-f]{{{VIEWER_CODE_LENGTH}}}', code):
+        raise ValueError('Enter the 20-character viewer code or the full signed-in certificate watermark.')
+    return [user for user in users if hmac.compare_digest(_viewer_code(user.id), code)]
 
 
 def _watermark(result_id, viewer_id):

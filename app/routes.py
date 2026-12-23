@@ -44,8 +44,8 @@ from .abuse_protection import (
     turnstile_settings, verify_challenge,
 )
 from .public_certificates import (
-    certificate_limit, certificate_return_path, deliver_original, deliver_watermarked, private_response,
-    public_results_limit,
+    certificate_limit, certificate_return_path, deliver_original, deliver_watermarked, lookup_watermark_viewers,
+    private_response, public_results_limit,
 )
 import os
 import json
@@ -6491,12 +6491,23 @@ def storage_config():
     )
 
 
-@main_bp.route('/admin/users')
+@main_bp.route('/admin/users', methods=['GET', 'POST'])
 @login_required
 @admin_required
 def manage_users():
     """Admin page to view all users."""
     users = User.query.order_by(User.created_at.desc()).all()
+    watermark_input = request.form.get('watermark', '').strip()
+    watermark_matches = None
+    watermark_error = None
+    if request.method == 'POST':
+        if len(watermark_input) > 200:
+            watermark_error = 'Enter a viewer code or watermark up to 200 characters.'
+        else:
+            try:
+                watermark_matches = lookup_watermark_viewers(watermark_input, users)
+            except ValueError as exc:
+                watermark_error = str(exc)
     support_user = User.query.filter_by(system_account_key='control_plane_support').first()
     support_status = None
     if support_user is not None:
@@ -6506,7 +6517,10 @@ def manage_users():
             support_status = 'expired'
         else:
             support_status = 'disabled'
-    return render_template('admin/manage_users.html', users=users, support_user=support_user, support_status=support_status)
+    return private_response(render_template(
+        'admin/manage_users.html', users=users, support_user=support_user, support_status=support_status,
+        watermark_input=watermark_input[:200], watermark_matches=watermark_matches, watermark_error=watermark_error,
+    ))
 
 
 @main_bp.route('/admin/users/merge', methods=['GET', 'POST'])

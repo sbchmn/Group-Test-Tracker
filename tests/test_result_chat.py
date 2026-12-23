@@ -127,7 +127,7 @@ def test_limit_and_comparison(app):
     db.session.commit()
     with patch('app.result_chat._parse', return_value={
             'action': 'compare', 'terms': ['Tirz 30'], 'tags': ['Shed GB#3', 'Other GB#3']}) as parse:
-        result = ask('s', 'tg:3', 'compare', mentioned=True)
+        result = ask('s', 'tg:3', 'compare T30 Shed GB3 vs Other GB3', mentioned=True)
         assert '99.1%' in result.text and 'Other value' in result.text
         assert 'limit' in ask('s', 'tg:3', 'repeat', mentioned=True).text
         parse.assert_called_once()
@@ -186,7 +186,8 @@ def test_settings_and_global_limit(app):
         answer = ask('s', 'tg:1', 'list', mentioned=True)
         assert '1–4 of 4' in answer.text and 'secret' not in answer.text
         assert 'limit' in ask('t', 'dc:2', 'list', mentioned=True).text
-        parse.assert_called_once_with('list', 'small')
+        parse.assert_called_once()
+        assert parse.call_args.args == ('list', 'small')
 
 
 def test_variant_then_complementary_reports_and_expiry(app):

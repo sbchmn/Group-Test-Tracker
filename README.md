@@ -577,10 +577,15 @@ Private mode uses Telegram ephemeral group responses and Discord direct messages
   To receive follow-ups with the reply ping turned off, enable Message Content Intent
   in the Discord developer portal and set `DISCORD_MESSAGE_CONTENT=true` before restarting.
 - Ask `@BotName what were the results for Shed GB#3 Tirz 30?` or compare batches.
-  Select a suggested batch when prompted. Reply to an answer within 15 minutes to
+  Select a suggested batch when prompted. Reply or mention the bot again within 15 minutes to
   continue. Separate M/P and Endo records for the same item appear together.
   Configure additional aliases one per line, e.g. `tz = tirzepatide`. Defaults allow
   five questions per user per minute and 500 total per UTC day.
+
+Use **Result Analysis Settings → Public bot facts** to publish, edit or delete shared
+notes. Linked admins can also use `/learn`. After upgrading, run
+`flask --app app peptide-catalog --backfill`. See the [assistant operator guide](docs/peptide-assistant.md)
+for catalog updates, testing, fact visibility and rollback.
 
 ### Configure and Review Automated Result Analysis
 

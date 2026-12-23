@@ -162,6 +162,8 @@ def create_app(config_overrides=None):
     app.jinja_env.globals['certificate_granted'] = certificate_granted
     app.jinja_env.globals['turnstile_site_key'] = turnstile_site_key
     app.cli.add_command(check_public_certificates)
+    from .product_index import peptide_catalog
+    app.cli.add_command(peptide_catalog)
 
     # === Initialize Extensions ===
     # Keep migration history intact when changing database schema: prefer adding a new

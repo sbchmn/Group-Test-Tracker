@@ -1562,3 +1562,33 @@ class AccountMergeAudit(db.Model):
 
 from .usernames import install_username_policy
 install_username_policy(User)
+
+
+class ProductIndex(db.Model):
+    """Candidate accelerator only. Access and full matching always use live records."""
+    __tablename__ = 'public_product_index'
+    result_id = db.Column(db.Integer, db.ForeignKey('public_results.id', ondelete='CASCADE'), primary_key=True)
+    version = db.Column(db.String(64), nullable=False)
+    title = db.Column(db.String(200), nullable=False)
+    name = db.Column(db.String(150), nullable=False, index=True)
+
+
+class PublicBotFact(db.Model):
+    """Explicitly published, administrator-authored notes shared by both bots."""
+    __tablename__ = 'public_bot_facts'
+    __table_args__ = {'sqlite_autoincrement': True}
+    id = db.Column(db.Integer, primary_key=True)
+    body = db.Column(db.String(600), nullable=False)
+    fingerprint = db.Column(db.String(64), nullable=False, unique=True)
+    created_by = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_by = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'))
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class BotFactTerm(db.Model):
+    """Search keys maintained transactionally with each public note."""
+    __tablename__ = 'bot_fact_terms'
+    term = db.Column(db.String(80), primary_key=True)
+    fact_id = db.Column(db.Integer, db.ForeignKey('public_bot_facts.id', ondelete='CASCADE'),
+                        primary_key=True, index=True)

@@ -314,6 +314,12 @@ class PublicResultForm(FlaskForm):
     submit = SubmitField('Save Public Result')
 
 
+class EditPublicResultForm(PublicResultForm):
+    publication_change = SelectField('Publication status', choices=[
+        ('', 'Keep current status'), ('published', 'Published'), ('unpublished', 'Unpublished'),
+    ], default='')
+
+
 class ResultAnalysisSettingsForm(FlaskForm):
     enabled = BooleanField('Enable automatic analysis for new uploads')
     active_provider = SelectField('Active Provider', choices=[
@@ -6712,16 +6718,22 @@ def public_result_access_settings():
 @login_required
 @admin_required
 def edit_public_result(result_id):
+    from .telegram_result_review import PENDING_COA_TITLE, sync_web_review_edits
+
     result_query = PublicResult.query.filter(PublicResult.outside_telegram_editor()).filter_by(id=result_id)
     if request.method == 'POST':
         result_query = result_query.with_for_update()
     result = result_query.first_or_404()
-    form = PublicResultForm(obj=result)
+    form = EditPublicResultForm(obj=result)
     form.submit.label.text = 'Save Changes'
     if 'tag_text' not in request.form:
         form.tag_text.data = result.tag_names()
 
-    if form.validate_on_submit():
+    valid = form.validate_on_submit()
+    if valid and form.publication_change.data == 'published' and form.title.data.strip() == PENDING_COA_TITLE:
+        form.title.errors.append('Set the result title before publishing.')
+        valid = False
+    if valid:
         previous_title = result.title
         previous_link = result.results_link
         previous_primary = result.results_image_key
@@ -6762,8 +6774,6 @@ def edit_public_result(result_id):
             remove_primary_attachment(result)
 
         apply_tags_to_record(result, form.tag_text.data)
-        from .telegram_result_review import sync_web_review_edits
-
         sync_web_review_edits(
             result,
             title_changed=result.title != previous_title,
@@ -6771,6 +6781,8 @@ def edit_public_result(result_id):
             certificate_changed=result.results_image_key != previous_primary,
             tags_changed={tag.id for tag in result.tags} != previous_tag_ids,
         )
+        if form.publication_change.data:
+            result.publication_status = form.publication_change.data
         db.session.commit()
         if has_new_upload and result.results_image_key:
             _queue_uploaded_result_analysis(result, current_user.id)

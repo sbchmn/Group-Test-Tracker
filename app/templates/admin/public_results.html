@@ -97,6 +97,7 @@ window.addEventListener('DOMContentLoaded', function() {
                     <div class="mb-3">
                         {{ form.title.label(class="form-label") }}
                         {{ form.title(class="form-control", placeholder="Result title") }}
+                        {% for error in form.title.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
                     </div>
                     <div class="mb-3">
                         {{ form.summary.label(class="form-label") }}
@@ -168,6 +169,15 @@ window.addEventListener('DOMContentLoaded', function() {
                         </div>
                         <small class="text-muted d-block mt-2">Type to search existing tags, or keep typing to create a new one. Tags are comma-separated. <a href="{{ url_for('main.tags') }}">Rename or merge tags</a>.</small>
                     </div>
+                    {% if editing_result %}
+                        <div class="mb-3">
+                            {{ form.publication_change.label(class="form-label") }}
+                            <span class="badge text-bg-secondary ms-1">{{ editing_result.publication_status|replace('_', ' ')|title }}</span>
+                            {{ form.publication_change(class="form-select") }}
+                            {% for error in form.publication_change.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
+                            <div class="form-text">Published results appear in My Results.</div>
+                        </div>
+                    {% endif %}
                     <button type="submit" class="btn btn-primary">{{ form.submit.label.text }}</button>
                     {% if editing_result %}
                         <a href="{{ url_for('main.manage_public_results') }}" class="btn btn-secondary ms-2">Cancel Edit</a>

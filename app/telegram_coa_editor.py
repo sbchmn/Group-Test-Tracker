@@ -101,6 +101,8 @@ def _view(context, draft, user):
     if status in {'published', 'merged'}:
         link = public_url('main.public_result_detail', result_id=state['published_id'])
         return 'Public Result published.', [[{'text': 'View Public Result', 'url': link}]] if link else []
+    if status == 'unpublished':
+        return 'Public Result unpublished.', []
     if status in {'discarded', 'rejected'}:
         return ('Draft discarded.' if status == 'discarded' else 'Draft rejected.'), []
     review = context.get('review', False)
@@ -163,7 +165,10 @@ def _view(context, draft, user):
             rows.append([button('Choose replacement', 'replace', item.id)])
         if not review:
             rows.append([button('Remove upload', 'remove', item.id)])
-        return f'{item.label}\n{label}', rows + [back]
+        lines = [item.label, label]
+        if run and run.status in {'failed', 'superseded'} and run.error_message:
+            lines.append(run.error_message)
+        return '\n'.join(lines), rows + [back]
 
     tags = ', '.join(tag.name for tag in draft.tags if not tag.hidden_from_bots)
     title = draft.title if draft.title != PENDING_COA_TITLE else 'New Public Result'
@@ -185,7 +190,7 @@ def _view(context, draft, user):
             run = runs.get(item.id)
             status_label = STATUS_LABELS.get(run.status, 'Analysis unavailable') if run else 'Analysis unavailable'
             if run and run.status == 'needs_review':
-                status_label = f'{len(state["selected"].get(str(run.id), []))} selected'
+                status_label = f'Findings ready · {len(state["selected"].get(str(run.id), []))} selected'
             replacement = state['replacements'].get(str(item.id))
             line = f'• {item.label[:85]} · {status_label}'
             if replacement in existing_labels:
@@ -361,6 +366,8 @@ def finish_opening(workflow, chat_id, message_id, *, queued):
     entry = db.session.get(TelegramInteraction, context.get('entry')) if context.get('entry') else None
     if entry:
         entry.context_json = {}
+        entry.closed_at = datetime.utcnow()
+        queue_message_cleanup(entry.chat_id, entry.bot_message_id, commit=False)
     interaction = track_interaction(workflow, chat_id, message_id)
     if context['view'] == 'new':
         user = db.session.get(User, workflow['actor'])
@@ -602,6 +609,8 @@ def _enter_editor(user, sender, chat_id, chat_type, thread, message_id, action, 
         return True, 'This prompt belongs to a different user or topic.'
     if not _scope_allowed(entry, chat_type):
         return True, 'COA submissions are unavailable in this topic.'
+    if entry.next_attempt_at and entry.next_attempt_at > datetime.utcnow():
+        return True, 'A quick submission is already being processed from this prompt.'
     if chat_type == 'private':
         entry.kind = EDITOR
         entry.expires_at = datetime.utcnow() + timedelta(seconds=EDITOR_SECONDS)
@@ -705,7 +714,9 @@ def refresh_for_analysis(run):
     interaction = db.session.get(TelegramInteraction, draft.review_state_json['editor'], with_for_update=True)
     if _active(interaction):
         context = interaction.context_json or {}
-        if context.get('view') == 'card' and not context.get('input'):
+        showing_report = (context.get('view') == 'report' and not context.get('existing')
+                          and context.get('file') == run.attachment_id)
+        if not context.get('input') and (context.get('view') == 'card' or showing_report):
             creator = db.session.get(User, draft.created_by)
             _edit(interaction, context, draft, creator, queued=True)
             db.session.commit()

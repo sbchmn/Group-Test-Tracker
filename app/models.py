@@ -210,11 +210,12 @@ class PublicResult(db.Model):
     @classmethod
     def outside_telegram_editor(cls):
         return db.or_(cls.submission_platform.is_(None), cls.submission_platform != cls.TELEGRAM_DRAFT,
-                      cls.publication_status == 'published')
+                      cls.publication_status.in_(('published', 'unpublished')))
 
     @property
     def is_telegram_draft(self):
-        return self.submission_platform == self.TELEGRAM_DRAFT and self.publication_status != 'published'
+        return (self.submission_platform == self.TELEGRAM_DRAFT
+                and self.publication_status not in {'published', 'unpublished'})
 
     tags = db.relationship(
         'Tag',

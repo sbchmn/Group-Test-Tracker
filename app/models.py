@@ -275,6 +275,25 @@ class ResultFileDeletion(db.Model):
     attempted_at = db.Column(db.DateTime)
 
 
+class CertificateAccessGrant(db.Model):
+    __tablename__ = 'certificate_access_grants'
+
+    id = db.Column(db.String(43), primary_key=True)
+    viewer = db.Column(db.String(80), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+
+
+class CertificateDownloadAudit(db.Model):
+    __tablename__ = 'certificate_download_audits'
+
+    id = db.Column(db.Integer, primary_key=True)
+    admin_id = db.Column(db.Integer, nullable=False)
+    public_result_id = db.Column(db.Integer, nullable=False)
+    attachment_id = db.Column(db.Integer)
+    source_version = db.Column(db.String(64), nullable=False)
+    downloaded_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
 class ResultAnalysisRun(db.Model):
     __tablename__ = 'result_analysis_runs'
 

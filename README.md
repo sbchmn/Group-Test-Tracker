@@ -533,6 +533,10 @@ results remain protected. Previously issued signed URLs remain valid until they
 expire, and public storage objects may remain accessible independently. Bot
 links require a configured public service base URL.
 
+Protected Public Result certificates are watermarked for viewers. Admins can
+download the original from the edit or detail page. See the
+[certificate protection setup and rollout guide](docs/public-results-protection.md).
+
 On the Group Test and Public Result edit pages, use **Certificates** to add,
 rename, reorder, or remove individual reports. A result can have up to eight
 certificates. Upload batches are limited by the app's request limit (at most
@@ -752,9 +756,9 @@ Result files are optional and uploaded to S3-compatible storage.
 - Upload on Group Test create/edit when results are present.
 - Upload on Public Result create/edit.
 - Thumbnails and modal previews are fetched through app-controlled authenticated routes.
-- The app generates short-lived signed object URLs on demand (default 60 seconds).
+- Group Test certificates and Public Results with protection disabled use short-lived signed object URLs.
 - Group test result images require admin access or approved participation whose lab-fee payment an administrator has verified in that test.
-- Public result images require login.
+- Public Result certificate access follows the anonymous viewing and protection settings.
 - PDFs are supported for result uploads and render in embedded modal preview with download option.
 - Replacing image deletes old object best-effort.
 - Clearing image removes object key and attempts remote delete.

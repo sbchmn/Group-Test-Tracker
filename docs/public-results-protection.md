@@ -1,0 +1,74 @@
+# Public Results certificate protection
+
+Open **Admin → Public Results → Access Settings** to control certificate protection
+and anonymous viewing independently. Protection defaults to **Enabled**. Published
+results still require login unless anonymous viewing is enabled.
+
+With protection enabled, previews and downloads are watermarked with the site name
+and Public Result ID. Signed-in copies also carry an opaque viewer code derived from
+the site's session secret. The code contains no username or email. Rotating this
+secret changes viewer codes and invalidates existing application sessions.
+
+Active admins can use **Download original** on Edit Public Result and Public Result
+Detail. The original stays byte-for-byte intact for admins and AI analysis.
+`certificate_download_audits` records the admin ID, Public Result ID, optional
+attachment ID, source version, and UTC download time. Group Test certificates and
+externally hosted files follow their existing access paths.
+
+## Configuration
+
+| Environment variable | Value |
+| --- | --- |
+| `TURNSTILE_ENABLED` | Set to `true` to require Turnstile on signup, login, password-reset requests, and protected certificate access. Defaults to off until keys are provisioned. |
+| `TURNSTILE_SITE_KEY` | Cloudflare widget site key. Configure the site's hostname on the widget. |
+| `TURNSTILE_SECRET_KEY` | Cloudflare verification secret. Store it in the deployment's secret manager. |
+| `TURNSTILE_HOSTNAME` | Exact expected hostname in lowercase, without scheme or port. |
+| `RATELIMIT_STORAGE_URI` | Shared Redis URI for all workers, preferably `rediss://` for a remote service. Required with Turnstile. Use a dedicated Redis database or rate-limit prefix per site. |
+| `TRUSTED_PROXY_HOPS` | Exact number of trusted proxies that set forwarded headers. Use `0` for direct connections. Defaults to the previous one-proxy deployment behavior. |
+| `PUBLIC_RESULTS_RATE_LIMIT` | Shared rate for My Results and Public Result detail per account or guest IP. Default `60 per minute`. |
+| `PUBLIC_CERTIFICATE_RATE_LIMIT` | Shared rate for cover files, named attachments, and original downloads. Default `120 per minute`. |
+| `CERTIFICATE_CACHE_DIR` | Dedicated private directory owned by the app user with mode `0700`. Defaults to `instance/certificate-cache`. |
+
+Restrict direct traffic to proxied origins. Configure the outer proxy to discard
+client-supplied forwarding headers. Use the same Flask session secret across workers
+for one site and a different secret per site. Certificate verification lasts 15 minutes
+and is bound to the current browser session and account. Signing in or out revokes the
+current grant. A valid grant still counts toward the rate limit.
+
+The private derivative cache is disposable, expires entries after one hour, and limits
+storage to approximately 512 MiB per replica. Workers on the same replica share its
+directory. Applications check the current attachment and publication status before
+consulting the cache, so replaced or removed files lose access immediately and
+unreachable derivatives age out. Configure CDN routes to honor
+`Cache-Control: private, no-store` for certificate bytes and previews.
+
+Rendering accepts images and PDFs up to the 50 MiB upload ceiling. PDF copies are
+limited to 100 pages. Images are limited to 80 frames and 50 million total decoded
+pixels. A separate renderer caps memory, CPU, elapsed time, and output bytes.
+Unsupported or malformed files show a retry page. For persistent failures,
+download the original as admin and upload a supported replacement. Use the original
+to verify signatures, since rendering produces a derivative.
+
+## Deployment and existing files
+
+1. Install the dependencies and run `python -m flask --app app:create_app db upgrade`
+   before starting web workers. Start the existing `run-worker` process to prune
+   expired grants.
+2. Keep original Public Result objects private at the storage origin. Review bucket
+   policies and remove public ACLs from previously public originals. Clear public
+   CDN copies and allow previously issued presigned URLs to expire before relying
+   on the new access controls.
+3. Run `python -m flask --app app:create_app check-public-certificates` with the
+   target tenant's database and storage settings. It probes the storage origin
+   without credentials and renders or warms guest watermarks for published hosted
+   files. It exits with an error if a check fails. Check unpublished legacy objects
+   separately if they were ever public.
+4. Configure the Turnstile widget and shared Redis, then enable Turnstile. Verify
+   signup, login, password-reset requests, guest and signed-in PDF previews, and an
+   explicit admin original download on the deployed instance.
+
+An admin can explicitly set certificate protection to **Disabled** to restore the
+previous delivery behavior. While disabled, uploads honor the existing storage
+public-read option, which remains off by default. Editing protection does not
+rewrite existing object ACLs. Before re-enabling, make affected originals private,
+clear any public CDN copies, and run the readiness check again.

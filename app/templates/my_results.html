@@ -183,7 +183,9 @@ window.addEventListener('DOMContentLoaded', function() {
                                                             </li>
                                                         {% endfor %}
                                                     </ul>
-                                                    {% if result.results_image_url and not result.certificates %}
+                                                    {% if result.results_image_url and not result.certificates and result.kind == 'public_result' and not certificate_granted() %}
+                                                        <a href="{{ result.results_image_url }}">Open certificate</a>
+                                                    {% elif result.results_image_url and not result.certificates %}
                                                         <div class="flex-shrink-0 result-items-image">
                                                             <button type="button"
                                                                     class="btn btn-link p-0 border-0"
@@ -215,7 +217,9 @@ window.addEventListener('DOMContentLoaded', function() {
                                         {% endif %}
                                         <a href="{{ (result.results_link | http_link) if result.kind == 'group_test' and result.results_link and not result.certificates else result.detail_url }}" target="_blank" rel="noopener" class="btn btn-sm btn-primary">Open Results</a>
                                     </div>
-                                    {% if result.results_image_url and not result.lab_item_results and not result.certificates %}
+                                    {% if result.results_image_url and not result.lab_item_results and not result.certificates and result.kind == 'public_result' and not certificate_granted() %}
+                                        <a href="{{ result.results_image_url }}">Open certificate</a>
+                                    {% elif result.results_image_url and not result.lab_item_results and not result.certificates %}
                                         <div class="flex-shrink-0 result-main-image">
                                             <button type="button"
                                                     class="btn btn-link p-0 border-0"

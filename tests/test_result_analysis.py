@@ -178,13 +178,13 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertIn('href="https://lab.example/report"', body)
         self.assertIn(f'href="/result-attachments/{published_file.id}?download=1"', body)
         self.assertNotIn('Back to My Results', body)
-        with patch('app.routes.generate_result_image_presigned_url', return_value='https://storage.example/signed') as sign:
+        with patch('app.public_certificates.rendered_certificate', return_value=('pdf', b'watermarked')) as render:
             for url in public_urls[1:]:
                 with self.subTest(anonymous_file=url):
                     response = request(guest, 'get', url)
-                    self.assertEqual(response.status_code, 302)
-                    self.assertEqual(response.location, 'https://storage.example/signed')
-            self.assertEqual(sign.call_count, 3)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.data, b'watermarked')
+            self.assertEqual(render.call_count, 3)
 
         for url in [
             f'/public-results/{draft.id}', f'/result-image/public/{draft.id}',
@@ -271,10 +271,11 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertIn('99.4%', cards[1])
         self.assertNotIn('0.2 EU/mL', cards[1])
         self.assertIn('Endotoxin.pdf', client.get('/my-results').get_data(as_text=True))
-        with patch('app.routes.generate_result_image_presigned_url', return_value='https://files.example/report') as sign:
+        with patch('app.public_certificates.rendered_certificate', return_value=('pdf', b'watermarked')) as render:
             response = client.get(f'/result-attachments/{hplc.id}?download=1')
-        self.assertEqual(response.location, 'https://files.example/report')
-        sign.assert_called_once_with('reports/one.pdf', download_name='HPLC.pdf')
+        self.assertEqual(response.data, b'watermarked')
+        self.assertIn('attachment; filename=HPLC.pdf', response.headers['Content-Disposition'])
+        render.assert_called_once_with(result.id, 'reports/one.pdf', self.user.id)
         client.post(url, data={'action': 'remove', 'attachment_id': hplc.id})
         self.assertEqual(result.results_image_key, 'reports/two.pdf')
         self.assertEqual(client.get(f'/result-attachments/{hplc.id}').status_code, 404)
@@ -642,10 +643,10 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertEqual([entry.storage_key for entry in ResultFileDeletion.query.all()], [old_key])
         self.assertEqual(result.publication_status, 'published')
         self.assertIn('Result name: Updated COA', send_message.call_args.args[1])
-        with patch('app.routes.generate_result_image_presigned_url', return_value='https://files.example/current') as sign:
+        with patch('app.public_certificates.rendered_certificate', return_value=('pdf', b'watermarked')) as render:
             response = client.get(f'/result-image/public/{result.id}')
-        self.assertEqual(response.location, 'https://files.example/current')
-        sign.assert_called_once_with(new_key)
+        self.assertEqual(response.data, b'watermarked')
+        render.assert_called_once_with(result.id, new_key, self.user.id)
 
     @patch('app.telegram_result_review.edit_telegram_message', return_value=True)
     def test_telegram_approval_distinguishes_stale_certificate_drafts_from_requested_removal(self, edit_message):

@@ -20,6 +20,7 @@ class StorageReadError(RuntimeError):
     """Raised when a private object cannot be read safely."""
 
 
+MAX_CERTIFICATE_BYTES = 50 * 1024 * 1024
 _DEFAULT_ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP", "GIF", "PDF"}
 _IMAGE_FORMAT_META = {
     "JPEG": ("jpg", "image/jpeg"),
@@ -124,20 +125,24 @@ def storage_is_ready():
     )
 
 
-def _build_client(settings):
+def _build_client(settings, *, unsigned=False):
     try:
         import boto3
+        from botocore import UNSIGNED
         from botocore.client import Config
     except Exception as exc:
         raise StorageConfigurationError('Object storage libraries are not installed. Run pip install -r requirements.txt.') from exc
 
+    options = {"s3": {"addressing_style": "path" if settings["force_path_style"] else "virtual"}}
+    if unsigned:
+        options["signature_version"] = UNSIGNED
     return boto3.client(
         "s3",
         region_name=settings["region"] or None,
         endpoint_url=settings["endpoint_url"] or None,
         aws_access_key_id=settings["access_key_id"],
         aws_secret_access_key=settings["secret_access_key"],
-        config=Config(s3={"addressing_style": "path" if settings["force_path_style"] else "virtual"}),
+        config=Config(**options),
     )
 
 
@@ -215,6 +220,8 @@ def _build_object_key(settings, category, ext):
 
 
 def upload_result_image(file_storage, category):
+    from .abuse_protection import public_certificate_protection_enabled
+
     settings = get_storage_settings()
     _assert_configured(settings)
 
@@ -222,14 +229,15 @@ def upload_result_image(file_storage, category):
     object_key = _build_object_key(settings, category, ext)
 
     client = _build_client(settings)
+    private_certificate = category == 'public-results' and public_certificate_protection_enabled()
     put_kwargs = {
         "Bucket": settings["bucket"],
         "Key": object_key,
         "Body": payload,
         "ContentType": content_type,
-        "CacheControl": "public, max-age=31536000",
+        "CacheControl": "private, no-store" if private_certificate else "public, max-age=31536000",
     }
-    if settings["make_public"]:
+    if settings["make_public"] and not private_certificate:
         put_kwargs["ACL"] = "public-read"
 
     try:
@@ -320,13 +328,13 @@ def read_result_file(object_key, max_bytes):
     client = _build_client(settings)
     try:
         response = client.get_object(Bucket=settings['bucket'], Key=object_key)
-        declared_length = int(response.get('ContentLength') or 0)
-        if declared_length and declared_length > max_bytes:
-            raise StorageReadError('The result file exceeds the analysis size limit.')
-        body = response['Body']
-        payload = body.read(max_bytes + 1)
+        with response['Body'] as body:
+            declared_length = int(response.get('ContentLength') or 0)
+            if declared_length > max_bytes:
+                raise StorageReadError('The result file exceeds the configured size limit.')
+            payload = body.read(max_bytes + 1)
         if len(payload) > max_bytes:
-            raise StorageReadError('The result file exceeds the analysis size limit.')
+            raise StorageReadError('The result file exceeds the configured size limit.')
         if not payload:
             raise StorageReadError('The result file is empty.')
         return payload, str(response.get('ContentType') or '')
@@ -335,6 +343,29 @@ def read_result_file(object_key, max_bytes):
     except Exception as exc:
         current_app.logger.warning('Unable to read result object for analysis: %s', exc.__class__.__name__)
         raise StorageReadError('Unable to read the result file from storage.') from exc
+
+
+def result_file_is_public(object_key):
+    """Check whether the configured origin serves this object without credentials."""
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    settings = get_storage_settings()
+    _assert_configured(settings)
+    params = {'Bucket': settings['bucket'], 'Key': object_key}
+    try:
+        _build_client(settings).head_object(**params)
+    except (ClientError, BotoCoreError) as exc:
+        raise StorageReadError('Could not locate the original object.') from exc
+    try:
+        _build_client(settings, unsigned=True).head_object(**params)
+    except ClientError as exc:
+        status = exc.response.get('ResponseMetadata', {}).get('HTTPStatusCode')
+        if status in {401, 403, 404}:
+            return False
+        raise StorageReadError('Could not verify anonymous object access.') from exc
+    except BotoCoreError as exc:
+        raise StorageReadError('Could not verify anonymous object access.') from exc
+    return True
 
 
 def delete_result_image(object_key):

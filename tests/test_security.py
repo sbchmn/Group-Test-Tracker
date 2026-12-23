@@ -551,11 +551,11 @@ class SecurityTests(unittest.TestCase):
         self.assertIn("/login", anonymous_response.headers.get("Location", ""))
 
         self.client.post("/login", data={"username": "admin", "password": "secret"}, follow_redirects=True)
-        with patch("app.routes.generate_result_image_presigned_url", return_value="https://signed.example.com/public-image"):
+        with patch("app.public_certificates.rendered_certificate", return_value=("png", b"watermarked")):
             authed_response = self.client.get(f"/result-image/public/{public_result_id}", follow_redirects=False)
 
-        self.assertEqual(authed_response.status_code, 302)
-        self.assertEqual(authed_response.headers.get("Location"), "https://signed.example.com/public-image")
+        self.assertEqual(authed_response.status_code, 200)
+        self.assertEqual(authed_response.data, b"watermarked")
 
     def test_unpaid_member_cannot_see_group_test_results_until_paid(self):
         with self.app.app_context():

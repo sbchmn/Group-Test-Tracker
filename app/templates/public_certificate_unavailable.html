@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}Certificate unavailable{% endblock %}
+{% block content %}
+<h3>Certificate unavailable</h3>
+<p>The file could not be prepared. Try again shortly.</p>
+<a class="btn btn-primary" href="{{ request.full_path }}">Try again</a>
+<a class="btn btn-outline-secondary" href="{{ url_for('main.public_result_detail', result_id=result.id) }}">Back to result</a>
+{% endblock %}

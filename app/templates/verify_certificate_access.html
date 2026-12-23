@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Verify to open certificates{% endblock %}
+{% block content %}
+<div class="card mx-auto" style="max-width: 32rem">
+    <div class="card-body">
+        <h3>Verify to open certificates</h3>
+        <p>Complete the check to open certificates in this browser for {{ config.CERTIFICATE_GRANT_MINUTES }} minutes.</p>
+        <form method="post">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            {% set turnstile_action = 'certificate' %}
+            {% include '_turnstile.html' %}
+            <button type="submit" class="btn btn-primary">Continue</button>
+        </form>
+    </div>
+</div>
+{% endblock %}

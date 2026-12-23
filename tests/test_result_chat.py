@@ -299,3 +299,38 @@ def test_telegram_retry_revalidates_before_delivery(app, unpublish):
                 api.assert_called_once()
                 assert db.session.get(ResultChatState, 'reply:tg:6:-100:None:8')
         parse.assert_called_once()
+
+
+def test_ephemeral_question_stays_private_and_never_uses_request_host(app):
+    db.session.delete(NotificationConfig.query.filter_by(key='service_base_url').one())
+    db.session.commit()
+    config = {'qa_enabled': 'true', 'telegram_bot_username': 'BotName'}
+    message = {'chat': {'id': -100, 'type': 'supergroup'}, 'text': '@BotName Shed GB#3 Tirz 30',
+               'ephemeral_message_id': 25, 'entities': [{'type': 'mention', 'offset': 0, 'length': 8}]}
+    with app.test_request_context('/telegram/webhook', base_url='https://untrusted.example'), \
+            patch('app.result_chat._parse', return_value={
+                'action': 'search', 'terms': ['Tirz 30'], 'tags': ['Shed GB#3']}), \
+            patch('app.telegram_result_chat.send_telegram_interactive_message', return_value='26') as send:
+        assert handle(message, {'id': 5}, config, None)
+        assert send.call_args.kwargs['receiver_user_id'] == 5
+        assert send.call_args.kwargs['reply_markup'] is None
+        assert 'untrusted.example' not in str(send.call_args)
+
+
+def test_mismatched_analysis_cannot_surface_private_findings(app):
+    from app.models import ResultAnalysisRun, ResultAnalysisFinding
+
+    report = PublicResult.query.filter_by(id=1).one()
+    run = ResultAnalysisRun(group_test_id=GroupTest.query.one().id,
+                            attachment_id=report.result_attachments[0].id,
+                            source_kind='upload', source_reference='example.pdf',
+                            provider='openai', provider_model='fixture', status='applied')
+    run.findings.append(ResultAnalysisFinding(source_label='Mass', reported_value='private value',
+                                              evidence_text='fixture', confidence=1, proposed_action='create',
+                                              review_decision='accepted', reviewed_value='private value'))
+    db.session.add(run)
+    db.session.commit()
+    with patch('app.result_chat._parse', return_value={
+            'action': 'search', 'terms': ['Tirz 30'], 'tags': ['Shed GB#3']}):
+        answer = ask('s', 'tg:1', 'Shed GB#3 Tirz 30', mentioned=True)
+        assert '99.1%' in answer.text and 'private value' not in answer.text

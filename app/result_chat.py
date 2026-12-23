@@ -107,8 +107,9 @@ def _normalize(text, aliases):
     text = re.sub(r'[^a-z0-9.]+', ' ', text).strip()
     text = re.sub(r'\bgb\s*(\d+)\b', r'gb \1', text)
     text = re.sub(r'(\d)\s*(mg|mcg|ml|iu)\b', r'\1 \2', text)
-    for short, full in aliases.items():
-        text = re.sub(r'\b' + re.escape(short) + r'\b', lambda _: full, text)
+    # Expand once so aliases cannot recursively rewrite one another.
+    pattern = '|'.join(re.escape(short) for short in sorted(aliases, key=len, reverse=True))
+    text = re.sub(r'\b(?:' + pattern + r')\b', lambda match: aliases[match.group()], text)
     # Older titles often omit mg, e.g. "Tirz 30 (Endo)".
     for compound in set(aliases.values()):
         text = re.sub(r'(\b' + re.escape(compound) + r'\s+\d+(?:\.\d+)?)\b(?!\.\d|\s+(?:mg|mcg|ml|iu|g)\b)',
@@ -253,13 +254,13 @@ def _search(query, config, selected=None):
             size = 1450 // len(shown) - len(detail)
             detail += '\n' + (findings if len(findings) <= size else findings[:size] + '…')
         lines.append(detail)
-        url = public_url('main.public_result_detail', config=config, result_id=row.id)
+        url = public_url('main.public_result_detail', config=config, fallback=False, result_id=row.id)
         if url:
             links.append((label, url))
     if not tags and len(shown) == 1:
         tag_options = {tag.id: tag.name for tag in shown[0].tags if not tag.hidden_from_bots}
     for key, name in list(tag_options.items())[:4]:
-        url = public_url('main.tag_results', config=config, tag_id=key)
+        url = public_url('main.tag_results', config=config, fallback=False, tag_id=key)
         if url:
             links.append((f'All results · {name}', url))
     if not links:

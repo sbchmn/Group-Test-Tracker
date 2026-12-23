@@ -6,17 +6,25 @@ from .saas import entitlement_enabled
 from .telegram_client import TelegramFailure
 
 
+def _allowed(config, chat, kind, thread, linked):
+    from .routes import _builtin_publicresults_scope_allowed
+
+    return (config.get('qa_enabled') == 'true'
+            and config.get('builtin_publicresults_enabled', 'true') == 'true'
+            and entitlement_enabled('result_analysis')
+            and (kind != 'private' or linked is not None)
+            and (linked is None or linked.is_active)
+            and _builtin_publicresults_scope_allowed(chat, kind, thread))
+
+
 def current(workflow):
-    from .routes import _config_values_map, _telegram_linked_user, _builtin_publicresults_scope_allowed
+    from .routes import _config_values_map, _telegram_linked_user
 
     config = _config_values_map()
     chat, kind, thread = workflow['chat'], workflow['chat_type'], workflow['thread']
     linked = _telegram_linked_user(workflow['user'], chat if kind == 'private' else None)
-    if (config.get('qa_enabled') != 'true' or config.get('builtin_publicresults_enabled', 'true') != 'true'
-            or not entitlement_enabled('result_analysis')
-            or (config.get('qa_private') == 'true') != workflow['private']
-            or (kind == 'private' and not linked) or (linked and not linked.is_active)
-            or not _builtin_publicresults_scope_allowed(chat, kind, thread)):
+    if (not _allowed(config, chat, kind, thread, linked)
+            or (config.get('qa_private') == 'true' and not workflow['private'])):
         return False
     if not workflow['lookup']:
         return True
@@ -39,17 +47,14 @@ def _mention(message, username):
 
 
 def handle(message, sender, config, linked_user, choice=None):
-    from .routes import _builtin_publicresults_scope_allowed
-
     chat = message.get('chat') or {}
     chat_id = chat.get('id')
     kind = chat.get('type')
     thread = message.get('message_thread_id')
     user = sender.get('id')
-    if (not user or sender.get('is_bot') or kind not in ('private', 'group', 'supergroup')
-            or config.get('qa_enabled') != 'true' or config.get('builtin_publicresults_enabled', 'true') != 'true'
-            or (kind == 'private' and not linked_user) or (linked_user and not linked_user.is_active)
-            or not _builtin_publicresults_scope_allowed(chat_id, kind, thread)):
+    if (not user or sender.get('is_bot') or message.get('sender_chat')
+            or kind not in ('private', 'group', 'supergroup')
+            or not _allowed(config, chat_id, kind, thread, linked_user)):
         return False
     question = _mention(message, config.get('telegram_bot_username')) if not choice else None
     parent = message if choice else message.get('reply_to_message') or {}
@@ -61,6 +66,9 @@ def handle(message, sender, config, linked_user, choice=None):
                  reply, choice, mentioned=question is not None)
     if not answer:
         return False
+    # An ephemeral question or reply must never cause a public response.
+    if message.get('ephemeral_message_id') or parent.get('ephemeral_message_id'):
+        answer.private = True
     keyboard = [[{'text': name[:64], 'callback_data': 'qa:' + value}] for name, value in answer.choices]
     keyboard.extend([{'text': name[:64], 'url': url}] for name, url in answer.links)
     workflow = {

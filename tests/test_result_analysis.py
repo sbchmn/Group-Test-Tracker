@@ -1403,6 +1403,66 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertEqual(processed.usage_json['request_id'], 'request-1')
         self.assertEqual(len(processed.findings), 1)
 
+    @patch('app.telegram_result_review.notify_review_ready')
+    @patch('app.result_analysis.jobs.acquire_run_source')
+    @patch('app.result_analysis.jobs.build_provider')
+    def test_web_reanalysis_keeps_published_telegram_result_visible(self, build_provider, acquire_source, notify_review):
+        result = PublicResult(title='Published Telegram report', results_link='https://lab.example/report',
+                              created_by=self.user.id, submission_platform='telegram')
+        db.session.add(result)
+        db.session.commit()
+        client = self.app.test_client()
+        client.post('/login', data={'username': self.user.username, 'password': 'secret-pass'})
+        queue_url = f'/admin/result-analysis/public-result/{result.id}/queue/link'
+        self.assertEqual(client.post(queue_url).status_code, 302)
+        acquire_source.return_value = AnalysisDocument('image/png', b'png-bytes', 'a' * 64)
+        provider = build_provider.return_value
+        provider.capabilities = ProviderCapabilities(True, ('image/png',))
+        provider.analyze.return_value = AnalysisExtraction(
+            extraction_payload([finding('Purity', 'Purity', '99.4%')]), 'test-model',
+        )
+        run = process_next_run()
+        self.assertEqual(run.status, 'needs_review')
+        self.assertIn(result.title, client.get('/my-results').get_data(as_text=True))
+        response = client.post(f'/admin/result-analysis/{run.id}/apply',
+                               data={f'accept_{run.findings[0].id}': 'yes'})
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('99.4%', client.get('/my-results').get_data(as_text=True))
+
+        self.assertEqual(client.post(queue_url).status_code, 302)
+        acquire_source.side_effect = SourceError('Invalid report source.')
+        self.assertEqual(process_next_run().status, 'failed')
+        self.assertEqual(result.publication_status, 'published')
+        notify_review.assert_not_called()
+
+    def test_web_editor_shows_and_changes_publication_status(self):
+        for platform, original_status in [('telegram', 'needs_review'), (PublicResult.TELEGRAM_DRAFT, 'published')]:
+            with self.subTest(platform=platform):
+                result = PublicResult(title=f'Report from {platform}', results_link='https://lab.example/report',
+                                      created_by=self.user.id, submission_platform=platform,
+                                      publication_status=original_status)
+                db.session.add(result)
+                db.session.commit()
+                posted_at = result.posted_at
+                client = self.app.test_client()
+                client.post('/login', data={'username': self.user.username, 'password': 'secret-pass'})
+                edit_url = f'/admin/public-results/{result.id}/edit'
+                page = client.get(edit_url).get_data(as_text=True)
+                self.assertIn('Publication status', page)
+                self.assertIn(original_status.replace('_', ' ').title() + '</span>', page)
+                form = {'title': result.title, 'results_link': result.results_link}
+
+                self.assertEqual(client.post(edit_url, data=form).status_code, 302)
+                self.assertEqual(result.publication_status, original_status)
+                self.assertEqual(client.post(edit_url, data=dict(form, publication_change='unpublished')).status_code, 302)
+                self.assertEqual(result.publication_status, 'unpublished')
+                self.assertEqual(client.get(edit_url).status_code, 200)
+                self.assertNotIn(result.title, client.get('/my-results').get_data(as_text=True))
+                self.assertEqual(client.post(edit_url, data=dict(form, publication_change='published')).status_code, 302)
+                self.assertEqual(result.publication_status, 'published')
+                self.assertEqual(result.posted_at, posted_at)
+                self.assertIn(result.title, client.get('/my-results').get_data(as_text=True))
+
     @patch('app.result_analysis.jobs.acquire_run_source')
     @patch('app.result_analysis.jobs.build_provider')
     def test_manual_run_bypasses_completed_source_duplicate(self, build_provider, acquire_source):

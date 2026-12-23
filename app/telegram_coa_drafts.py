@@ -90,7 +90,10 @@ def stage_upload(draft, upload, user, uploaded_keys):
         _check_duplicates(target, files)
     db.session.flush()
     for item in files:
-        enqueue_analysis(draft, 'upload', requested_by_id=user.id, attachment=item, commit=False)
+        try:
+            enqueue_analysis(draft, 'upload', requested_by_id=user.id, attachment=item, commit=False)
+        except (PermissionError, ValueError) as exc:
+            raise DraftError(str(exc)) from exc
 
 
 def set_replacement(draft, incoming, existing):

@@ -63,6 +63,19 @@ def _target_context(run):
     )
 
 
+def _set_telegram_submission_status(run, status):
+    # Match the review flow's lock order by locking the result before flushing the run.
+    with db.session.no_autoflush:
+        result = run.public_result
+        if result is None or result.submission_platform != 'telegram':
+            return False
+        result = db.session.get(PublicResult, result.id, with_for_update=True, populate_existing=True)
+    if result is None or result.publication_status not in {'queued', 'needs_review', 'failed'}:
+        return False
+    result.publication_status = status
+    return True
+
+
 def _fail_run(run, code, message, transient=False):
     if _discarded_draft_source(run):
         _skip_removed_source(run)
@@ -77,8 +90,7 @@ def _fail_run(run, code, message, transient=False):
     else:
         run.status = 'failed'
         run.completed_at = datetime.utcnow()
-        if run.public_result and run.public_result.submission_platform == 'telegram':
-            run.public_result.publication_status = 'failed'
+        _set_telegram_submission_status(run, 'failed')
     db.session.commit()
 
 
@@ -150,12 +162,11 @@ def process_run(run):
             _skip_removed_source(run)
             return run
         persist_extraction(run, extraction)
-        if run.public_result and run.public_result.submission_platform == 'telegram':
-            run.public_result.publication_status = 'needs_review'
+        notify_telegram = _set_telegram_submission_status(run, 'needs_review')
         run.lease_token = None
         run.lease_expires_at = None
         db.session.commit()
-        if run.public_result and run.public_result.submission_platform == 'telegram':
+        if notify_telegram:
             try:
                 from ..telegram_result_review import notify_review_ready
                 notify_review_ready(run)

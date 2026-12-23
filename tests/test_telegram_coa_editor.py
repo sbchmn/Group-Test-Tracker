@@ -2,11 +2,17 @@
 
 import io
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 
 from app import create_app, db
 from app.models import NotificationConfig, PublicResult, ResultAnalysisFinding, ResultAnalysisRun, Tag, TelegramInteraction, User
+from app.result_analysis.jobs import process_next_run
+from app.result_analysis.types import AnalysisDocument, AnalysisExtraction, ProviderCapabilities
 from app.result_attachments import active_attachments, add_attachment, certificate_report_context
+from app.telegram_interactions import cleanup_due_interactions
+from app.telegram_responses import process_next_response
+from tests.test_result_analysis import extraction_payload, finding
 from tests.telegram_fixtures import TelegramWorkflowClient, telegram_update
 
 
@@ -209,6 +215,47 @@ class TelegramCOAEditorTests(unittest.TestCase):
         self.assertEqual(certificate_report_context(target)['certificate_findings'],
                          {runs[0].attachment_id: {'Purity': '99%'}, runs[1].attachment_id: {'Purity': '98%'}})
         self.assertFalse(any(payload.get('chat_id') == '42' for _, payload in self.calls))
+
+    @patch('app.result_analysis.jobs.acquire_run_source')
+    @patch('app.result_analysis.jobs.build_provider')
+    def test_group_update_cleans_prompts_and_refreshes_open_certificate(self, build_provider, acquire_source):
+        target = self.published_result()
+        editor = self.entry(41, -1001, 'pick', thread=7)
+        entry = db.session.get(TelegramInteraction, editor.context_json['entry'])
+        self.assertIsNotNone(entry.closed_at)
+        self.message(41, -1001, thread=7, text='https://lab.example/coa',
+                     reply_to_message={'message_id': int(entry.bot_message_id)})
+        self.assertEqual(PublicResult.query.count(), 1)
+        self.callback(41, -1001, editor.bot_message_id, f'choose:{target.id}', thread=7, ephemeral=True)
+        draft = PublicResult.query.filter_by(publication_status='draft').one()
+        self.callback(41, -1001, editor.bot_message_id, 'upload', thread=7, ephemeral=True)
+        input_prompt = int(editor.context_json['input_prompt'])
+        self.message(41, -1001, thread=7, ephemeral_message_id=903, message_id=0,
+                     document={'file_id': 'extra', 'file_name': 'extra.pdf'})
+        run = draft.analysis_runs.one()
+        self.assertEqual(run.status, 'queued')
+        self.callback(41, -1001, editor.bot_message_id, f'report:{run.attachment_id}:1', thread=7, ephemeral=True)
+
+        acquire_source.return_value = AnalysisDocument('application/pdf', b'fixture', 'a' * 64)
+        provider = build_provider.return_value
+        provider.capabilities = ProviderCapabilities(True, ('application/pdf',))
+        provider.analyze.return_value = AnalysisExtraction(
+            extraction_payload([finding('Purity', 'Purity', '99.4%')]), 'test-model',
+        )
+        self.assertEqual(process_next_run().status, 'needs_review')
+        while process_next_response():
+            pass
+        edits = [payload for method, payload in self.calls if method == 'editEphemeralMessageText']
+        self.assertIn('Findings ready', edits[-1]['text'])
+        self.assertIn('Purity: 99.4%', str(edits[-1]['reply_markup']))
+
+        TelegramInteraction.query.filter_by(kind='coa_cleanup').update({'next_attempt_at': datetime.utcnow()})
+        db.session.commit()
+        cleanup_due_interactions()
+        self.assertTrue(any(method == 'deleteMessage' and str(payload['message_id']) == entry.bot_message_id
+                            for method, payload in self.calls))
+        self.assertTrue(any(method == 'deleteEphemeralMessage' and payload['ephemeral_message_id'] == input_prompt
+                            for method, payload in self.calls))
 
     def test_stale_update_and_rejection_leave_public_result_intact(self):
         target = self.published_result()

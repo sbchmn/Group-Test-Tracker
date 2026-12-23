@@ -1,0 +1,271 @@
+"""Only explicit admin commands write knowledge. Answer from current notes, expanding common abbreviations locally."""
+
+import re
+from hashlib import sha256
+
+from sqlalchemy.exc import IntegrityError
+
+from . import db
+from .models import BotFactTerm, PublicBotFact, User
+from .peptides import BATCH, norm
+
+HELP = (
+    'Use /learn followed by a fact safe to publish in every enabled chat on both platforms. '
+    'Use /learn list or /learn forget ID to review or withdraw a fact.'
+)
+DENIED = 'Only a linked, active application administrator can manage public bot facts.'
+
+
+def manage(platform, sender, instruction):
+    identity = {'tg': User.telegram_user_id, 'dc': User.discord_user_id}[platform]
+    admin = User.query.filter(
+        identity == str(sender), User.is_active.is_(True), User.is_admin.is_(True)
+    ).first()
+    if not admin or not sender:
+        return DENIED
+    body = ' '.join((instruction or '').split())
+    active = PublicBotFact.query
+    if not body or body.casefold() == 'help':
+        return HELP
+    if match := re.fullmatch(r'list(?: ([1-9]\d{0,6}))?', body, re.I):
+        page = int(match[1] or 1)
+        rows = active.order_by(PublicBotFact.id.desc()).offset((page - 1) * 2).limit(3).all()
+        lines = [f'#{r.id} · {r.body}' for r in rows[:2]]
+        if len(rows) > 2:
+            lines.append(f'Next page — /learn list {page + 1}')
+        return '\n\n'.join(lines) or 'No public facts on this page.'
+    if match := re.fullmatch(r'forget #?(\d{1,9})', body, re.I):
+        row = active.filter_by(id=int(match[1])).first()
+        if not row:
+            return 'That fact is no longer available.'
+        remove(row)
+        db.session.commit()
+        return f'Withdrew fact #{row.id} from both bots.'
+    if re.match(r'^(?:list|forget|help)\b', body, re.I):
+        return HELP
+    return publish(admin, body)
+
+
+def remove(row):
+    db.session.execute(db.delete(BotFactTerm).where(BotFactTerm.fact_id == row.id))
+    db.session.delete(row)
+
+
+def publish(admin, body, row=None):
+    body = ' '.join(body.split())
+    if not admin.is_active or not admin.is_admin:
+        return DENIED
+    if not body or len(body) > 600 or re.search(r'https?://|www\.|@|<[#&!]|^/', body, re.I):
+        return 'Please supply a public fact of up to 600 characters without links, commands or mentions.'
+    digest = sha256(body.casefold().encode()).hexdigest()
+    existing = PublicBotFact.query.filter_by(fingerprint=digest).first()
+    if existing and (row is None or existing.id != row.id):
+        return f'Fact #{existing.id} is already public.'
+    fact = row or PublicBotFact(created_by=admin.id)
+    fact.body = body
+    fact.fingerprint = digest
+    fact.updated_by = admin.id
+    db.session.add(fact)
+    try:
+        db.session.flush()
+        if row is not None:
+            db.session.execute(db.delete(BotFactTerm).where(BotFactTerm.fact_id == fact.id))
+        keys = _index_terms(norm(body))
+        if keys:
+            db.session.execute(db.insert(BotFactTerm), [dict(term=t, fact_id=fact.id) for t in keys])
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return 'That fact was already submitted.'
+    return f'Published fact #{fact.id} for both bots. To withdraw it, use /learn forget {fact.id}.'
+
+
+TOPICS = {
+    'origin': r'\b(?:start(?:ed)?|founded|founding|history|origins?|began|begin|originally|created|formed)\b',
+    'moq': r'\b(?:qualif(?:ied|y)|moq|minimum order(?: quantity)?|met the minimum|reached the minimum)\b',
+    'coverage': r'\b(?:m/p/e|tests? (?:were|did|included|covered|performed|ran)|testing (?:was|did|included|on|for|performed)|tested for|mass (?:and )?purity (?:and )?endotoxin)\b',
+}
+STOP = set(
+    'about have that what where which when were were why does did are how can who the for from with and tell '
+    'please been was there this those them their has had any fact facts know remember admin group items '
+    'reached reach minimum order quantity'.split()
+)
+LAB = re.compile(
+    r'\b(?:purity|mass|value|reading|measured|results?|certificates?|coas?|net content|turn out|links?)\b'
+)
+
+
+def tokens(text):
+    return {word for word in re.findall(r'[a-z0-9]+', text) if len(word) > 2 and word not in STOP}
+
+
+def _index_terms(text):
+    keys = {'word:' + token[:70] for token in tokens(text)}
+    keys.update('gb:' + batch[:70] for batch in BATCH.findall(text))
+    keys.update('topic:' + topic for topic, pattern in TOPICS.items() if re.search(pattern, text))
+    # Literal first letters survive alias changes without reindexing every note.
+    keys.update('initial:' + ch for ch in re.findall(r'(?<!\w)\w', text))
+    return keys
+
+
+def _candidates(batch, topics, terms, requested, cat):
+    # Each constraint is checked again against the original text below.
+    if batch:
+        keys = {'gb:' + min(batch)[:70]}
+    elif topics:
+        keys = {'topic:' + min(topics)}
+    elif requested:
+        names = set(requested[0]['names'])
+        keys = {
+            'initial:' + alias[0]
+            for mapping in (cat.names, cat.codes)
+            for alias, rules in mapping.items()
+            if alias and any(n in names for n, _, _ in rules)
+        }
+    else:
+        keys = {'word:' + token[:70] for token in terms}
+    if not keys:
+        return ()
+    ids = db.select(BotFactTerm.fact_id).where(BotFactTerm.term.in_(keys))
+    return (
+        db.session.query(PublicBotFact.id, PublicBotFact.body)
+        .filter(PublicBotFact.id.in_(ids))
+        .order_by(PublicBotFact.id.desc())
+        .yield_per(64)
+    )
+
+
+def lookup(text, cat, context, ai):
+    """Return references only. Never send taught text to the parser or let it select IDs."""
+    action = ai.get('action')
+    topics = {key for key, pattern in TOPICS.items() if re.search(pattern, text)}
+    if LAB.search(text) and not topics:
+        return None
+    if not topics and action == 'fact' and ai.get('topic') in TOPICS:
+        topics.add(ai['topic'])
+    prior = context.get('query', {})
+    if prior.get('facts') and not topics:
+        if re.search(r'\b(?:which ones|which items|did they)\b', text):
+            topics.add('moq')
+        elif BATCH.search(text) and 'what about' in text:
+            topics.update(prior.get('topics', []))
+    if (
+        not topics
+        and action != 'fact'
+        and not re.search(r'\b(?:who|when|why|where|what|tell|remember|know)\b', text)
+    ):
+        return None
+    if re.search(r'\b(?:inject|dose|dosing|dosage)\b', text):
+        return None
+    batch = set(BATCH.findall(text))
+    inherited_group = ''
+    if not batch and (
+        re.search(r'\b(?:those|that|it|there|they|them|which items|which ones|qualified|same)\b', text)
+        or (prior.get('facts') and ai.get('continuation'))
+    ):
+        for tag in context.get('query', {}).get('tags', []):
+            batch.update(BATCH.findall(tag))
+            inherited_group = tag.partition('gb ')[0].strip()
+    terms = tokens(text)
+
+    def group_name(value):
+        match = re.search(r'(\w+) gb \d+\b', value)
+        if match and match[1] not in {
+            'for',
+            'on',
+            'about',
+            'in',
+            'from',
+            'the',
+            'did',
+            'was',
+            'at',
+            'of',
+            'during',
+            'with',
+            'and',
+            'had',
+            'testing',
+            'tests',
+            'which',
+            'to',
+            'reached',
+            'moq',
+        }:
+            return match[1]
+        return ''
+
+    group = group_name(text) or inherited_group
+    requested = cat.parse(text)['hits']
+    if (
+        requested
+        and not topics
+        and (action != 'fact' or not re.search(r'\b(?:about|know|who|where|when|why|history|what is)\b', text))
+    ):
+        return None
+    best, ranked = -1, []
+    for row in _candidates(batch, topics, terms, requested, cat):
+        body = norm(row.body)
+        if group and group_name(body) and group != group_name(body):
+            continue
+        if batch and not batch.issubset(BATCH.findall(body)):
+            continue
+        if topics and not all(re.search(TOPICS[t], body) for t in topics):
+            continue
+        product_hits = cat.parse(body)['hits']
+        if any(
+            not any(
+                set(a['names']).intersection(b['names'])
+                and (not a['strength'] or a['strength'] == b['strength'])
+                for b in product_hits
+            )
+            for a in requested
+        ):
+            continue
+        overlap = terms & tokens(body)
+        if group and group_name(body) == group:
+            overlap.add('matched group')
+        if not topics and len(overlap) < min(2, max(1, len(terms))) and not (action == 'fact' and requested):
+            continue
+        if 'origin' in topics and not (
+            overlap - {'history', 'origins', 'start', 'started', 'founded'} or requested or batch
+        ):
+            continue
+        score = len(overlap)
+        if score > best:
+            best, ranked = score, []
+        if score == best and len(ranked) < 2:
+            ranked.append(row.id)
+    if not ranked:
+        return {'action': 'fact', 'facts': []} if topics or action == 'fact' else None
+    return {
+        'action': 'fact',
+        'facts': ranked,
+        'tags': [(group + ' gb ' + n).strip() for n in sorted(batch)],
+        'topics': sorted(topics),
+    }
+
+
+def render(ids, topics):
+    if not ids:
+        return 'I don’t have a published admin note about that.'
+    rows = PublicBotFact.query.filter(PublicBotFact.id.in_(ids)).order_by(PublicBotFact.id.desc())
+    answers = []
+    for row in rows:
+        body = row.body
+        if topics == ['moq']:
+            # Keep the complete statement when no sentence independently lists qualifying items.
+            statements = re.split(r'(?<=[.!?])\s+', body)
+            qualified = [
+                s
+                for s in statements
+                if re.search(r'\b(?:reached|met) (?:the )?(?:MOQ|minimum order quantity)[.!?]?$', s, re.I)
+                and not re.search(r'\b(?:that|which) (?:reached|met)\b', s, re.I)
+            ]
+            if qualified:
+                body = ' '.join(qualified)
+        body = re.sub(r'\bM/P/E\b(?: testing)?', 'mass, purity and endotoxin testing', body, flags=re.I)
+        body = re.sub(r'\bMOQ\b', 'the minimum order quantity', body, flags=re.I)
+        body = re.sub(r'\bthe the minimum', 'the minimum', body, flags=re.I)
+        answers.append(f'{body}\n— Admin note #{row.id}')
+    return '\n\n'.join(answers) or 'I don’t have a published admin note about that.'

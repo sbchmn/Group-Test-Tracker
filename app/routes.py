@@ -2191,6 +2191,7 @@ def _can_user_view_group_test_results(test, user):
 
 
 TELEGRAM_RESERVED_COMMANDS = {
+    '/learn',
     '/start',
     '/help',
     '/tests',
@@ -3132,6 +3133,16 @@ def _handle_telegram_update(dispatched, config_map):
         db.session.commit()
         return jsonify({'ok': True})
     normalized_command_text = f'{command} {command_args}'.strip() if command else text
+    if command == '/learn':
+        from .bot_facts import manage
+        if message.get('sender_chat') or not entitlement_enabled('result_analysis'):
+            return jsonify({'ok': True})
+        if chat_type == 'private' and telegram_user_id and chat_id == telegram_user_id:
+            response = manage('tg', telegram_user_id, command_args)
+        else:
+            response = 'Send /learn to the bot privately to manage public facts.'
+        send_telegram_chat_message(chat_id, response, message_thread_id=message_thread_id)
+        return jsonify({'ok': True})
     if command == '/submitcoa' and _builtin_submitcoa_scope_allowed(chat_id, chat_type, message_thread_id):
         if potential_user is None:
             send_telegram_chat_message(chat_id, 'Your Telegram account must be linked before submitting a COA.', message_thread_id=message_thread_id)
@@ -5082,6 +5093,8 @@ _ANALYSIS_SECRET_PLACEHOLDER = '••••••••••••'
 def result_analysis_config():
     if not entitlement_enabled('result_analysis'):
         abort(404)
+    from .models import PublicBotFact
+    facts = PublicBotFact.query.order_by(PublicBotFact.updated_at.desc(), PublicBotFact.id.desc()).all()
     form = ResultAnalysisSettingsForm()
     configs = {config.key: config.value for config in NotificationConfig.query.all()}
     effective = get_analysis_settings()
@@ -5101,7 +5114,7 @@ def result_analysis_config():
                 value = 0
             if not minimum <= value <= maximum:
                 flash(f'{getattr(form, name).label.text} must be between {minimum} and {maximum}.', 'danger')
-                return render_template('admin/result_analysis_config.html', form=form, environment_keys=ENV_KEYS)
+                return render_template('admin/result_analysis_config.html', form=form, facts=facts, environment_keys=ENV_KEYS)
             parsed[name] = value
 
         values = {
@@ -5124,10 +5137,10 @@ def result_analysis_config():
         active_key = os.environ.get(ENV_KEYS[active]) or values.get(f'result_analysis_{active}_api_key')
         if form.enabled.data and values.get(f'result_analysis_{active}_enabled') != 'true':
             flash('The active provider must be enabled before automatic analysis can be enabled.', 'danger')
-            return render_template('admin/result_analysis_config.html', form=form, environment_keys=ENV_KEYS)
+            return render_template('admin/result_analysis_config.html', form=form, facts=facts, environment_keys=ENV_KEYS)
         if form.enabled.data and not active_key:
             flash('The active provider needs an API key before automatic analysis can be enabled.', 'danger')
-            return render_template('admin/result_analysis_config.html', form=form, environment_keys=ENV_KEYS)
+            return render_template('admin/result_analysis_config.html', form=form, facts=facts, environment_keys=ENV_KEYS)
         _save_notification_config_values(values)
         db.session.commit()
         flash('Result Analysis settings saved.', 'success')
@@ -5151,7 +5164,42 @@ def result_analysis_config():
         environment_keys=ENV_KEYS,
         configured={provider: bool(effective['providers'][provider]['api_key']) for provider in PROVIDERS},
         diagnostic_log=read_provider_diagnostics(),
+        facts=facts,
     )
+
+
+@main_bp.route('/admin/settings/result-analysis/facts', methods=['POST'])
+@login_required
+@admin_required
+def manage_bot_facts():
+    from .bot_facts import publish, remove
+    from .models import PublicBotFact
+
+    if not current_user.is_active or not entitlement_enabled('result_analysis'):
+        abort(404)
+    action = request.form.get('action')
+    if action not in ('add', 'edit', 'delete'):
+        abort(400)
+    fact = None
+    if action != 'add':
+        fact_id = request.form.get('id', type=int)
+        if not fact_id:
+            abort(400)
+        fact = PublicBotFact.query.filter_by(id=fact_id).with_for_update().first_or_404()
+        if request.form.get('version') != fact.fingerprint:
+            flash('This fact changed. Review the current text and try again.', 'warning')
+            return redirect(url_for('main.result_analysis_config', _anchor='bot-facts'))
+    if action == 'delete':
+        remove(fact)
+        db.session.commit()
+        flash('Deleted the fact from both bots.', 'success')
+    else:
+        message = publish(current_user, request.form.get('body', ''), fact)
+        if message.startswith('Published'):
+            flash('Saved the public fact for both bots.', 'success')
+        else:
+            flash(message, 'warning')
+    return redirect(url_for('main.result_analysis_config', _anchor='bot-facts'))
 
 
 @main_bp.route('/admin/settings/result-analysis/test/<provider>', methods=['POST'])

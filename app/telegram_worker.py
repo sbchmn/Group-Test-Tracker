@@ -8,7 +8,7 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from . import db
-from .models import TelegramDelivery, TelegramInbox
+from .models import ResultChatState, TelegramDelivery, TelegramInbox
 from .saas import subscription_access_allowed, subscription_is_readonly
 from .telegram_delivery import plan_next_digest, process_next_delivery, reconcile_digests
 from .telegram_queue import process_next_update, reap
@@ -17,7 +17,11 @@ from .telegram_responses import process_next_response
 
 def poll_inbox(maintenance=False):
     if maintenance:
-        reap(TelegramInbox, datetime.utcnow())
+        now = datetime.utcnow()
+        # The shared worker runs this every minute even without incoming questions.
+        # Reuse the inbox maintenance commit for both bots' expired state.
+        db.session.execute(db.delete(ResultChatState).where(ResultChatState.expires_at <= now))
+        reap(TelegramInbox, now)
     if subscription_is_readonly() or not subscription_access_allowed():
         return False
     return process_next_update()

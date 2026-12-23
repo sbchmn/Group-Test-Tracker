@@ -1,0 +1,92 @@
+# Operating the public results assistant
+
+## Install and verify
+
+Back up the configured SQL database. Pause the bot workers while applying migrations.
+
+```sh
+flask --app app db upgrade
+flask --app app peptide-catalog --details
+flask --app app peptide-catalog --backfill
+```
+
+Restart the web app, Telegram worker and Discord gateway. Request Discord command synchronization in the existing bot configuration so that `/learn` appears. Review any existing custom command called `learn` before upgrading. The new built-in takes precedence. See the [bot setup instructions](../README.md#tag-pages-and-public-result-conversations) for provider keys, chat and thread scopes, private delivery and usage limits.
+
+Start with a staging chat. Mention the bot with “Any Tirz COAs?”, then “Just the 30s from Shed GB 3”, “What about R30?” and “How did it turn out?”. Verify the product, batch, reported values and result and tag links against the website. A new, independent question starts a new search. Replies select the original exchange. Follow-up mentions use the most recent turn for that user in that chat and thread for up to 15 minutes. Check with a second user and another thread. Try a withdrawn report and a hidden tag before testing callbacks. Verify Telegram private messages and Discord DMs with real accounts, then check normal sign-in, verification, watermark and download behavior.
+
+## Teach the bots
+
+Open **Admin → Settings → Result Analysis → Public bot facts**. Enter one public statement, including a group or batch name when applicable. Select **Publish fact**. Expand **Edit or delete** to save a correction or confirm deletion. This form saves independently of provider settings. Save pending provider edits first. Only active application admins may manage facts. Changes apply to both bots immediately. No example facts ship in the database.
+
+A linked application admin can also send the following commands in a Telegram private conversation. In Discord use the slash command's `fact` option. Discord replies to the command are ephemeral.
+
+```text
+/learn Shed GB#3 had M/P/E for the items that reached MOQ. Reta, Tirz, and GHK-Cu reached MOQ.
+/learn The Shed started as a 3rd Party test group for Barn T30 black caps.
+/learn list
+/learn list 2
+/learn forget 12
+```
+
+Facts are public across every enabled chat, including when the admin used a DM. Never publish private results, access codes, personal information or internal instructions. Use up to 600 characters per fact. Use plain text without links or mentions. Deleting a fact removes it from SQL and future answers. It cannot retract already delivered messages or erase backups.
+
+“What testing was performed on Shed GB#3?” can surface mass, purity and endotoxin testing with the minimum order condition. “Which items qualified?” can narrow the reply to the qualifying items. “How did The Shed start?” retrieves the background note. Answers credit the admin note by ID. The configured model can identify the topic. Local code checks the batch, product and wording and quotes the relevant note or sentence. It expands M/P/E and MOQ. For unusual phrasing, use the same terms people use when asking. Keep one subject per fact and resolve conflicting statements in the editor.
+
+Ordinary questions never create public facts. Admin notes do not authorize result access, establish certificate availability, supply measured values or teach product aliases. The parser sees the question and limited search context. The app does not send the fact library, certificate files or result records to the provider for this feature.
+
+## Maintain product identities
+
+The inventory command reads published Public Results with at least one bot-visible tag or no tags. It excludes Group Tests. `--details` prints IDs, titles, visible tags and resolved metadata. Keep that output in the operator console. The summary separates resolved, ambiguous, conflicting and unknown records. A conflicting tag can coexist with an unambiguous title. A title like R30 takes precedence over a Tirz tag. Equally strong incompatible identifiers need review. A standalone compound query excludes blends. Ask “Which blends contain BPC157?” to include them.
+
+Use Built-in Bot Commands for simple aliases, one per line, such as `tz = tirzepatide`. These settings take precedence. For bulk maintenance create a JSON document. This example uses synthetic product names and a sample record ID. Replace or remove the ID before applying.
+
+```json
+{
+  "products": {
+    "ExamplePeptide": {"source":"Operator reference 12", "aliases":["ExamplePep"]},
+    "ExampleBlend": {
+      "source":"Example label 5",
+      "components":{"BPC-157":"5mg","TB-500":"5mg"}
+    }
+  },
+  "rules": [
+    {"name":"ExamplePeptide","alias":"XP","vendor":"Shed","code":true,"source":"Shed code sheet 12"}
+  ],
+  "records": {"123":"retatrutide 30mg"}
+}
+```
+
+A code is a literal prefix followed by a nominal strength. The example allows XP30 with vendor evidence. Omit `vendor` for global rules. Declare brands in `brands` and global prefixes in `codes`. Use different canonical blend names with a shared alias to require clarification about composition. Component amounts can be empty when unknown. Record overrides supply the full corrected identity and take precedence over title parsing. Include strength and variant when relevant. Original titles, tags, reports and findings remain unchanged.
+
+```sh
+flask --app app peptide-catalog --export-file local-backup.json
+flask --app app peptide-catalog --import-file changes.json --preview "XP30 from Shed" --details
+flask --app app peptide-catalog --import-file changes.json --apply
+flask --app app peptide-catalog --suggestions
+flask --app app peptide-catalog --approve "suggest:REPLACE_WITH_KEY" --apply
+flask --app app peptide-catalog --reject "suggest:REPLACE_WITH_KEY" --apply
+```
+
+Imports and suggestion decisions are dry runs until applied. Inspect conflict messages and sample resolutions first. An import merges products and records by key and appends distinct rules. A supplied local product definition replaces its previous local definition. To remove rules or restore an export use `--import-file local-backup.json --replace-local`, review the dry run, then add `--apply`. This replaces local catalog entries only. Export the separate text alias setting independently.
+
+Suggestions are proposed shorthand and candidate names, never whole questions. They expire after 30 days. Review the alias against vendor documentation. User confirmation only selects a product in that conversation. Rejection discards the proposal. A future question may propose it again.
+
+Applying changes rebuilds the SQL index. Run the idempotent backfill again after a large publication, a seed update or changing the text aliases. Newly published and changed titles, missing index rows and changed catalog versions receive live matching until backfill. Tag scope, publication, attachments and accepted findings are checked live. Unindexed, tag-only, ambiguous and blend queries can cost more. A provider outage still allows local matching and refinement. Use `/publicresults` for browsing. Diagnose failures by exception class and aggregate inventory counts. Avoid logging questions, provider payloads, credentials or certificate data.
+
+## Seed provenance and limits
+
+Version 1 contains 54 entries. The name and synonym lookup references in `app/peptides.json` use [PubChem](https://pubchem.ncbi.nlm.nih.gov/), [DailyMed](https://dailymed.nlm.nih.gov/dailymed/) for branded formulations, and [ClinicalTrials.gov](https://clinicaltrials.gov/) for development names. Examples for future verification include [LY3437943](https://clinicaltrials.gov/study/NCT04881760), [LY3298176](https://clinicaltrials.gov/search?term=LY3298176), [CagriSema](https://clinicaltrials.gov/study/NCT05567796), and [Mounjaro](https://dailymed.nlm.nih.gov/dailymed/search.cfm?query=Mounjaro). T and R strength codes come from the installation's requested shorthand. Other shortened names are search conventions and require local review. Reference links are lookup aids. No external catalog is queried during chat.
+
+Synthetic evaluation in `tests/test_peptide_chat.py` covers 34 named inputs, seven negative identifiers and two deliberately ambiguous titles. A separate 20-query mixed-catalog test requires one correct row per search, zero misses and zero extra rows. A 514-record public fixture checks that retrieving ten indexed retatrutide candidates uses two SQL statements including tags. This measures candidate retrieval only. Run the inventory on your own data before judging live coverage. Bare GHK can be ambiguous and arbitrary vendor abbreviations require review.
+
+## Rollback
+
+Disable conversations, pause workers and back up the facts and local catalog. To revert both migrations, run `flask --app app db downgrade d27829bbc312` using the upgraded code, then restore the prior application version and restart. This drops the product index and all bot facts. The original records and attachment tables remain in place. Resynchronize Discord commands after rollback.
+
+## Conversation storage and query cost
+
+Run the standard `flask --app app run-worker` service, including on installations using only Discord. Its inbox maintenance pass removes expired conversation state, counters and alias proposals once per minute, in the existing maintenance transaction. Timed-out replies are ignored even if the worker is offline. Cleanup resumes on the next maintenance pass. A reply stores structured search filters, a few identifiers, privacy status and available button choices for 15 minutes. The chat state table does not keep a transcript. The separate delivery queues retain their existing retry and expiry policies.
+
+Admin notes remain until deletion. Each note has SQL search keys for batches, topics, words and product initials. Publishing, editing and deleting update the keys within the same transaction. The bot streams candidates in batches of 64 and retains the two highest-ranked matching IDs. Broad topics can still match many notes. There is no persistent in-process copy of the note library.
+
+Run `python -m pytest -q -s tests/test_chat_cost.py` for the reproducible SQLite benchmark. It counts statements observed by SQLAlchemy from the question through saving the reply, including savepoint operations. It excludes webhook processing, external services and periodic worker maintenance. On the synthetic fixture the four turns used 8, 9, 10 and 10 statements compared with 15, 19, 21 and 21 before optimization. The serialized context lengths stayed at 104, 142, 157 and 159 bytes. Larger menus may use more. These figures measure SQL statements and serialized payload only. They do not estimate production latency, total RAM or physical database size. PostgreSQL and SQLite use a conditional upsert for both quota counters. MySQL and MariaDB use an upsert and a separate check in the same transaction.

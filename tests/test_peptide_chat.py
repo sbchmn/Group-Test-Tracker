@@ -1,0 +1,422 @@
+"""Synthetic public records and findings only."""
+
+from unittest.mock import patch
+
+import pytest
+
+from app import db
+from app.models import PublicResult, Tag
+from app.result_chat import ask, remember
+from app.routes import apply_tags_to_record
+from tests.test_result_chat import app
+
+
+@pytest.fixture
+def market(app):
+    PublicResult.query.update({'publication_status': 'pending'})
+    for title in (
+        'Nexora Test',
+        'Test',
+        'Test Tirz',
+        'Test Tags',
+        'R30 Flash Buy (08/2026)',
+        'New Public Result Image Test',
+        'Public Result 1',
+    ):
+        row = PublicResult(title=title, created_by=1)
+        db.session.add(row)
+        apply_tags_to_record(row, 'Shed GB#3')
+        if title.startswith('R30'):
+            apply_tags_to_record(row, 'Shed GB#3, Tirz')
+            row.item_results = [
+                {'name': 'Net Content', 'result': '31.51 mg'},
+                {'name': 'Purity', 'result': '99.90%'},
+            ]
+    db.session.commit()
+    assert len(PublicResult.query.filter_by(publication_status='published').all()) == 7
+    assert len(PublicResult.query.filter_by(title='R30 Flash Buy (08/2026)').one().tags) == 2
+
+
+def question(text, payload='{"action":"list"}', **kwargs):
+    with patch('app.result_chat.build_provider') as mock:
+        call = mock.return_value.client.with_options.return_value.responses.create
+        call.return_value.output_text = payload
+        return ask('s', 'tg:1', text, mentioned=True, **kwargs)
+
+
+@pytest.mark.parametrize(
+    'payload',
+    [
+        '{"action":"list"}',
+        '{"action":"list","terms":["tirzepatide"]}',
+        '```json\n{"action":"list","terms":["R30"]}\n```',
+        '{}',
+        'bad',
+    ],
+)
+def test_seven(market, payload):
+    answer = question('What certificates are available for tirzepatide?', payload)
+    assert 'Test Tirz' in answer.text
+    assert 'R30' not in str(answer.links) + answer.text
+    assert 'Nexora' not in answer.text
+
+
+def test_codes(market):
+    for text in ('I’m looking for T30 from Shed GB# 3', 'Sad, GHK from Shed GB #3'):
+        assert not question(text).links
+    for text in (
+        'what about Retatrutide 30 from Shed GB #3?',
+        'what results are available for R30?',
+        'how did R30 Flash Buy from Shed GB 3 turn out?',
+    ):
+        result = question(text)
+        assert 'R30 Flash Buy' in result.text and 'Tirz' not in str(result.links)
+    assert '31.51 mg' in result.text and '99.90%' in result.text
+
+
+def test_labeled_catalog():
+    from app.peptides import catalog
+
+    cat = catalog()
+    cases = {
+        'retatrutide': ['R30', 'R-30', 'R 30', 'r30mg', 'Reta 30', 'Retatrutide 30 mg', 'LY-3437943 0.03g'],
+        'tirzepatide': ['T30', 'T-30', 't30mg', 'Tirz 30[mg]', 'tirzepatide 30 mg', 'Mounjaro 30000 mcg'],
+        'BPC-157': ['BPC157 5mg', 'BPC-157 5 mg'],
+        'TB-500': ['TB500'],
+        'GHK-Cu': ['GHK-Cu', 'GHKCU'],
+        'KPV': ['KPV'],
+        'MOTS-c': ['mots c'],
+        'elamipretide': ['SS31', 'SS-31'],
+        'CJC-1295': ['CJC-1295 no DAC', 'CJC1295 with DAC'],
+        'ipamorelin': ['Ipamorelin'],
+        'tesamorelin': ['Tesa'],
+        'AOD-9604': ['AOD9604'],
+        'bremelanotide': ['PT-141'],
+        'Semax': ['Semax'],
+        'Selank': ['Selank'],
+        'semaglutide': ['Sema', 'Wegovy'],
+        'cagrilintide': ['AM-833'],
+        'survodutide': ['BI 456906'],
+    }
+    for name, samples in cases.items():
+        for title in samples:
+            product = cat.record(title, [])
+            assert product['name'] == name, title
+            expected = {'tirzepatide': '30 mg', 'retatrutide': '30 mg', 'BPC-157': '5 mg'}.get(name, '')
+            assert product['strength'] == expected, title
+    for unknown in ('GB#30', 'lot R30', 'model T30', 'R30a', 'R-2026/05', 'BPC1570', '08/2026'):
+        assert not cat.parse(unknown)['hits']
+    assert cat.record('GHK', [])['status'] == 'ambiguous'
+    assert cat.record('R30 T30', [])['status'] == 'ambiguous'
+    assert cat.record('R30', ['Tirz'])['status'] == 'conflicting'
+    assert cat.record('CJC-1295 no DAC 5mg', [])['strength'] == '5 mg'
+    assert cat.record('Tirz 10x2.5mg/vial', [])['pack'] == '10'
+    assert cat.record('Tirz 30 IU', [])['strength'] == '30 iu'
+    assert cat.record('Tirz 30 mg/mL', [])['strength'] == '30 mg/ml'
+    assert cat.record('Tirz measured 31.51mg', [])['strength'] == ''
+
+
+def test_conversation_and_feedback(market):
+    first = question('Any tirz COAs?')
+    wrong = PublicResult.query.filter(PublicResult.title.like('R30%')).one()
+    first.context['ids'].append(wrong.id)  # Simulate the pre-upgrade reply.
+    remember('s', 1, first)
+    fixed = question('at least one of those is for Retatrutide, what happened?')
+    assert 'Tirz tag' in fixed.text and 'Test Tirz' in fixed.text and 'R30' not in str(fixed.links)
+    remember('s', 2, fixed)
+    narrow = question('just the 30s from Shed GB 3')
+    assert not narrow.links and '30 mg' in narrow.text
+    remember('s', 3, narrow)
+    switch = question('what about R30?')
+    assert 'Shed GB#3' in switch.text and 'retatrutide' in switch.text
+    remember('s', 4, switch)
+    assert '99.90%' in question('how did it turn out?').text
+
+
+def test_cli_index_and_isolation(app, tmp_path):
+    import json
+
+    from app.models import ProductIndex
+    from app.peptides import configured
+    from app.product_index import candidates
+
+    config = {
+        'products': {'ExamplePeptide': {'aliases': ['xyz'], 'source': 'fixture'}},
+        'rules': [
+            {'name': 'ExamplePeptide', 'vendor': 'Shed', 'alias': 'EX', 'code': True, 'source': 'fixture'},
+            {'name': 'retatrutide', 'vendor': 'Other', 'alias': 'EX', 'code': True, 'source': 'fixture'},
+        ],
+    }
+    path = tmp_path / 'catalog.json'
+    path.write_text(json.dumps(config))
+    run = app.test_cli_runner()
+    args = ['peptide-catalog', '--import-file', str(path), '--preview', 'EX30 from Shed', '--details']
+    dry = run.invoke(args=args)
+    assert dry.exit_code == 0, dry.exception
+    assert 'hidden' not in dry.output and 'draft' not in dry.output and 'private' not in dry.output
+    assert 'ExamplePeptide' in dry.output and ProductIndex.query.count() == 0
+    for _ in range(2):
+        result = run.invoke(args=[*args, '--apply'])
+        assert result.exit_code == 0, result.exception
+        assert ProductIndex.query.count() == 4
+    row = db.session.get(PublicResult, 1)
+    row.title = 'EX30'
+    db.session.commit()
+    assert 'EX30' in question('xyz 30 mg').text
+    assert 'EX30' in question('EX30 from Shed').text
+    assert not question('EX30 from Other').links
+    assert not question('T30 from Shed GB3').text.count('EX30')
+    assert 'EX30' not in question('R30').text
+
+
+def test_blends(app):
+    from app.models import NotificationConfig
+
+    db.session.add(
+        NotificationConfig(
+            key='qa_catalog',
+            value='{"products":{"Duo":{"components":{"BPC-157":"5mg","TB-500":"10mg"},"source":"fixture"}}}',
+        )
+    )
+    db.session.add_all(
+        [
+            PublicResult(title=title, created_by=1)
+            for title in ('Duo 15mg', 'BPC157 5mg + TB500 5mg', 'BPC-157 5mg')
+        ]
+    )
+    db.session.commit()
+    solo = question('any BPC157?')
+    assert 'Duo' not in solo.text and 'TB500' not in solo.text
+    blends = question('which blends contain BPC157 5mg?')
+    assert 'Duo' in blends.text and 'TB500' in blends.text and 'BPC-157 5mg' not in blends.text
+    assert 'Duo' not in question('which blends contain BPC157 15mg?').text
+    assert 'Duo' in question('BPC157 5mg + TB500 10mg').text
+
+
+def test_stale_and_unknown_subjects(app):
+    assert not question('any Q999 from Shed GB3?').links
+    assert not question('Flibber from Shed GB3?').links
+    assert not question('what result for R30 from Jupiter GB#3?').links
+    assert not question("what's the weather?").links
+    assert '30 mg' in question('what results for T30 from Shed group buy 03?').text
+
+
+def test_multi_certificate(app):
+    from app.models import ResultAttachment
+
+    row = db.session.get(PublicResult, 1)
+    row.results_image_key = row.result_attachments[0].storage_key
+    db.session.add(ResultAttachment(public_result_id=row.id, storage_key='extra.pdf', label='Identity'))
+    db.session.commit()
+    answer = question('any T30 COAs from Shed GB3?')
+    assert '3 certificates' in answer.text and 'Identity' in answer.text
+    assert 'Endo' in answer.text and 'M/P' in answer.text and len(answer.links) == 3
+    remember('s', 10, answer)
+    assert 'M/P' not in question('only endo').text
+
+
+def test_suggestion_confirmation_and_review(app):
+    payload = '{"action":"certificates","alias":"TZZ","candidate":"tirzepatide"}'
+    answer = question('TZZ 30mg?', payload)
+    assert not answer.links and 'tirzepatide' in dict(answer.choices)
+    remember('s', 1, answer)
+    assert 'Tirz 30 M/P' in question('yes').text
+    assert not question('TZZ 30mg?').links
+    from app.models import ResultChatState
+
+    key = ResultChatState.query.filter(ResultChatState.key.startswith('suggest:')).one().key
+    result = app.test_cli_runner().invoke(args=['peptide-catalog', '--approve', key, '--apply'])
+    assert result.exit_code == 0, result.exception
+    assert 'Tirz 30 M/P' in question('TZZ 30mg?').text
+
+
+@pytest.mark.parametrize('provider', ['openai', 'xai', 'anthropic'])
+def test_provider_scope(app, provider):
+    from types import SimpleNamespace
+
+    payload = '{"action":"certificates","terms":["R30"],"tags":["Hidden GB#3"]}'
+    with (
+        patch('app.result_chat.provider_config', return_value={'name': provider, 'model': 'test'}),
+        patch('app.result_chat.build_provider') as factory,
+    ):
+        client = factory.return_value.client.with_options.return_value
+        client.responses.create.return_value.output_text = payload
+        client.chat.completions.create.return_value.choices = [
+            SimpleNamespace(message=SimpleNamespace(content=payload))
+        ]
+        client.messages.create.return_value.content = [SimpleNamespace(text=payload)]
+        answer = ask('s', 'tg:1', 'T30 from Shed GB3', mentioned=True)
+        assert 'M/P' in answer.text and 'Endo' in answer.text
+        assert all(
+            s not in str(client.mock_calls) for s in ('Hidden', 'secret', 'draft', '99.1%', 'Other value')
+        )
+        assert 'tirzepatide' in str(client.mock_calls)
+
+
+def test_telegram_mentions_and_replies(app):
+    from app.telegram_result_chat import handle
+
+    cfg = {'qa_enabled': 'true', 'telegram_bot_username': 'BotName'}
+
+    def send(text, user=5, topic=1, reply=None):
+        message = {'chat': {'id': -100, 'type': 'supergroup'}, 'message_thread_id': topic, 'text': text}
+        if '@BotName' in text:
+            message['entities'] = [{'type': 'mention', 'offset': text.index('@BotName'), 'length': 8}]
+        if reply:
+            message['reply_to_message'] = {'message_id': reply}
+        return handle(message, {'id': user}, cfg, None)
+
+    with (
+        patch('app.result_chat._parse', side_effect=TimeoutError),
+        patch('app.telegram_result_chat.send_telegram_interactive_message', side_effect=range(10, 22)) as post,
+    ):
+        assert send('Sad, @BotName T30 from Shed GB #3')
+        assert '99.1%' in post.call_args.args[1]
+        assert send('@BotName only Endo')
+        assert '99.1%' not in post.call_args.args[1] and '0.1 EU' in post.call_args.args[1]
+        assert not send('how did it turn out?', user=9, reply=10)
+        assert not send('how did it turn out?', topic=2, reply=10)
+        assert send('how did it turn out?', reply=10)
+        assert '99.1%' in post.call_args.args[1]
+        assert send('@BotName any T30 COAs?')
+        assert 'Other GB' in post.call_args.args[1]
+
+
+def test_discord_repeated_mentions(app):
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app import discord_bot
+
+    bot = SimpleNamespace(user=SimpleNamespace(id=21), has_gateway_lease=lambda: True)
+    author = SimpleNamespace(id=5, bot=False)
+    channel = SimpleNamespace(id=42, send=AsyncMock(side_effect=[SimpleNamespace(id=i) for i in range(10, 15)]))
+
+    async def run():
+        for content, ref in [
+            ('<@21> any T30 COAs from Shed GB3?', None),
+            ('<@21> only Endo', None),
+            ('how did it turn out?', 10),
+        ]:
+            message = SimpleNamespace(
+                author=author,
+                channel=channel,
+                guild=SimpleNamespace(id=1),
+                reference=SimpleNamespace(message_id=ref) if ref else None,
+                content=content,
+            )
+            await discord_bot.DiscordBot.on_message(bot, message)
+
+    with patch.object(discord_bot, 'APP', app), patch('app.result_chat._parse', side_effect=TimeoutError):
+        asyncio.run(run())
+    replies = [a.args[0] for a in channel.send.call_args_list]
+    assert 'M/P' in replies[0] and 'Endo' in replies[0]
+    assert 'M/P' not in replies[1] and 'Endo' in replies[1]
+    assert '99.1%' in replies[2] and '0.1 EU' in replies[2]
+
+
+def test_catalog_cost_and_pagination(app):
+    from sqlalchemy import event
+
+    from app.models import NotificationConfig
+    from app.peptides import configured
+    from app.product_index import candidates
+
+    db.session.add_all(PublicResult(title=f'Sema 5mg lot {i}', created_by=1) for i in range(500))
+    db.session.add_all(PublicResult(title=f'R30 lot {i}', created_by=1) for i in range(10))
+    db.session.commit()
+    result = app.test_cli_runner().invoke(args=['peptide-catalog', '--backfill'])
+    assert result.exit_code == 0, result.exception
+    cat = configured({'qa_aliases': 'tz = tirzepatide'})
+    statements = []
+
+    def trace(*args):
+        statements.append(args[2])
+
+    event.listen(db.engine, 'before_cursor_execute', trace)
+    try:
+        assert len(candidates(cat, ['retatrutide']).all()) == 10
+    finally:
+        event.remove(db.engine, 'before_cursor_execute', trace)
+    assert len(statements) == 2
+    first = question('any R30?')
+    assert len(first.links) == 8 and 'of 10' in first.text
+    remember('s', '5', first)
+    last = ask('s', 'tg:1', reply='5', choice=first.choices[0][1])
+    assert len(last.links) == 2 and not set(first.links) & set(last.links)
+    db.session.get(PublicResult, 1).title = 'R30 newly edited'
+    db.session.commit()
+    assert candidates(cat, ['retatrutide']).count() == 11
+
+
+def test_cross_compound_matrix_and_no_substitutions(app):
+    from app.peptides import catalog, norm
+    from app.result_chat import _lookup
+    from app.result_intent import interpret
+
+    pairs = [
+        ('R30', 'Retatrutide 30mg'),
+        ('T30', 'Tirz 30mg'),
+        ('Sema', 'Wegovy 1 mg'),
+        ('BPC157', 'BPC-157 5mg'),
+        ('CJC-1295 with DAC', 'CJC1295 DAC 5mg'),
+        ('CJC1295 no DAC', 'CJC-1295 without DAC 5mg'),
+        ('GHKCU', 'GHK-Cu 20mg'),
+        ('PT141', 'Bremelanotide'),
+        ('SS31', 'elamipretide'),
+        ('KPV', 'KPV 5mg'),
+        ('R3', 'R3'),
+        ('R300', 'R300'),
+        ('Tirz 30iu', 'Tirz 30iu'),
+        ('R30mg/ml', 'R30mg/ml'),
+        ('TB500', 'TB-500'),
+        ('Cagri', 'Cagrilintide'),
+        ('Semax', 'Semax'),
+        ('Selank', 'Selank'),
+        ('AOD9604', 'AOD-9604'),
+        ('MOTSc', 'MOTS-c'),
+    ]
+    PublicResult.query.update({'publication_status': 'pending'})
+    for _, title in pairs:
+        db.session.add(PublicResult(title=title, created_by=1))
+    db.session.commit()
+    cat = catalog()
+    for text, title in pairs:
+        q = interpret(norm(text), cat.parse(text), {'action': 'list'}, cat, {})
+        assert [r.title for r, _ in _lookup(q, cat)] == [title], text
+    assert not question('R31.51').links
+    assert not question('Tirzepatidee 30 mg').links
+    assert not question('GHK').links
+
+
+def test_accepted_certificate_precision(app):
+    from app.models import ResultAnalysisFinding, ResultAnalysisRun
+
+    row = db.session.get(PublicResult, 1)
+    run = ResultAnalysisRun(
+        public_result_id=1,
+        attachment_id=row.result_attachments[0].id,
+        source_kind='upload',
+        source_reference='example.pdf',
+        provider='openai',
+        provider_model='fixture',
+        status='applied',
+    )
+    for decision, value in [('accepted', '<0.050 EU/mL'), ('rejected', 'unreviewed secret')]:
+        run.findings.append(
+            ResultAnalysisFinding(
+                source_label='Endotoxin',
+                reported_value=value,
+                evidence_text='fixture',
+                confidence=1,
+                proposed_action='create',
+                review_decision=decision,
+                reviewed_value=value,
+            )
+        )
+    db.session.add(run)
+    db.session.commit()
+    answer = question('How did T30 from Shed GB3 turn out?')
+    assert '<0.050 EU/mL' in answer.text and 'secret' not in answer.text
+    assert 'https://example.org/public-results/1' in dict(answer.links).values()

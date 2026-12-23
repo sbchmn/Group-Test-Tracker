@@ -154,7 +154,7 @@ def _build_help_text():
         "/join <test id> - request to join a recruiting test",
     ]
     with _owning_app().app_context():
-        custom_commands = TelegramCommandTemplate.query.filter_by(is_active=True).filter(TelegramCommandTemplate.command != '/publicresults').order_by(TelegramCommandTemplate.command.asc()).all()
+        custom_commands = TelegramCommandTemplate.query.filter_by(is_active=True).filter(~TelegramCommandTemplate.command.in_(['/publicresults', '/learn'])).order_by(TelegramCommandTemplate.command.asc()).all()
         if custom_commands:
             base_lines.append("")
             base_lines.append("Custom commands:")
@@ -852,6 +852,21 @@ class DiscordBot(commands.Bot):
         )
 
     def _register_static_commands(self):
+        @self.tree.command(name="learn", description="Linked app admins only. Publish a public fact, list facts or forget an ID.")
+        @app_commands.describe(fact="Public text for both bots, list, or forget ID")
+        async def learn_command(interaction: discord.Interaction, fact: str | None = None):
+            from .bot_facts import manage
+            from .saas import entitlement_enabled
+
+            if not await _defer(interaction, ephemeral=True):
+                return
+            if not await _run_db(entitlement_enabled, 'result_analysis'):
+                await _edit_response(interaction, content='Bot facts are unavailable.')
+                return
+            response = await _run_db(manage, 'dc', interaction.user.id, fact)
+            await _edit_response(interaction, content=discord.utils.escape_markdown(response)[:2000],
+                                 allowed_mentions=discord.AllowedMentions.none())
+
         @self.tree.command(name="help", description="Show available commands")
         async def help_command(interaction: discord.Interaction):
             if not await _defer(interaction, ephemeral=True):
@@ -961,7 +976,7 @@ class DiscordBot(commands.Bot):
         if templates is None:
             templates = _run_db_sync(_command_definitions)
 
-        reserved_names = {"help", "start", "tests", "mytests", "status", "join", "publicresults"}
+        reserved_names = {"help", "start", "tests", "mytests", "status", "join", "publicresults", "learn"}
 
         for template in templates:
             command_name = _normalize_command_name(template.command)

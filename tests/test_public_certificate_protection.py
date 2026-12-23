@@ -16,6 +16,7 @@ from werkzeug.datastructures import FileStorage
 
 from app import create_app, db
 from app.models import CertificateAccessGrant, CertificateDownloadAudit, GroupTest, NotificationConfig, PublicResult, User
+from app.public_certificates import _viewer_code, _watermark
 from app.result_analysis.service import enqueue_analysis
 from app.result_analysis.settings import get_analysis_settings
 from app.result_analysis.sources import acquire_run_source
@@ -90,6 +91,53 @@ def _grant(client, file_url):
     assert blocked.status_code == 302 and '/public-results/verify?' in blocked.location
     assert blocked.headers['Cache-Control'] == 'private, no-store'
     assert client.post(blocked.location, data={'cf-turnstile-response': 'certificate'}).status_code == 303
+
+
+def test_admin_can_look_up_inactive_viewer_by_code_or_full_watermark(certificate_site):
+    app, _, (result_id, _, _), _, _ = certificate_site
+    with app.app_context():
+        viewer = User.query.filter_by(username='member-one').one()
+        viewer.is_active = False
+        db.session.commit()
+        viewer_id = viewer.id
+        code = _viewer_code(viewer_id).upper()
+        watermark = _watermark(result_id, viewer_id).replace(' | ', ' |\n')
+        guest_watermark = _watermark(result_id, None)
+
+    client = app.test_client()
+    _login(client, 'admin')
+    page = client.get('/admin/users').get_data(as_text=True)
+    assert 'Certificate watermark lookup' in page
+    assert code.lower() not in page
+    for value in (f' {code} ', watermark):
+        response = client.post('/admin/users', data={'watermark': value})
+        assert response.headers['Cache-Control'] == 'private, no-store'
+        body = response.get_data(as_text=True)
+        result = body.split('aria-label="Matching accounts"', 1)[1].split('</ul>', 1)[0]
+        assert f'/admin/users/{viewer_id}/edit' in result
+        assert f'User ID {viewer_id} · Inactive' in result
+        assert 'member-two' not in result
+
+    unknown = client.post('/admin/users', data={'watermark': '0' * 20})
+    assert 'No account matches this code' in unknown.get_data(as_text=True)
+    guest = client.post('/admin/users', data={'watermark': guest_watermark})
+    assert 'watermark-lookup-error' in guest.get_data(as_text=True)
+
+
+def test_viewer_lookup_requires_admin_and_csrf(certificate_site):
+    app, *_ = certificate_site
+    guest = app.test_client()
+    assert '/login' in guest.post('/admin/users', data={'watermark': '0' * 20}).location
+    member = app.test_client()
+    _login(member, 'member-one')
+    assert '/dashboard' in member.post('/admin/users', data={'watermark': '0' * 20}).location
+    admin = app.test_client()
+    _login(admin, 'admin')
+    app.config['WTF_CSRF_ENABLED'] = True
+    assert admin.post('/admin/users', data={'watermark': '0' * 20}).status_code == 400
+    page = admin.get('/admin/users').get_data(as_text=True)
+    token = re.search(r'name="csrf_token" value="([^"]+)"', page).group(1)
+    assert admin.post('/admin/users', data={'watermark': '0' * 20, 'csrf_token': token}).status_code == 200
 
 
 def test_account_forms_verify_before_side_effects(certificate_site, monkeypatch):

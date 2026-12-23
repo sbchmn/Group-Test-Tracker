@@ -8,6 +8,8 @@ With protection enabled, previews and downloads are watermarked with the site na
 and Public Result ID. Signed-in copies also carry an opaque viewer code derived from
 the site's session secret. The code contains no username or email. Rotating this
 secret changes viewer codes and invalidates existing application sessions.
+Admins can paste a viewer code or full watermark into **Certificate watermark
+lookup** on **Manage Users** to identify an account using the current secret.
 
 Active admins can use **Download original** on Edit Public Result and Public Result
 Detail. The original stays byte-for-byte intact for admins and AI analysis.

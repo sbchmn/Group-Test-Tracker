@@ -293,6 +293,27 @@ def test_ambiguous_interactive_send_is_not_replayed(app):
         assert TelegramDelivery.query.filter_by(provider='response').count() == count
 
 
+def test_missing_bst_card_is_replaced_once_with_the_latest_queued_content(app):
+    from app.telegram_client import TelegramFailure
+    from app.telegram_limits import observe_chat
+    from app.telegram_responses import enqueue_response, process_next_response
+
+    with app.app_context():
+        token = CONFIG['telegram_bot_token']
+        observe_chat(token, '988', 'private', private_interaction=True)
+        for text in ('Old card', 'Latest card'):
+            assert enqueue_response('editMessageText', {'chat_id': '988', 'message_id': 17, 'text': text},
+                                    continuation={'kind': 'plain', 'bst_card_edit': True})
+        db.session.commit()
+        unavailable = TelegramFailure('message_edit_unavailable', 'Original message missing')
+        with patch('app.notifications.call_telegram', side_effect=[unavailable, unavailable, {'message_id': 18}]) as api:
+            assert process_next_response()
+            assert process_next_response()
+            assert process_next_response()
+        assert [call.args[1] for call in api.call_args_list] == ['editMessageText', 'editMessageText', 'sendMessage']
+        assert api.call_args.args[2] == {'chat_id': '988', 'text': 'Latest card'}
+
+
 def test_deferred_group_notification_rechecks_opt_out_without_email_fallback(app):
     from app.notifications import send_notification_message
     from app.telegram_responses import process_next_response
@@ -319,6 +340,62 @@ def test_deferred_group_notification_rechecks_opt_out_without_email_fallback(app
             assert row.state == 'suppressed'
             api.assert_called_once()
             email.assert_not_called()
+
+
+def test_linked_telegram_notification_uses_email_until_current_bot_is_started(app):
+    from app.notifications import send_notification_message
+    from app.telegram_limits import observe_chat
+
+    chat_id = '986'
+    start = telegram_update({'update_id': 9010, 'message': {
+        'chat': {'id': int(chat_id), 'type': 'private'}, 'from': {'id': int(chat_id)}, 'text': '/start',
+    }})
+    with app.app_context():
+        user = User(username='existing-link', email='existing-link@example.test', password_hash='fixture',
+                    telegram_chat_id=chat_id, telegram_user_id=chat_id, notification_channel='telegram')
+        db.session.add(user)
+        db.session.commit()
+        observe_chat('41:old-bot', chat_id, 'private', private_interaction=True)
+
+        with patch('app.notifications.call_telegram', return_value={'message_id': 78}) as api, \
+                patch('app.notifications.send_mailjet_message', return_value='accepted') as email:
+            assert send_notification_message(user, 'telegram', 'Notice', 'Telegram body', email_body='Email body',
+                                             report_outcome=True) == 'accepted'
+            api.assert_not_called()
+            email.assert_called_once_with(user, 'Notice', 'Email body', report_outcome=True)
+
+            assert app.test_client().post('/telegram/webhook', json=start, headers=HEADERS).status_code == 200
+            assert process_next_update()
+            assert 'fully linked' in api.call_args.args[2]['text']
+            assert 'notifications are restored' in api.call_args.args[2]['text']
+            api.reset_mock()
+            email.reset_mock()
+
+            assert send_notification_message(user, 'telegram', 'Notice', 'Telegram body',
+                                             report_outcome=True) == 'delivered'
+            api.assert_called_once_with(CONFIG['telegram_bot_token'], 'sendMessage',
+                                        {'chat_id': chat_id, 'text': 'Telegram body'})
+            email.assert_not_called()
+            assert user.telegram_user_id == user.telegram_chat_id == chat_id
+
+
+def test_queued_account_notification_without_interaction_flag_still_requires_start(app):
+    from app.telegram_responses import enqueue_response, process_next_response
+
+    with app.app_context():
+        user = User(username='queued-link', email='queued-link@example.test', password_hash='fixture',
+                    telegram_chat_id='987', telegram_user_id='987', notification_channel='telegram')
+        db.session.add(user)
+        db.session.flush()
+        assert enqueue_response('sendMessage', {'chat_id': '987', 'text': 'Notice'}, personal=True,
+                                continuation={'kind': 'personal', 'user': user.id, 'chat': '987'})
+        db.session.commit()
+        row = TelegramDelivery.query.filter_by(provider='response', state='pending').one()
+
+        with patch('app.notifications.call_telegram') as api:
+            assert process_next_response()
+            api.assert_not_called()
+        assert (row.state, row.error) == ('failed', 'destination_not_started')
 
 
 def test_health_snapshot_rejects_old_worker_after_replacement(app, monkeypatch):

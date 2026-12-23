@@ -15,6 +15,7 @@
 <div class="card mb-3">
     <div class="card-body">
         <form method="GET" class="row g-2 align-items-end">
+            {% if bst_group %}<input type="hidden" name="bst_group" value="{{ bst_group }}">{% endif %}
             <div class="col-md-3">
                 <label for="status" class="form-label mb-1">Test status (join/payment)</label>
                 <select id="status" name="status" class="form-select form-select-sm">
@@ -111,7 +112,7 @@
                     {% for item in queue_items %}
                         {% if item.kind in ['join','payment'] %}{% set part = item.target %}{% include 'admin/_queue_participation.html' %}
                         {% elif item.kind == 'bst' %}{% set vendor = item.target %}
-                        <tr><td data-label="Select" class="record-check record-empty"><span class="text-muted small">&mdash;</span></td><td data-label="Vendor" class="record-title"><strong>{{ vendor.draft.get('vendor_name') }}</strong><div class="small text-muted">{{ vendor.draft.get('email') }} &middot; TG {{ vendor.telegram_user_id }}</div></td><td data-label="Topic">{{ vendor.topic.name }}</td><td data-label="Item / Status"><span class="badge text-bg-warning">BST Application</span>{% if vendor.is_approved %}<div class="small text-muted">Profile changes; prior approval remains active</div>{% endif %}</td><td data-label="Submitted">{{ vendor.submitted_at.strftime('%Y-%m-%d %H:%M') if vendor.submitted_at else '' }}</td><td class="record-actions" data-label="Actions"><a class="btn btn-primary btn-sm" href="{{ url_for('bst.vendor_detail', vendor_id=vendor.id, return_to='queue', q=search, status=status_filter, page=page, type=item_type) }}">Review application</a></td></tr>
+                        <tr><td data-label="Select" class="record-check record-empty"><span class="text-muted small">&mdash;</span></td><td data-label="Vendor" class="record-title"><strong>{{ vendor.draft.get('vendor_name') }}</strong><div class="small text-muted">{{ vendor.draft.get('email') }} &middot; TG {{ vendor.telegram_user_id }}</div></td><td data-label="Topic">{{ vendor.topic.name }}</td><td data-label="Item / Status"><span class="badge text-bg-warning">BST Application</span>{% if vendor.is_approved %}<div class="small text-muted">Profile changes; prior approval remains active</div>{% endif %}</td><td data-label="Submitted">{{ item.queued_at.strftime('%Y-%m-%d %H:%M') if item.queued_at else '' }}</td><td class="record-actions" data-label="Actions"><a class="btn btn-primary btn-sm" href="{{ url_for('bst.vendor_detail', vendor_id=vendor.id, return_to='queue', q=search, status=status_filter, page=page, type=item_type, bst_group=bst_group) }}">Review application</a></td></tr>
                         {% else %}{% set run = item.target %}
                         <tr><td data-label="Select" class="record-check record-empty"><span class="text-muted small">&mdash;</span></td><td data-label="Result" class="record-title"><strong>{{ run.target.title }}</strong><div class="small text-muted">{{ 'Group Test' if run.group_test_id else 'Public Result' }} &middot; {{ run.source_kind|title }} ? Run {{ run.id }}</div>{% if run.status == 'failed' and run.error_message %}<div class="small text-danger">{{ run.error_message }}</div>{% endif %}</td><td data-label="Provider">{{ run.provider|title }}<div class="small text-muted">{{ run.provider_model }}</div></td><td data-label="Item / Status"><span class="badge text-bg-{{ 'warning' if run.status == 'needs_review' else 'danger' }}">Result Analysis &middot; {{ run.status|replace('_',' ')|title }}</span><div class="small text-muted">{{ run.findings|length }} findings</div></td><td data-label="Ready">{{ item.queued_at.strftime('%Y-%m-%d %H:%M') if item.queued_at else 'n/a' }}</td><td class="record-actions" data-label="Actions"><a class="btn btn-sm btn-{{ 'primary' if run.status == 'needs_review' else 'outline-danger' }}" href="{{ url_for('main.review_result_analysis', run_id=run.id) }}">{{ 'Review Findings' if run.status == 'needs_review' else 'Inspect Failure' }}</a>{% if run.status == 'failed' %}<form method="POST" action="{{ url_for('main.acknowledge_result_analysis_failure', run_id=run.id) }}"><input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><button class="btn btn-sm btn-outline-secondary mt-2">Acknowledge failure</button></form>{% endif %}</td></tr>
                         {% endif %}
@@ -124,19 +125,19 @@
             <nav aria-label="Queue pagination" class="mt-3">
                 <ul class="pagination pagination-sm">
                     <li class="page-item {% if not pending_parts_pagination.has_prev %}disabled{% endif %}">
-                        <a class="page-link" href="{{ url_for('main.action_queue', status=status_filter, q=search, page=pending_parts_pagination.prev_num if pending_parts_pagination.has_prev else 1, type=item_type) }}">Previous</a>
+                        <a class="page-link" href="{{ url_for('main.action_queue', status=status_filter, q=search, page=pending_parts_pagination.prev_num if pending_parts_pagination.has_prev else 1, type=item_type, bst_group=bst_group) }}">Previous</a>
                     </li>
                     {% for pnum in pending_parts_pagination.iter_pages(left_edge=1, left_current=1, right_current=2, right_edge=1) %}
                         {% if pnum %}
                             <li class="page-item {% if pnum == pending_parts_pagination.page %}active{% endif %}">
-                                <a class="page-link" href="{{ url_for('main.action_queue', status=status_filter, q=search, page=pnum, type=item_type) }}">{{ pnum }}</a>
+                                <a class="page-link" href="{{ url_for('main.action_queue', status=status_filter, q=search, page=pnum, type=item_type, bst_group=bst_group) }}">{{ pnum }}</a>
                             </li>
                         {% else %}
                             <li class="page-item disabled"><span class="page-link">...</span></li>
                         {% endif %}
                     {% endfor %}
                     <li class="page-item {% if not pending_parts_pagination.has_next %}disabled{% endif %}">
-                        <a class="page-link" href="{{ url_for('main.action_queue', status=status_filter, q=search, page=pending_parts_pagination.next_num if pending_parts_pagination.has_next else pending_parts_pagination.pages, type=item_type) }}">Next</a>
+                        <a class="page-link" href="{{ url_for('main.action_queue', status=status_filter, q=search, page=pending_parts_pagination.next_num if pending_parts_pagination.has_next else pending_parts_pagination.pages, type=item_type, bst_group=bst_group) }}">Next</a>
                     </li>
                 </ul>
             </nav>

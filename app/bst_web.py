@@ -17,6 +17,7 @@ from . import bst_seller_moderation as seller_moderation
 from . import bst_applications as applications
 from . import bst_tags
 from . import bst_health
+from .admin_queue import pending_vendors
 
 bst_bp = Blueprint('bst', __name__)
 bst_bp.before_request(enforce_managed_tenant_contract)
@@ -351,7 +352,7 @@ def vendor_detail(vendor_id):
     return render_template('admin/bst/vendor.html', vendor=vendor, history=history, bst=bst, vouches=vouches,
                            snapshots=snapshots, reports=reports, strikes=strikes, pools=pools, overrides=overrides,
                            suspensions=bst.active_suspensions(vendor).all(),
-                           field_labels=bst.FIELDS | applications.questions(vendor.group),
+                           review=applications.review(vendor),
                            indicators=reputation.review_indicators(vendor),
                            reputation=reputation.reputation(vendor),
                            queue=request.args.get('return_to') == 'queue')
@@ -362,20 +363,38 @@ def vendor_detail(vendor_id):
 @admin_required
 def decision(vendor_id):
     vendor = db.get_or_404(BSTVendor, vendor_id)
+    queue_params = {key: request.form.get(key, '') for key in ('q', 'status', 'page', 'type', 'bst_group')}
+    return_to = request.form.get('return_to', '')
+    back = url_for('bst.vendor_detail', vendor_id=vendor.id, return_to=return_to, **queue_params)
+    action = request.form.get('preview') or request.form.get('action')
+    reason = request.form.get('reason', '').strip()
+    fields = request.form.getlist('requested_fields') if action == 'changes' else []
     try:
+        version = int(request.form.get('version', 0))
+        if request.form.get('preview'):
+            if action not in {'approve', 'changes', 'deny'} or vendor.status != 'pending' or vendor.version != version:
+                raise bst.BSTError('This application changed. Reopen it before reviewing.')
+            if len(reason) > 2000 or (action != 'approve' and not reason):
+                raise bst.BSTError('Provide an applicant-visible reason (maximum 2000 characters).')
+            return render_template('admin/bst/review_preview.html', vendor=vendor, action=action, back=back,
+                                   message=bst.seller_notice_body(vendor, bst.review_message(vendor, action, reason, fields)),
+                                   reason=reason, fields=fields, queue_params=queue_params, return_to=return_to)
         hours = request.form.get('suspension_hours', '').strip()
-        bst.decide(vendor, request.form.get('action'), int(request.form.get('version', 0)),
-                   request.form.get('reason', ''), web_user=current_user,
+        bst.decide(vendor, action, version, reason, web_user=current_user,
                    suspension_hours=int(hours) if hours else None,
-                   suspension_id=request.form.get('suspension_id', type=int))
+                   suspension_id=request.form.get('suspension_id', type=int), requested_fields=fields)
         flash('BST decision saved. The applicant notification is queued.', 'success')
-        if request.form.get('return_to') == 'queue':
-            return redirect(url_for('main.action_queue', **{key: request.form.get(key, '') for key in ('q', 'status', 'page', 'type')}))
+        if request.form.get('next_pending') and action in {'approve', 'deny', 'changes'}:
+            next_vendor = applications.next_pending(vendor, pending_vendors(queue_params['q'], vendor.group_id))
+            if next_vendor:
+                return redirect(url_for('bst.vendor_detail', vendor_id=next_vendor.id, return_to=return_to, **queue_params))
+            flash('No matching pending applications in this group.', 'info')
+        if return_to == 'queue':
+            return redirect(url_for('main.action_queue', **queue_params))
     except (bst.BSTError, ValueError) as exc:
         db.session.rollback()
         flash(str(exc), 'danger')
-    return redirect(url_for('bst.vendor_detail', vendor_id=vendor.id,
-                            **{key: request.form.get(key, '') for key in ('return_to', 'q', 'status', 'page', 'type')}))
+    return redirect(back)
 
 
 @bst_bp.post('/admin/bst/vendors/<int:vendor_id>/vouches/<voucher_id>/invalidate')

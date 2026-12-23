@@ -52,6 +52,14 @@ With a configured public GTM URL, **Open marketplace on the web** takes members 
 
 Use **Report privately** from a seller profile, or reply to a seller with `/report`. Members who have not started the bot can use the temporary continuation to open their private chat. Select a category, add a description and optional evidence reference, then review and confirm. Nothing is submitted until confirmation. In web administration, the seller detail page contains reports, warnings, and strikes. Report submission sends administrators a generic notice. The report text and reporter identity stay in the administrative view.
 
+## Applications and review alerts
+
+Applicants can resume a draft from any configured selling topic in their group. The application card shows their progress and current posting approval. Use **Withdraw to edit** to take a pending application out of the review queue. The draft and any approved profile remain available. After approval, **Where can I post?** shows each location’s requirements and next eligible posting time.
+
+In **Pending applications**, reviewers see submissions in queue order and can open the submitted answers and approved profile. The same submitted questions and answers appear in the web Action Queue. Reviewers can preview the applicant message, confirm a decision, and move to the next pending application in the group.
+
+Use **Review alerts** in the group’s Telegram Administration Center to choose immediate alerts, an hourly digest, or off. You can also set one overdue reminder for new submissions after 24 or 72 hours. Telegram-only reviewers can opt in after starting the bot. Linked reviewers receive alerts through their preferred GTM channel. Telegram DMs require a recorded private interaction with the current bot. An unavailable Telegram DM can fall back to the reviewer’s GTM email. Decisions and submitted applications remain available from the bot menus and eligible web views.
+
 ## Testing on staging
 
 Use a staging instance with its own database, Telegram bot, and disposable forum supergroup. Do not copy production bot credentials or register a webhook over the production bot. Use a second group to verify isolation. Leave automatic enforcement off until the setup and permissions checks pass.
@@ -68,7 +76,7 @@ From the repository root, with the test instance's `DATABASE_URL` and `SECRET_KE
 .\.venv\Scripts\python.exe -m flask --app app:create_app run-worker
 ```
 
-The migration head is `ca1c55ce78df`. To create the first local administrator, pass `--username`, `--email`, and `--password` to `flask --app app:create_app create-admin` in the same environment. Use a disposable test-only credential. The local Flask server is for local checks only. Live Telegram validation needs the staging instance's public HTTPS URL and verified webhook ownership.
+The migration head is `06f849ac2c31`. To create the first local administrator, pass `--username`, `--email`, and `--password` to `flask --app app:create_app create-admin` in the same environment. Use a disposable test-only credential. The local Flask server is for local checks only. Live Telegram validation needs the staging instance's public HTTPS URL and verified webhook ownership.
 
 1. In **B/S/T Vendors**, add two locations in the staging group. In Telegram, repeat the setup check as the native owner and a native admin. Confirm that an active GTM administrator without a native role can manage the associated group. Grant a reviewer role, revoke it, and verify that an old reviewer button no longer works.
 2. Approve a formal application from the mixed queue. Use direct approval for another seller. Verify one group approval covers both selling locations and neither approval carries into the second group.
@@ -81,7 +89,7 @@ For browser testing without a live Telegram bot, run `.\.venv\Scripts\python.exe
 
 ## Upgrade and rollback
 
-Back up the tenant database and stop the old web and worker processes during the schema upgrade. For topic-scoped predecessor data, run `flask preview-bst-migration` to list duplicate legacy record IDs and expected conflicts. Run `flask db upgrade` to apply the group migration through revision `ca1c55ce78df`. Start the web and general worker after migration succeeds. Update the existing Telegram webhook registration to include membership observations when using tenure rules.
+Back up the tenant database and stop the old web and worker processes during the schema upgrade. For topic-scoped predecessor data, run `flask preview-bst-migration` to list duplicate legacy record IDs and expected conflicts. Run `flask db upgrade` to apply the group migration and the review preferences revision `06f849ac2c31`. Start the web and general worker after migration succeeds. Update the existing Telegram webhook registration to include membership observations when using tenure rules.
 
 The migration consolidates legacy records across topics in the same chat. Consistent duplicates retain their approval. Conflicting records enter the existing action queue with posting withheld pending review. Each consolidated source record is preserved in a migration snapshot, and existing event and notice relationships retain their history. Review snapshots in the seller detail page before deciding a migrated case. Verification challenges on consolidated records expire during migration. Sellers can request a fresh challenge in Telegram.
 

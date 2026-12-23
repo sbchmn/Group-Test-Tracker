@@ -74,6 +74,7 @@ from .service_urls import public_url, public_base_url
 from .password_reset import RESET_BOUND_FIELDS, read_reset_token, reset_link, reset_token_matches
 from .telegram_client import TelegramFailure, TelegramFileReadDeferred, telegram_wire_dict
 from .telegram_dispatcher import HANDLED_UPDATES
+from .telegram_limits import has_private_interaction
 from .telegram_queue import bot_identity, enqueue_update, queue_guard
 from .saas import (
     entitlement_revision,
@@ -786,11 +787,20 @@ def _validate_payment_option_input(method_type, account_handle, wallet_address, 
     return []
 
 
-def _build_telegram_deep_link(token_value):
-    bot_username = str(_config_values_map().get('telegram_bot_username') or '').strip().lstrip('@')
-    if not bot_username or not token_value:
+def _build_telegram_deep_link(token_value=None, *, config=None):
+    settings = _config_values_map() if config is None else config
+    bot_username = str(settings.get('telegram_bot_username') or '').strip().lstrip('@')
+    if not re.fullmatch(r'[A-Za-z0-9_]+', bot_username):
         return None
-    return f"https://t.me/{bot_username}?start={token_value}"
+    bot_url = f'https://t.me/{bot_username}'
+    return f'{bot_url}?start={token_value}' if token_value else bot_url
+
+
+def _telegram_link_instructions(config):
+    instructions = brand_text('Open your Group Test Manager profile and select Generate Telegram Link.')
+    if profile_url := public_url('main.profile', config=config, anchor='telegram-link'):
+        return f'{instructions}\n\n{profile_url}'
+    return instructions
 
 
 def _resolve_telegram_webhook_url(config_map):
@@ -881,8 +891,10 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
             ))
             db.session.commit()
         return True
+    from .telegram_result_review import PENDING_COA_TITLE
+
     result = PublicResult(
-        title='Pending COA review',
+        title=PENDING_COA_TITLE,
         results_link=link,
         item_results=[],
         created_by=user.id,
@@ -1799,9 +1811,18 @@ def profile():
     discord_enabled = channel_link_available('discord', link_configs)
     root_enabled = channel_link_available('root', link_configs)
 
-    telegram_active_token = active_link_token('telegram', current_user) if telegram_enabled else None
+    telegram_linked = bool(current_user.telegram_user_id)
+    telegram_bot_url = _build_telegram_deep_link(config=link_configs) if telegram_enabled else None
+    telegram_started = False
+    if telegram_enabled and telegram_linked and (chat_id := telegram_private_destination(current_user)):
+        try:
+            telegram_started = has_private_interaction(str(link_configs['telegram_bot_token']).strip(), chat_id)
+        except TelegramFailure:
+            telegram_started = None
+
+    telegram_active_token = active_link_token('telegram', current_user) if telegram_enabled and not telegram_linked else None
     telegram_link_token = telegram_active_token.token if telegram_active_token else None
-    telegram_link_url = _build_telegram_deep_link(telegram_link_token) if telegram_link_token else None
+    telegram_link_url = _build_telegram_deep_link(telegram_link_token, config=link_configs) if telegram_link_token else None
     telegram_start_command = f"/start {telegram_link_token}" if telegram_link_token else None
 
     discord_active_token = active_link_token('discord', current_user) if discord_enabled else None
@@ -1819,7 +1840,9 @@ def profile():
         telegram_link_url=telegram_link_url,
         telegram_link_token=telegram_link_token,
         telegram_start_command=telegram_start_command,
-        telegram_chat_id=current_user.telegram_chat_id,
+        telegram_linked=telegram_linked,
+        telegram_bot_url=telegram_bot_url,
+        telegram_started=telegram_started,
         discord_enabled=discord_enabled,
         discord_link_token=discord_link_token,
         discord_start_command=discord_start_command,
@@ -2954,6 +2977,7 @@ def _handle_telegram_update(dispatched, config_map):
                     callback_chat_id,
                     callback_message.get('message_thread_id'),
                     callback_data,
+                    message_id=callback_message_id,
                 )
             elif callback_data.startswith('pr:') and callback_message_id and callback_chat_id:
                 from .telegram_interactions import find_interaction, close_public_results
@@ -3164,56 +3188,49 @@ def _handle_telegram_update(dispatched, config_map):
         db.session.commit()
         return jsonify({'ok': True})
 
-    if command_head == '/start':
-        token_value = command_args
-        if not token_value:
-            if incoming_username:
-                matched_users = User.query.filter(User.tg_username.ilike(incoming_username)).all()
-                if len(matched_users) == 1:
-                    send_telegram_chat_message(chat_id, 'We found a possible profile match by username. For security, generate a link token from your profile and use /start <token> to confirm.')
-                    db.session.commit()
-                    return jsonify({'ok': True})
-            send_telegram_chat_message(chat_id, brand_text('Welcome. To link this Telegram chat, open your profile in Group Test Manager and generate a link token.'))
-            db.session.commit()
-            return jsonify({'ok': True})
+    starting = command_head == '/start'
+    private_sender = chat_type == 'private' and bool(telegram_user_id) and chat_id == telegram_user_id
+    linked_user = User.query.filter_by(telegram_user_id=telegram_user_id).first() if telegram_user_id else None
 
-        linked_account, claim_reason = claim_link_token(
+    if starting and command_args:
+        _, claim_reason = claim_link_token(
             'telegram',
-            token_value,
+            command_args,
             external_id=telegram_user_id,
             chat_id=chat_id,
             username=incoming_username,
         )
-        if claim_reason != 'ok':
+        if claim_reason == 'ok':
+            try:
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+                send_telegram_chat_message(chat_id, 'That account identity is already in use. Contact an administrator for linking support.')
+                return jsonify({'ok': True})
+            send_telegram_chat_message(chat_id, 'Your Telegram account is now linked. Use /help to see available commands.')
+            return jsonify({'ok': True})
+
+        if claim_reason != 'invalid' or not (private_sender and linked_user):
             refusal_messages = {
                 'inactive-user': 'This account is deactivated. Contact an administrator for account support.',
                 'external-owned': 'This Telegram account is already linked to a different user. Contact an admin for relink support.',
                 'user-owned': 'This account is already linked to a different Telegram user. Contact an admin for relink support.',
                 'username-owned': 'That Telegram username is already recorded on another account. Contact an administrator to resolve it before linking.',
             }
-            send_telegram_chat_message(
-                chat_id,
-                refusal_messages.get(claim_reason, 'This link token is invalid or expired. Please generate a new link token from your profile.'),
-            )
+            reply = refusal_messages.get(claim_reason)
+            if reply is None:
+                reply = f'This link token is invalid or expired. {_telegram_link_instructions(config_map)}'
+            send_telegram_chat_message(chat_id, reply)
             db.session.commit()
             return jsonify({'ok': True})
 
-        try:
-            db.session.commit()
-        except IntegrityError:
-            db.session.rollback()
-            send_telegram_chat_message(chat_id, 'That account identity is already in use. Contact an administrator for linking support.')
-            return jsonify({'ok': True})
-        send_telegram_chat_message(chat_id, 'Your Telegram account is now linked. Use /help to see available commands.')
+    if starting and not private_sender:
         return jsonify({'ok': True})
 
-    linked_user = None
-    if telegram_user_id:
-        linked_user = User.query.filter_by(telegram_user_id=telegram_user_id).first()
-    if linked_user is None:
+    if linked_user is None and not starting:
         linked_user = User.query.filter_by(telegram_chat_id=chat_id).first()
     if linked_user is None:
-        send_telegram_chat_message(chat_id, brand_text('Your Telegram chat is not linked yet. Open Group Test Manager profile and generate a bot link token first.'))
+        send_telegram_chat_message(chat_id, f'Your Telegram account is not linked yet. {_telegram_link_instructions(config_map)}')
         db.session.commit()
         return jsonify({'ok': True})
 
@@ -3234,6 +3251,15 @@ def _handle_telegram_update(dispatched, config_map):
     if chat_id != (linked_user.telegram_chat_id or '').strip():
         linked_user.telegram_chat_id = chat_id
     db.session.commit()
+
+    if starting:
+        reply = 'Your Telegram account is fully linked.'
+        if linked_user.notification_channel == 'telegram':
+            reply += ' Your Telegram notifications are restored.'
+        else:
+            reply += ' To receive notifications here, select Telegram as your notification channel in your profile.'
+        send_telegram_chat_message(chat_id, reply)
+        return jsonify({'ok': True})
 
     if lower == '/help':
         _send_telegram_help(chat_id)
@@ -4082,6 +4108,7 @@ def update_result_attachments(target_type, target_id):
     ).with_for_update().execution_options(populate_existing=True)).scalar_one()
     endpoint = 'main.edit_test' if isinstance(target, GroupTest) else 'main.edit_public_result'
     id_arg = 'test_id' if isinstance(target, GroupTest) else 'result_id'
+    previous_primary = target.results_image_key
     action = request.form.get('action')
     uploaded = []
     try:
@@ -4105,6 +4132,10 @@ def update_result_attachments(target_type, target_id):
                 attachment.position = position - 1
         else:
             abort(400)
+        if isinstance(target, PublicResult) and target.results_image_key != previous_primary:
+            from .telegram_result_review import sync_web_review_edits
+
+            sync_web_review_edits(target, certificate_changed=True)
         db.session.commit()
     except (ValueError, StorageConfigurationError, StorageUploadError) as exc:
         db.session.rollback()
@@ -4334,12 +4365,13 @@ def action_queue():
     item_type = request.args.get('type', 'all')
     if item_type not in {'all', 'join', 'payment', 'analysis', 'bst'}:
         item_type = 'all'
-    pagination, queue_items = build_queue(status_filter, search, page, item_type)
+    bst_group = request.args.get('bst_group', type=int) if item_type == 'bst' else None
+    pagination, queue_items = build_queue(status_filter, search, page, item_type, bst_group)
     return render_template(
         'admin/action_queue.html', queue_items=queue_items,
         pending_parts=[item.target for item in queue_items if item.kind in {'join', 'payment'}],
         pending_parts_pagination=pagination, pagination=pagination,
-        status_filter=status_filter, search=search, page=page, analysis_page=1, item_type=item_type,
+        status_filter=status_filter, search=search, page=page, analysis_page=1, item_type=item_type, bst_group=bst_group,
     )
 
 
@@ -6655,13 +6687,20 @@ def public_result_access_settings():
 @login_required
 @admin_required
 def edit_public_result(result_id):
-    result = PublicResult.query.get_or_404(result_id)
+    result_query = PublicResult.query.filter_by(id=result_id)
+    if request.method == 'POST':
+        result_query = result_query.with_for_update()
+    result = result_query.first_or_404()
     form = PublicResultForm(obj=result)
     form.submit.label.text = 'Save Changes'
     if 'tag_text' not in request.form:
         form.tag_text.data = result.tag_names()
 
     if form.validate_on_submit():
+        previous_title = result.title
+        previous_link = result.results_link
+        previous_primary = result.results_image_key
+        previous_tag_ids = {tag.id for tag in result.tags}
         result.item_results = parse_item_results(
             request.form.getlist('result_item_name'),
             request.form.getlist('result_item_value'),
@@ -6698,6 +6737,15 @@ def edit_public_result(result_id):
             remove_primary_attachment(result)
 
         apply_tags_to_record(result, form.tag_text.data)
+        from .telegram_result_review import sync_web_review_edits
+
+        sync_web_review_edits(
+            result,
+            title_changed=result.title != previous_title,
+            link_changed=result.results_link != previous_link,
+            certificate_changed=result.results_image_key != previous_primary,
+            tags_changed={tag.id for tag in result.tags} != previous_tag_ids,
+        )
         db.session.commit()
         if has_new_upload and result.results_image_key:
             _queue_uploaded_result_analysis(result, current_user.id)

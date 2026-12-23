@@ -19,6 +19,7 @@ from app.discord_delivery import complete_delivery, gateway_lease, next_delivery
 from app.models import GroupTest, BotLinkToken, NotificationConfig, NotificationTemplate, Participation, PublicResult, RootOutbox, TelegramCommandTemplate, TelegramDelivery, TelegramStatusDigestEvent, User, UserDigestEvent
 from app.notifications import append_notification_log, read_notification_log, register_telegram_webhook, render_notification_template, send_discord_status_channel_message, send_mailjet_message, send_notification_message, send_password_reset, send_telegram_command_response, send_telegram_message, send_telegram_status_channel_message, set_telegram_commands
 from app.notifications import _send_discord_webhook_message, select_template_body, send_group_test_notification, send_root_message, template_bodies
+from app.telegram_limits import observe_chat
 from tests.telegram_fixtures import api_message
 
 
@@ -293,6 +294,7 @@ class NotificationTests(unittest.TestCase):
             db.session.add(user)
             db.session.add(NotificationConfig(key="telegram_bot_token", value="123456:ABC"))
             db.session.commit()
+            observe_chat("123456:ABC", "42", "private", private_interaction=True)
 
             with patch("app.telegram_client.AiohttpSession.make_request", autospec=True, return_value=api_message(42)) as send:
                 result = send_telegram_message(user, "Body")
@@ -361,6 +363,7 @@ class NotificationTests(unittest.TestCase):
             db.session.add(user)
             db.session.add(NotificationConfig(key="telegram_bot_token", value="123456:ABC"))
             db.session.commit()
+            observe_chat("123456:ABC", "42", "private", private_interaction=True)
 
             error = TelegramBadRequest(method=SendMessage(chat_id=42, text="Body"), message="Bad Request: chat not found")
             with patch("app.telegram_client.AiohttpSession.make_request", side_effect=error) as send:
@@ -381,6 +384,7 @@ class NotificationTests(unittest.TestCase):
                 NotificationConfig(key="notification_debug_enabled", value="true"),
             ])
             db.session.commit()
+            observe_chat("123456:ABC", "42", "private", private_interaction=True)
 
             with patch("app.telegram_client.AiohttpSession.make_request", return_value=api_message(42)):
                 self.assertTrue(send_telegram_message(user, "Sensitive body"))

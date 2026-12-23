@@ -199,3 +199,15 @@ def resolve_appeal(vendor, appeal_id, accept, reason, *, uid=None, web_user=None
                        {'appeal_id': appeal_id, 'accepted': accept, 'reason': reason}, source=source)
     bst.notices(record, vendor, text=f'Your strike appeal was {"accepted" if accept else "declined"}. Reason: {reason}')
     db.session.commit()
+
+
+def pending_appeals(group_id):
+    from sqlalchemy.orm import aliased
+
+    resolution = aliased(BSTEvent)
+    resolved = db.select(resolution.id).where(
+        resolution.vendor_id == BSTEvent.vendor_id, resolution.action == 'strike_appeal_resolved',
+        resolution.details['appeal_id'].as_integer() == BSTEvent.id,
+    ).exists()
+    return BSTEvent.query.join(BSTVendor, BSTVendor.id == BSTEvent.vendor_id).filter(
+        BSTVendor.group_id == group_id, BSTEvent.action == 'strike_appeal', ~resolved)

@@ -82,7 +82,7 @@ try:
         time.sleep(.1)
     port = (profile / 'DevToolsActivePort').read_text().splitlines()[0]
     tabs = json.load(urlopen('http://127.0.0.1:' + port + '/json/list'))
-    ws = connect(next(tab['webSocketDebuggerUrl'] for tab in tabs if tab['type'] == 'page'), max_size=20000000, legacy=True, proxy=None, compression=None)
+    ws = connect(next(tab['webSocketDebuggerUrl'] for tab in tabs if tab['type'] == 'page'), max_size=20000000, proxy=None, compression=None)
     sequence = 0
     exceptions = []
 
@@ -108,8 +108,9 @@ try:
 
     def wait(expression):
         deadline = time.time() + 20
+        probe = f'(() => {{ try {{ return ({expression}); }} catch (err) {{ if (err instanceof TypeError) return false; throw err; }} }})()'
         while time.time() < deadline:
-            if js(expression):
+            if js(probe):
                 return
             time.sleep(.1)
         raise RuntimeError('Timed out: ' + expression)
@@ -202,9 +203,14 @@ try:
                 assert js('document.body.textContent.includes("BST Application") && document.body.textContent.includes("Inspect Failure")')
             data = call('Page.captureScreenshot', {'format': 'png', 'captureBeyondViewport': True})
             (artifacts / f'bst-{number}-{width}.png').write_bytes(base64.b64decode(data['data']))
+    call('Emulation.setDeviceMetricsOverride', {'width': 320, 'height': 1000, 'deviceScaleFactor': 1, 'mobile': True})
     navigate(f'/admin/bst/vendors/{vendor_id}?return_to=queue&type=bst')
     value('[name=reason]', 'Please clarify your dispute process.')
-    js('document.querySelector("button[value=changes]").click()')
+    js('document.querySelector("[name=preview][value=changes]").click()')
+    wait('document.querySelector("h3").textContent === "Confirm B/S/T decision" && document.readyState === "complete"')
+    assert js('document.body.textContent.includes("Please clarify your dispute process.")')
+    assert js('document.documentElement.scrollWidth') <= 321
+    js('document.querySelector("input[name=action][value=changes]").form.requestSubmit()')
     wait('location.pathname === "/admin/action-queue" && document.readyState === "complete"')
     assert js('!document.body.textContent.includes("BST Application")')
     navigate(f'/admin/bst/vendors/{vendor_id}')

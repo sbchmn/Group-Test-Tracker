@@ -133,9 +133,10 @@ def process_next_response():
     received = wire.get('callback_received')
     receipt_context = inbound_received.set(datetime.fromisoformat(received) if received else None)
     try:
-        outcome_ok, info = _telegram_api_post(
-            method, args, personal=wire['personal'], require_private_interaction=wire['require_interaction'], settings=config,
-        )
+        # Account notifications already queued before the change also need the check.
+        require_interaction = wire['require_interaction'] or continuation.get('kind') == 'personal'
+        outcome_ok, info = _telegram_api_post(method, args, personal=wire['personal'],
+                                              require_private_interaction=require_interaction, settings=config)
     finally:
         inbound_received.reset(receipt_context)
     outcome = DeliveryOutcome.from_response(outcome_ok, info)
@@ -155,6 +156,16 @@ def process_next_response():
         delay = max(outcome.retry_after or 0, min(60, 2 ** min(row.attempts, 6)))
         finish(delivery, row.id, row.attempts, 'pending', error=outcome.code,
                available_at=datetime.utcnow() + timedelta(seconds=delay))
+    elif outcome.code == 'message_edit_unavailable' and continuation.get('bst_card_edit'):
+        # If a newer card update is waiting, let it provide the replacement.
+        queue_guard('response')
+        newer = delivery.query.filter(delivery.provider == PROVIDER, delivery.destination == row.destination,
+                                      delivery.id > row.id, delivery.state.in_(_ACTIVE)).first()
+        if finish(delivery, row.id, row.attempts, 'failed', error=outcome.code, commit=False) and newer is None:
+            replacement = {key: value for key, value in args.items() if key != 'message_id'}
+            workflow = {key: value for key, value in continuation.items() if key != 'bst_card_edit'}
+            enqueue_response('sendMessage', replacement, continuation=workflow, personal=True, require_interaction=True)
+        db.session.commit()
     else:
         finish(delivery, row.id, row.attempts, 'uncertain' if outcome.uncertain else 'failed', error=outcome.code)
     return True

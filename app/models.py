@@ -685,6 +685,16 @@ class BSTGroupDelegate(db.Model):
     permissions = db.Column(db.JSON, nullable=False)
 
 
+class BSTReviewPreference(db.Model):
+    __tablename__ = 'bst_review_preferences'
+    group_id = db.Column(db.Integer, db.ForeignKey('bst_groups.id'), primary_key=True)
+    telegram_user_id = db.Column(db.String(40), primary_key=True)
+    mode = db.Column(db.String(12), nullable=False, default='immediate')
+    reminder_hours = db.Column(db.Integer, nullable=False, default=0)
+    digest_since = db.Column(db.DateTime)
+    digest_due_at = db.Column(db.DateTime, index=True)
+
+
 class BSTCooldownPool(db.Model):
     __tablename__ = 'bst_cooldown_pools'
     __table_args__ = (db.UniqueConstraint('group_id', 'name', name='uq_bst_cooldown_pool_name'),

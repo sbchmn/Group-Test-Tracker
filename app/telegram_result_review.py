@@ -5,7 +5,7 @@ from datetime import datetime
 from flask import current_app
 
 from . import db
-from .models import NotificationConfig, PublicResult, ResultAnalysisRun, Tag
+from .models import NotificationConfig, PublicResult, ResultAnalysisRun, ResultAttachment, Tag
 from .result_attachments import add_attachment, queue_file_deletions, remove_primary_attachment
 from .service_urls import public_url
 from .notifications import (
@@ -26,6 +26,9 @@ from .storage import (
 )
 
 
+PENDING_COA_TITLE = 'Pending COA review'
+
+
 def _config(key, default=''):
     row = NotificationConfig.query.filter_by(key=key).first()
     return row.value if row is not None else default
@@ -39,9 +42,52 @@ def _state(result):
     value.setdefault('draft_tag_ids', list(saved_tag_ids))
     value.setdefault('draft_results_link', result.results_link)
     value.setdefault('draft_results_image_key', result.results_image_key)
+    draft_key = value['draft_results_image_key']
+    removed_draft = draft_key and draft_key != result.results_image_key and ResultAttachment.query.filter(
+        ResultAttachment.public_result_id == result.id,
+        ResultAttachment.storage_key == draft_key,
+        ResultAttachment.removed_at.isnot(None),
+    ).first() is not None
+    stale_empty_draft = (not draft_key and result.results_image_key
+                         and value.get('remove_certificate_key') != result.results_image_key)
+    if removed_draft or stale_empty_draft:
+        # Older reviews could cache an empty source or a certificate replaced on the web.
+        value['draft_results_image_key'] = result.results_image_key
+        value.pop('draft_certificate_name', None)
+        value.pop('remove_certificate_key', None)
+        if result.title != PENDING_COA_TITLE:
+            value['title'] = result.title
     value.setdefault('messages', [])
     value.setdefault('submission_messages', [])
     return value
+
+
+def sync_web_review_edits(result, *, title_changed=False, link_changed=False,
+                          certificate_changed=False, tags_changed=False):
+    """Keep open Telegram drafts aligned with changes saved on the website."""
+    if result.submission_platform != 'telegram':
+        return
+    state = dict(result.review_state_json or {})
+    if title_changed:
+        state['title'] = result.title
+        state.pop('pending_name_prompt', None)
+    if link_changed:
+        state['draft_results_link'] = result.results_link
+        state.pop('pending_source_link_prompt', None)
+    if certificate_changed:
+        _discard_draft_file(result, state)
+        state['draft_results_image_key'] = result.results_image_key
+        state.pop('pending_source_file_prompt', None)
+    if tags_changed:
+        state['tag_ids'] = [tag.id for tag in result.tags]
+        state['draft_tag_ids'] = list(state['tag_ids'])
+    if state != (result.review_state_json or {}):
+        result.review_state_json = state
+
+
+def _review_title(result, state):
+    saved_title = result.title if result.title != PENDING_COA_TITLE else ''
+    return str(state.get('title') or saved_title).strip()
 
 
 def _review_location(result):
@@ -126,15 +172,16 @@ def _discard_draft_file(result, state):
     if draft_key and draft_key != result.results_image_key:
         queue_file_deletions([draft_key])
     state.pop('draft_certificate_name', None)
+    state.pop('remove_certificate_key', None)
 
 
 def _body(run, result):
     state = _state(result)
-    title = state.get('title') or 'Not set'
+    title = _review_title(result, state) or 'Not set'
     source_parts = []
-    if state.get('draft_results_image_key') or result.results_image_key:
+    if state.get('draft_results_image_key'):
         source_parts.append('uploaded image/PDF')
-    if state.get('draft_results_link') or result.results_link:
+    if state.get('draft_results_link'):
         source_parts.append('submitted link')
     source = ' + '.join(source_parts) or 'unknown'
     saved_tag_ids = state.get('tag_ids', [tag.id for tag in result.tags])
@@ -165,17 +212,20 @@ def notify_review_ready(run):
     )
     if not message_id:
         return False
+    result = db.session.get(PublicResult, result.id, populate_existing=True, with_for_update=True)
+    if not result or result.publication_status != 'needs_review':
+        return False
     result.review_message_id = message_id
-    state = _state(result)
+    state = dict(result.review_state_json or {})
     state['review_chat_id'] = confirmed_chat[0] if confirmed_chat else str(chat_id)
     state['review_thread_id'] = thread_id
-    state['messages'] = list(dict.fromkeys([*state['messages'], message_id]))
+    state['messages'] = list(dict.fromkeys([*state.get('messages', []), message_id]))
     result.review_state_json = state
     db.session.commit()
     return True
 
 
-def handle_review_callback(user, chat_id, thread_id, data):
+def handle_review_callback(user, chat_id, thread_id, data, message_id=None):
     if user is None or not user.is_active or not user.is_admin:
         return False, 'Administrator permission is required.'
     parts = str(data or '').split(':')
@@ -185,9 +235,16 @@ def handle_review_callback(user, chat_id, thread_id, data):
         run = ResultAnalysisRun.query.get(int(parts[2]))
     except (TypeError, ValueError):
         run = None
-    result = run.public_result if run else None
-    if not result or result.publication_status != 'needs_review' or run.status != 'needs_review':
+    if not run or run.public_result_id is None:
         return False, 'This review is no longer active.'
+    result = db.session.get(PublicResult, run.public_result_id, populate_existing=True, with_for_update=True)
+    if not result or result.publication_status != 'needs_review':
+        return False, 'This review is no longer active.'
+    db.session.refresh(run, ['status'], with_for_update=True)
+    if run.status != 'needs_review':
+        return False, 'This review is no longer active.'
+    if message_id is not None and str(message_id) != str(result.review_message_id):
+        return False, 'This review card has been replaced. Use the latest review card.'
     expected_chat, expected_thread = _review_location(result)
     incoming_thread = normalize_telegram_thread_id(thread_id)
     if str(chat_id) != str(expected_chat) or incoming_thread != expected_thread:
@@ -279,6 +336,7 @@ def handle_review_callback(user, chat_id, thread_id, data):
     if action == 'unfile' and len(parts) == 3:
         _discard_draft_file(result, state)
         state['draft_results_image_key'] = None
+        state['remove_certificate_key'] = result.results_image_key
         result.review_state_json = state
         db.session.commit()
         edit_telegram_message(chat_id, result.review_message_id, 'Manage the COA link and attached image/PDF, then save or cancel.', _source_keyboard(run, state))
@@ -350,7 +408,8 @@ def handle_review_callback(user, chat_id, thread_id, data):
             db.session.commit()
         return bool(message_id), 'Evidence displayed.'
     if action in {'a', 'r'}:
-        if action == 'a' and not str(state.get('title') or '').strip():
+        title = _review_title(result, state)
+        if action == 'a' and not title:
             return False, 'Set the Result name before publishing.'
         decisions = {
             finding.id: {
@@ -368,9 +427,10 @@ def handle_review_callback(user, chat_id, thread_id, data):
         except AnalysisConflict as exc:
             db.session.rollback()
             return False, str(exc)
-        result.title = str(state.get('title') or result.title).strip()[:200]
-        selected_tag_ids = {int(tag_id) for tag_id in state.get('tag_ids', []) if str(tag_id).isdigit()}
-        if action == 'a':
+        if title:
+            result.title = title[:200]
+        if action == 'a' and 'tag_ids' in state:
+            selected_tag_ids = {int(tag_id) for tag_id in state['tag_ids'] if str(tag_id).isdigit()}
             result.tags = Tag.query.filter(Tag.id.in_(selected_tag_ids)).order_by(Tag.name).all() if selected_tag_ids else []
         old_image_key = result.results_image_key
         draft_image_key = state.get('draft_results_image_key')

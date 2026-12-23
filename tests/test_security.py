@@ -2714,6 +2714,59 @@ class SecurityTests(unittest.TestCase):
         self.assertIn("Start Command", body)
         self.assertIn("/start", body)
 
+    def test_profile_prompts_linked_user_to_start_current_telegram_bot(self):
+        from app.telegram_limits import observe_chat
+
+        with self.app.app_context():
+            db.create_all()
+            user = User(username="linked-profile", email="linked@example.com", telegram_user_id="42",
+                        telegram_chat_id="42", notification_channel="telegram")
+            user.set_password("secret")
+            db.session.add_all([user, NotificationConfig(key="telegram_bot_token", value="123456:new-token"),
+                                NotificationConfig(key="telegram_bot_username", value="ReplacementBot")])
+            db.session.commit()
+            observe_chat("123455:old-token", "42", "private", private_interaction=True)
+
+        self.client.post("/login", data={"username": "linked-profile", "password": "secret"})
+        body = self.client.get("/profile").get_data(as_text=True)
+        self.assertIn('href="https://t.me/ReplacementBot"', body)
+        self.assertIn("press Start or send /start", body)
+        self.assertNotIn("Generate Telegram Link", body)
+
+        for command in ("/start", "/start old-link"):
+            with self.subTest(command=command), patch("app.routes.send_telegram_chat_message") as send:
+                response = self.client.post("/telegram/webhook", json={"message": {
+                    "chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": command,
+                }})
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("notifications are restored", send.call_args.args[1])
+
+        body = self.client.get("/profile").get_data(as_text=True)
+        self.assertIn("current bot is ready", body)
+        self.assertNotIn("press Start or send /start", body)
+
+    def test_telegram_start_sends_profile_link_when_only_chat_id_and_username_match(self):
+        with self.app.app_context():
+            db.create_all()
+            user = User(username="legacy-link", email="legacy@example.com", telegram_chat_id="42",
+                        tg_username="legacyhandle", password_hash="fixture")
+            db.session.add_all([user, NotificationConfig(key="service_base_url", value="https://gtm.example/team")])
+            db.session.commit()
+
+        for command in ("/start", "/start old-link"):
+            with self.subTest(command=command), patch("app.routes.send_telegram_chat_message") as send:
+                response = self.client.post("/telegram/webhook", json={"message": {
+                    "chat": {"id": 42, "type": "private"}, "from": {"id": 42, "username": "legacyhandle"},
+                    "text": command,
+                }})
+                self.assertEqual(response.status_code, 200)
+                send.assert_called_once()
+                self.assertIn("Generate Telegram Link", send.call_args.args[1])
+                self.assertIn("https://gtm.example/team/profile#telegram-link", send.call_args.args[1])
+
+        with self.app.app_context():
+            self.assertIsNone(User.query.filter_by(username="legacy-link").one().telegram_user_id)
+
     def test_edit_test_image_clear_defers_object_delete_until_after_commit(self):
         with self.app.app_context():
             db.create_all()

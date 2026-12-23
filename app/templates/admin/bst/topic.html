@@ -15,7 +15,10 @@
 <button class="btn btn-primary">{{ 'Save topic settings' if topic else 'Save draft location' }}</button>
 </div></form>
 {% if topic %}
-<p class="mt-4"><a href="{{ url_for('bst.integration_health', topic_id=topic.id) }}">Group integration health</a></p>
+<div class="d-flex flex-wrap gap-3 mt-4">
+  <a href="{{ url_for('main.action_queue', type='bst', bst_group=topic.group_id) }}">Pending applications in this group</a>
+  <a href="{{ url_for('bst.integration_health', topic_id=topic.id) }}">Group integration health</a>
+</div>
 {% if not topic.enabled %}
 <form class="card mt-4" method="POST" action="{{ url_for('bst.activate_topic', topic_id=topic.id) }}">
   <div class="card-body">

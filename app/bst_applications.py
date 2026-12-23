@@ -2,10 +2,10 @@
 
 import re
 
-from sqlalchemy import update
+from sqlalchemy import and_, func, or_, update
 
 from . import db
-from .models import BSTEvent, BSTGroup
+from .models import BSTEvent, BSTGroup, BSTVendor
 
 
 def definition(group):
@@ -67,8 +67,12 @@ def validate(values, config):
     return result
 
 
-def submitted_definition(vendor):
-    event = BSTEvent.query.filter_by(vendor_id=vendor.id, action='submit').order_by(BSTEvent.id.desc()).first()
+def latest_submission(vendor):
+    return BSTEvent.query.filter_by(vendor_id=vendor.id, action='submit').order_by(BSTEvent.id.desc()).first()
+
+
+def submitted_definition(vendor, event=None):
+    event = event or latest_submission(vendor)
     if event and event.details.get('definition'):
         return event.details['definition']
     if vendor.application_revision is None:
@@ -76,3 +80,42 @@ def submitted_definition(vendor):
         return {'questions': [[key, label, True] for key, label in FIELDS.items()],
                 'rules': '', 'verify_email': False}
     return definition(vendor.group)
+
+
+def review(vendor):
+    event = latest_submission(vendor) if vendor.status == 'pending' else None
+    config = submitted_definition(vendor, event) if vendor.status == 'pending' else definition(vendor.group)
+    values = event.details.get('profile', vendor.draft) if event else vendor.draft
+    revision = event.details.get('application_revision', vendor.application_revision) if event else vendor.application_revision
+    email_verified = bool(values.get('email') and (
+        event.details.get('email_verified', vendor.verified_email == values['email']) if event
+        else vendor.verified_email == values['email']))
+    return {'config': config, 'values': values, 'email_verified': email_verified,
+            'rules_acknowledged': bool(config['rules'] and revision is not None and values.get('rules_ack') == revision),
+            'fields': answer_rows(config, values, vendor.approved)}
+
+
+def answer_rows(config, values, approved=None):
+    from .bst_service import FIELDS
+
+    approved = approved or {}
+    labels = {key: (label, required) for key, label, required in config['questions']}
+    for key in dict.fromkeys((*values, *approved)):
+        if key not in {'rules_ack', 'email_verified'}:
+            labels.setdefault(key, (FIELDS.get(key, key), False))
+    rows = [(key, label, required, values.get(key), approved.get(key))
+            for key, (label, required) in labels.items()]
+    if approved:
+        rows.sort(key=lambda row: row[3] == row[4])
+    return rows
+
+
+def pending_order():
+    return func.coalesce(BSTVendor.submitted_at, BSTVendor.created_at), BSTVendor.id
+
+
+def next_pending(vendor, query):
+    submitted, row_id = pending_order()
+    since = vendor.submitted_at or vendor.created_at
+    ordered = query.order_by(submitted, row_id)
+    return ordered.filter(or_(submitted > since, and_(submitted == since, row_id > vendor.id))).first() or ordered.first()

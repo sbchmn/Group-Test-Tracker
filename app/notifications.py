@@ -453,7 +453,7 @@ def send_telegram_message(user, body, *, report_outcome=False, group_test_id=Non
     continuation = {'kind': 'personal', 'user': user_id, 'chat': chat_id} if user_id and not _account_security_delivery.get() else None
     if continuation and group_test_id is not None:
         continuation['group_test_id'] = group_test_id
-    return _send_telegram_bot_message(chat_id, body, personal=True, continuation=continuation,
+    return _send_telegram_bot_message(chat_id, body, background=True, continuation=continuation,
                                       report_outcome=report_outcome)
 
 
@@ -640,7 +640,7 @@ def delete_telegram_message(chat_id, message_id):
     return delete_telegram_message_outcome(chat_id, message_id).delivered
 
 
-def edit_telegram_message(chat_id, message_id, body, reply_markup=None, *, interaction=None):
+def edit_telegram_message(chat_id, message_id, body, reply_markup=None, *, interaction=None, continuation=None):
     message_id = normalize_telegram_thread_id(message_id)
     if message_id is None:
         return False
@@ -651,15 +651,16 @@ def edit_telegram_message(chat_id, message_id, body, reply_markup=None, *, inter
     }
     if reply_markup is not None:
         payload['reply_markup'] = reply_markup
-    return _edit_telegram_message('editMessageText', payload, interaction)
+    return _edit_telegram_message('editMessageText', payload, interaction, continuation=continuation)
 
 
-def _edit_telegram_message(method, payload, interaction):
+def _edit_telegram_message(method, payload, interaction, *, continuation=None):
     from .telegram_responses import enqueue_response, inbound_response
 
     if inbound_response.get():
         # A newer edit must not overtake an earlier rate-limited edit.
-        continuation = {'kind': 'interaction_edit', 'id': interaction.id} if interaction else None
+        if interaction:
+            continuation = {'kind': 'interaction_edit', 'id': interaction.id}
         return enqueue_response(method, payload, continuation=continuation)
     ok, _ = _telegram_api_post(method, payload)
     return ok

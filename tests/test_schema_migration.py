@@ -254,6 +254,8 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertEqual(BSTSuspension.query.one().ends_at, now + timedelta(days=1))
             self.assertEqual(BSTNotice.query.one().attempts, 1)
             self.assertEqual(db.session.get(BSTGroupDelegate, (gid, '43')).permissions, ['sellers'])
+            preferences = inspect(db.engine).get_pk_constraint('bst_review_preferences')
+            self.assertEqual(preferences['constrained_columns'], ['group_id', 'telegram_user_id'])
 
     def test_alembic_upgrade_adds_payment_review_fields(self):
         migration_dir = Path(__file__).resolve().parent.parent / 'migrations'

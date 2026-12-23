@@ -66,7 +66,9 @@ API file downloads are limited to 20 MiB or the lower workflow limit.
   updates track bot membership and permission changes; a legitimate private
   conversation reauthorizes that user's private destination. Unblocking alone
   does not authorize B/S/T reminders or notices. Linked application
-  notifications still require an active account with matching Telegram IDs.
+  notifications require an active account with matching Telegram IDs and private
+  interaction with the current bot. Until that interaction is recorded, the
+  notification sender uses its email fallback.
 - Timeouts, broken connections and server errors can leave an uncertain
   delivery outcome. Message creation is not automatically retried in that case.
   An unchanged malformed request is not retried. A confirmed missing deletion

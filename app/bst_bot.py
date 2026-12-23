@@ -12,6 +12,7 @@ from . import bst_seller_moderation as seller_moderation
 from . import bst_cooldowns as cooldowns
 from . import bst_applications as applications
 from . import bst_health as health
+from . import bst_review_alerts as alerts
 from .service_urls import public_url
 from .notifications import (
     send_telegram_interactive_message, edit_telegram_message, delete_telegram_message_outcome, _telegram_api_post,
@@ -23,29 +24,25 @@ def button(text, data):
     return {'text': text[:64], 'callback_data': 'bs:' + data}
 
 
-def send(uid, text, rows=None, *, authorization=None):
+def send(uid, text, rows=None, *, authorization=None, reuse_prompt=False):
     state = bst.conversation(uid)
     menu_id = _menu_message.get()
-    if menu_id and rows and not state and not authorization and edit_telegram_message(
-            uid, menu_id, text[:4096], {'inline_keyboard': rows}):
-        return menu_id
+    markup = {'inline_keyboard': rows} if rows else None
+    scope = {}
     if authorization:
         topic, permission = authorization
-        message_id = send_telegram_interactive_message(
-            uid, text[:4096], reply_markup={'inline_keyboard': rows} if rows else None,
-            continuation={'kind': 'bst_admin_notice', 'user': str(uid), 'topic': topic.id,
-                          'group': topic.group_id, 'permission': permission},
-        )
-    elif state:
-        message_id = send_telegram_interactive_message(
-            uid, text[:4096], reply_markup={'inline_keyboard': rows} if rows else None,
-            continuation={'kind': 'bst_prompt', 'user': str(uid), 'state': state},
-        )
-    else:
-        message_id = send_telegram_interactive_message(
-            uid, text[:4096], reply_markup={'inline_keyboard': rows} if rows else None,
-            continuation={'kind': 'plain'},
-        )
+        scope = {'topic': topic.id, 'group': topic.group_id, 'permission': permission}
+    workflow = {'kind': 'bst_admin_notice', 'user': str(uid), **scope} if scope else {'kind': 'plain'}
+    if state:
+        workflow = {'kind': 'bst_prompt', 'user': str(uid), 'state': state, **scope}
+    if menu_id and rows and (not state or reuse_prompt):
+        if state:
+            state = bst.conversation(uid, dict(state, prompt_message_id=str(menu_id)))
+            workflow['state'] = state
+        if edit_telegram_message(uid, menu_id, text[:4096], markup,
+                                 continuation=dict(workflow, bst_card_edit=True)):
+            return menu_id
+    message_id = send_telegram_interactive_message(uid, text[:4096], reply_markup=markup, continuation=workflow)
     if message_id and state:
         bst.conversation(uid, dict(state, prompt_message_id=str(message_id)))
     return message_id
@@ -74,45 +71,100 @@ def home(uid):
     ] + [[button(f'{v.topic.name}: {v.status}', f'self:{v.id}')] for v in vendors])
 
 
-def applicant_card(uid, vendor):
-    data = vendor.draft or {}
-    fields = applications.questions(vendor.group)
-    config = applications.definition(vendor.group)
-    if bst.group_requires_verification(vendor):
-        fields.setdefault('email', 'Email')
-    text = f'BST application: {vendor.topic.name}\nTelegram ID: {vendor.telegram_user_id}\nStatus: {vendor.status}'
-    if vendor.is_approved:
-        count, level = rep.reputation(vendor)
-        text += f'\nReputation: {level} · {count} active vouches'
-        next_rank = next((rank for rank in rep.levels(vendor.group) if rank[0] > count), None)
-        if next_rank:
-            text += f'\nNext level: {next_rank[1]} ({next_rank[0] - count} more vouches)'
-        different = any(data.get(field) != vendor.approved.get(field) for field in fields)
-        text += '\nYour previously approved information remains active; the changes below are not yet approved.' if different else '\nApproved until revoked.'
-        if vendor.suspension_active:
-            text += '\nYour seller privileges are suspended in this group.'
-        elif bst.group_requires_verification(vendor) and not vendor.approved.get('email_verified'):
-            text += '\nVerify your email before posting in locations that require it.'
+def posting_status(vendor):
+    if vendor.suspension_active:
+        return 'Suspended in this group'
+    if vendor.status == 'revoked':
+        return 'Approval revoked'
+    if not vendor.is_approved:
+        return 'Group approval required'
+    return 'Approved across this group, subject to each topic’s rules'
+
+
+def answer_card(uid, title, fields, page, action, back, *, extra=(), authorization=None):
+    blocks = [f'{label} ({"required" if required else "optional"})\n{value or "Not provided"}'
+              for _, label, required, value, _ in fields]
+    blocks.extend(extra)
+    pages = []
+    current = ''
+    for block in blocks:
+        for start in range(0, len(block), 1600):
+            fragment = block[start:start + 1600]
+            if current and len(current) + len(fragment) + 2 > 1700:
+                pages.append(current)
+                current = ''
+            current = f'{current}\n\n{fragment}' if current else fragment
+    pages.append(current or 'No answers yet.')
+    page = max(0, min(page, len(pages) - 1))
+    navigation = []
+    if page:
+        navigation.append(button('Previous', action(page - 1)))
+    if page + 1 < len(pages):
+        navigation.append(button('Next', action(page + 1)))
+    rows = ([navigation] if navigation else []) + [[back]]
+    send(uid, f'{title} · {page + 1}/{len(pages)}\n\n{pages[page]}', rows, authorization=authorization)
+
+
+def applicant_card(uid, vendor, *, feedback=''):
+    data = vendor.draft
+    pending = vendor.status == 'pending'
+    review = applications.review(vendor) if pending else None
+    config = review['config'] if review else applications.definition(vendor.group)
+    status = {'draft': 'Draft', 'changes': 'Changes requested', 'denied': 'Denied', 'revoked': 'Revoked',
+              'approved': 'Approved', 'pending': 'Profile update awaiting review' if vendor.is_approved
+              else 'Application awaiting review'}[vendor.status]
+    text = f'Group seller application · {vendor.topic.name}\nApplication: {status}\nPosting: {posting_status(vendor)}'
+    if feedback:
+        text += f'\n{feedback}'
     if vendor.reason:
-        text += '\nAdmin reason: ' + vendor.reason[:600]
-    for field, label in fields.items():
-        text += f'\n\n{label}: {data.get(field, "Not provided")[:250]}'
-    rows = [[button('View complete application', f'answers:{vendor.id}')]]
-    if vendor.approved:
-        rows.append([button('View approved information', f'approvedanswers:{vendor.id}')])
-    if vendor.status != 'revoked':
-        rows.extend([[button('Edit ' + label, f'edit:{vendor.id}:{field}')] for field, label in fields.items()])
-        if config['rules'] and data.get('rules_ack') != vendor.group.application_revision:
+        text += f'\n\nReviewer’s reason: {vendor.reason}'
+        if vendor.status == 'changes':
+            decision = BSTEvent.query.filter_by(vendor_id=vendor.id, action='changes').order_by(BSTEvent.id.desc()).first()
+            if decision and (keys := decision.details.get('requested_fields')):
+                labels = applications.questions(vendor.group)
+                text += '\nFields to revise: ' + ', '.join(labels.get(key, key) for key in keys)[:700]
+
+    fields = config['questions']
+    if review:
+        data = review['values']
+    missing = [(field, label) for field, label, required in fields if required and not data.get(field)]
+    required_count = sum(required for _, _, required in fields)
+    rules_due = config['rules'] and not (review['rules_acknowledged'] if review else
+                                          data.get('rules_ack') == vendor.group.application_revision)
+    verified = review['email_verified'] if review else bool(data.get('email') and vendor.verified_email == data['email'])
+    email_available = config['verify_email'] or bst.group_requires_verification(vendor)
+    formal = vendor.group.approval_mode == 'formal'
+    if formal:
+        text += f'\n\nRequired answers: {required_count - len(missing)}/{required_count}'
+        if config['rules']:
+            text += '\nGroup rules: ' + ('Acknowledgment needed' if rules_due else 'Acknowledged')
+        if config['verify_email']:
+            text += '\nApplication email: ' + ('Verified' if verified else 'Verification needed')
+    if email_available and not config['verify_email']:
+        text += '\nSome selling locations require a verified email.'
+
+    rows = []
+    if pending:
+        rows.append([button('Withdraw to edit', f'withdraw:{vendor.id}:{vendor.version}')])
+    elif vendor.status != 'revoked':
+        if formal and missing:
+            rows.append([button('Continue application', f'continue:{vendor.id}')])
+        elif formal and rules_due:
             rows.append([button('Read and acknowledge rules', f'apprules:{vendor.id}')])
-        if bst.group_requires_verification(vendor):
-            rows.append([button('Verify email / Send code', f'verify:{vendor.id}')])
-        if vendor.status != 'pending' and vendor.group.approval_mode == 'formal':
-            rows.append([button('Submit for review', f'submit:{vendor.id}:{vendor.version}')])
-    rows.append([button('My Posting Cooldowns', f'cooldowns:{vendor.id}:0')])
-    rows.append([button('Reputation history', f'rephistory:{vendor.id}:0')])
-    rows.append([button('My active strikes', f'mystrikes:{vendor.id}:0')])
-    if vendor.is_approved and not vendor.suspension_active:
-        rows.append([button('Edit public seller description', f'description:{vendor.id}')])
+        elif email_available and not verified and (config['verify_email'] or vendor.is_approved):
+            action = f'verify:{vendor.id}' if data.get('email') else f'edit:{vendor.id}:email'
+            rows.append([button('Verify email', action)])
+        if formal and not missing and not rules_due and (not config['verify_email'] or verified):
+            label = 'Revise and resubmit' if vendor.status in {'changes', 'denied'} else 'Submit for review'
+            if vendor.status != 'approved':
+                rows.append([button(label, f'submit:{vendor.id}:{vendor.version}')])
+        rows.append([button('Edit answers', f'fields:{vendor.id}')])
+    rows.append([button('View application answers', f'answers:{vendor.id}:0')])
+    if vendor.approved:
+        rows.append([button('View approved information', f'approvedanswers:{vendor.id}:0')])
+    if vendor.is_approved:
+        rows.append([button('Where can I post?', f'posting:{vendor.id}:0')])
+    rows.append([button('Seller tools', f'sellertools:{vendor.id}')])
     rows.append([button('My applications', 'home')])
     send(uid, text, rows)
 
@@ -122,8 +174,10 @@ def next_field(uid, vendor):
                     if required and not vendor.draft.get(field)), None)
     if missing:
         field, label = missing
-        bst.conversation(uid, {'mode': 'field', 'vendor_id': vendor.id, 'field': field, 'version': vendor.version})
-        send(uid, f'{vendor.topic.name}\nEnter {label.lower()}:', [[button('Cancel / View application', f'self:{vendor.id}')]])
+        bst.conversation(uid, {'mode': 'field', 'vendor_id': vendor.id, 'field': field, 'version': vendor.version,
+                               'guided': True})
+        send(uid, f'{vendor.topic.name}\nEnter {label.lower()}:', [[button('Back to application', f'self:{vendor.id}')]],
+             reuse_prompt=True)
     else:
         bst.conversation(uid, {})
         applicant_card(uid, vendor)
@@ -148,8 +202,9 @@ def admin_card(uid, topic):
     rows = []
     if 'view_applications' in allowed:
         count = bst.group_vendors(topic).filter_by(status='pending').count()
-        rows.extend([[button(f'Pending ({count})', f'list:{topic.id}:pending:0')],
-                     [button('Approved vendors', f'list:{topic.id}:approved:0'), button('All vendors', f'list:{topic.id}:all:0')]])
+        rows.extend([[button(f'Pending applications ({count})', f'list:{topic.id}:pending:0')],
+                     [button('Approved vendors', f'list:{topic.id}:approved:0'), button('All vendors', f'list:{topic.id}:all:0')],
+                     [button('Review alerts', f'reviewalerts:{topic.id}')]])
     if 'preapprove' in allowed:
         rows.append([button('Create and approve vendor', f'create:{topic.id}')])
     rows.append([button('Selling locations', f'locations:{topic.id}:0')])
@@ -164,14 +219,19 @@ def admin_card(uid, topic):
         if permission in allowed:
             rows.append([button(label, f'manage:{topic.id}:{key}')])
     if 'reports' in allowed:
-        rows.append([button('Private reports', f'reports:{topic.id}:0')])
+        count = BSTSellerReport.query.join(BSTVendor).filter(
+            BSTVendor.group_id == topic.group_id, BSTSellerReport.closed_at.is_(None)).count()
+        rows.append([button(f'Open reports ({count})', f'reports:{topic.id}:0:open')])
+    if 'reverse_strike' in allowed:
+        count = seller_moderation.pending_appeals(topic.group_id).count()
+        rows.append([button(f'Open strike appeals ({count})', f'groupappeals:{topic.id}:0')])
     if allowed.intersection({'audit', 'manage_topics'}):
         rows.append([button('Integration health', f'bsthealth:{topic.id}')])
     if 'delegate' in allowed:
         rows.append([button('Delegate group permissions', f'delegate:{topic.id}')])
     rows.append([button('Communities', 'admins'), button('Home', 'home')])
     send(uid, f'Administration Center · {topic.name}\nChat: {topic.chat_id} / Topic: {topic.thread_id}\n'
-         f'Enforcement: {"Enabled" if topic.enabled else "Disabled"}', rows)
+         f'Enforcement: {"Enabled" if topic.enabled else "Disabled"}', rows, authorization=(topic, None))
 
 
 def config_card(uid, topic):
@@ -187,31 +247,60 @@ def config_card(uid, topic):
          'Dependent options must be configured together: enable photos before albums, and captions before requiring captions.', rows)
 
 
-def admin_vendor_card(uid, vendor):
+def review_receipt(uid, vendor, page, text, *, has_next=True):
+    page = max(0, page)
+    navigation = [button('Back to queue', f'list:{vendor.topic_id}:pending:{page}')]
+    if has_next:
+        navigation.insert(0, button('Next pending', f'nextreview:{vendor.id}:{page}'))
+    rows = [navigation]
+    rows.append([button('View seller', f'view:{vendor.id}:{page}')])
+    send(uid, text, rows, authorization=(vendor.topic, 'view_applications'))
+
+
+def admin_vendor_card(uid, vendor, page=-1, *, management=False):
     allowed = bst.management_permissions(uid, vendor.group.chat_id)
     if 'view_applications' not in allowed:
         send(uid, 'Seller administration', [[button('Back', f'admin:{vendor.topic_id}')]])
         return
-    text = f'{vendor.topic.name}\nVendor #{vendor.id} / Telegram ID: {vendor.telegram_user_id}\n'
-    text += f'Status: {vendor.status}; posting approval: {"active" if vendor.is_approved else "none"}\nRevision: {vendor.version}'
-    for field, label in applications.questions(vendor.group).items():
-        text += f'\n\n{label}: {vendor.draft.get(field, "Not provided")[:250]}'
-    if vendor.reason:
-        text += '\n\nLast reason: ' + vendor.reason[:600]
-    if vendor.is_approved and vendor.draft != {key: value for key, value in vendor.approved.items() if key != 'email_verified'}:
-        text += '\n\nA prior approved profile remains active; use GTM to compare the full profiles.'
-    rows = [[button('Full application / Approved profile', f'details:{vendor.id}')]]
-    if vendor.status == 'pending':
-        for action, label in [('approve', 'Approve'), ('changes', 'Request changes'), ('deny', 'Deny')]:
-            if bst.DECISION_PERMISSIONS[action] in allowed:
-                rows.append([button(label, f'decide:{vendor.id}:{action}:{vendor.version}')])
+    review = applications.review(vendor)
+    name = review['values'].get('vendor_name') or f'Seller #{vendor.id}'
+    text = f'{name} · {vendor.topic.name}\nApplication: {vendor.status.title()}\nPosting: {posting_status(vendor)}'
+    rows = []
+    if not management:
+        if vendor.status == 'pending':
+            text += '\nProfile update' if vendor.is_approved else '\nFirst application'
+            if vendor.submitted_at:
+                text += f' · Submitted {vendor.submitted_at:%Y-%m-%d %H:%M} UTC'
+            if review['config']['rules']:
+                text += '\nRules acknowledgment: ' + ('Recorded' if review['rules_acknowledged'] else 'Missing')
+            if review['config']['verify_email'] or review['values'].get('email'):
+                text += '\nEmail: ' + ('Verified' if review['email_verified'] else 'Unverified')
+            if vendor.approved:
+                changed = [label[:75] for _, label, _, submitted, approved in review['fields'] if submitted != approved]
+                text += '\nChanged answers: ' + (', '.join(changed) or 'None')
+            for action, label in [('approve', 'Approve profile update' if vendor.is_approved else 'Approve seller'),
+                                  ('changes', 'Request changes'), ('deny', 'Deny application')]:
+                if bst.DECISION_PERMISSIONS[action] in allowed:
+                    rows.append([button(label, f'decide:{vendor.id}:{action}:{vendor.version}:{page}')])
+        rows.append([button('Application answers', f'details:{vendor.id}:0:{page}:new')])
+        if vendor.approved:
+            rows.append([button('Approved profile', f'details:{vendor.id}:0:{page}:old')])
+        if vendor.reason:
+            text += f'\nLast reviewer’s reason: {vendor.reason[:600]}'
+        rows.append([button('Seller management', f'sellermanage:{vendor.id}:{page}')])
+        if page >= 0:
+            rows.append([button('Back to queue', f'list:{vendor.topic_id}:pending:{page}')])
+        else:
+            rows.append([button('Administration', f'admin:{vendor.topic_id}')])
+        send(uid, text, rows, authorization=(vendor.topic, 'view_applications'))
+        return
     if vendor.is_approved and 'revoke' in allowed:
         rows.append([button('Revoke approval', f'decide:{vendor.id}:revoke:{vendor.version}')])
     if vendor.status == 'revoked' and 'revoke' in allowed:
         rows.append([button('Restore approval', f'decide:{vendor.id}:restore:{vendor.version}')])
     if vendor.suspension_active and 'reinstate' in allowed:
         rows.append([button('Active suspensions', f'suspensions:{vendor.id}')])
-    if 'suspend' in allowed:
+    if vendor.is_approved and 'suspend' in allowed:
         rows.append([button('Suspend seller', f'decide:{vendor.id}:suspend:{vendor.version}')])
     if allowed.intersection({'warning', 'strike', 'reverse_strike'}):
         rows.append([button('Warnings and strikes', f'discipline:{vendor.id}:0')])
@@ -221,8 +310,59 @@ def admin_vendor_card(uid, vendor):
         rows.append([button('Audit history', f'audit:{vendor.id}:0')])
     if 'reset_cooldowns' in allowed:
         rows.append([button('Seller cooldown adjustments', f'sellerpools:{vendor.id}')])
-    rows.append([button('Back to topic', f'admin:{vendor.topic_id}')])
-    send(uid, text, rows)
+    rows.append([button('Back to review', f'view:{vendor.id}:{page}')])
+    send(uid, text, rows, authorization=(vendor.topic, 'view_applications'))
+
+
+def review_confirmation(uid, vendor, state):
+    reason = state.get('reason', '')
+    action = state['action']
+    fields = state.get('fields', [])
+    text = bst.seller_notice_body(vendor, bst.review_message(vendor, action, reason, fields))
+    rows = []
+    if action == 'changes':
+        for key, label, _, _, _ in applications.review(vendor)['fields']:
+            mark = '✓ ' if key in fields else ''
+            rows.append([button(mark + label, f"reviewfield:{vendor.id}:{state['token']}:{key}")])
+    rows.extend([[button('Confirm decision', f"reviewconfirm:{vendor.id}:{state['token']}")],
+                 [button('Cancel', f"view:{vendor.id}:{state['queue_page']}")]])
+    send(uid, f'Confirm decision · {vendor.topic.name}\n\nMessage to applicant:\n{text}', rows, reuse_prompt=True,
+         authorization=(vendor.topic, bst.DECISION_PERMISSIONS[action]))
+
+
+def vendor_list(uid, topic, kind, page):
+    page = max(0, min(1000, page))
+    query = bst.group_vendors(topic)
+    if kind == 'approved':
+        query = query.filter_by(is_approved=True)
+    elif kind == 'pending':
+        query = query.filter_by(status='pending')
+        page = min(page, max(0, (query.count() - 1) // 8))
+    elif kind != 'all':
+        raise bst.BSTError('Unknown vendor filter.')
+    order = applications.pending_order() if kind == 'pending' else (BSTVendor.created_at, BSTVendor.id)
+    vendors = query.order_by(*order).offset(page * 8).limit(9).all()
+    rows = []
+    for vendor in vendors[:8]:
+        label = vendor.draft.get('vendor_name') or vendor.telegram_user_id
+        if kind == 'pending':
+            age = max(0, int((datetime.utcnow() - (vendor.submitted_at or vendor.created_at)).total_seconds()) // 3600)
+            review = applications.review(vendor)
+            stage = 'Update' if vendor.is_approved else 'New'
+            verification = 'Verified' if review['email_verified'] else 'Email needed' if review['config']['verify_email'] else ''
+            label = ' · '.join(filter(None, (stage, f'{age}h', verification, label)))
+        rows.append([button(label, f'view:{vendor.id}:{page if kind == "pending" else -1}')])
+    navigation = []
+    if page:
+        navigation.append(button('Previous', f'list:{topic.id}:{kind}:{page - 1}'))
+    if len(vendors) > 8:
+        navigation.append(button('Next', f'list:{topic.id}:{kind}:{page + 1}'))
+    if navigation:
+        rows.append(navigation)
+    rows.append([button('Back', f'admin:{topic.id}')])
+    title = 'Pending applications' if kind == 'pending' else f'{kind.title()} sellers'
+    send(uid, f'{title} · {topic.name}' if vendors else f'No {title.lower()} · {topic.name}',
+         rows, authorization=(topic, 'view_applications'))
 
 
 def configure_from_command(uid, chat_id, thread_id, name=None):
@@ -510,12 +650,36 @@ def handle_message(message, command, args):
             db.session.rollback()
             send(uid, str(exc))
         return True
+    if private and command == '/start' and args.startswith(('bsrview_', 'bsrqueue_', 'bsrself_')):
+        if str(chat.get('id')) != uid:
+            return True
+        try:
+            prefix, raw_id = args.split('_', 1)
+            record_id = int(raw_id)
+            bst.conversation(uid, {})
+            if prefix == 'bsrself':
+                applicant_card(uid, own_vendor(uid, record_id))
+            elif prefix == 'bsrview':
+                vendor = db.session.get(BSTVendor, record_id)
+                if vendor is None:
+                    raise bst.BSTError('This application is unavailable.')
+                bst.require_manager(vendor.topic, uid)
+                admin_vendor_card(uid, vendor, 0)
+            else:
+                topic = admin_topic(uid, record_id, 'view_applications')
+                vendor_list(uid, topic, 'pending', 0)
+        except (bst.BSTError, ValueError) as exc:
+            db.session.rollback()
+            send(uid, str(exc))
+        return True
     if private and command in {'/start', '/help'} and not args and BSTTopic.query.filter_by(enabled=True).first():
         if User.query.filter_by(telegram_user_id=uid).first() is None:
+            rows = [[button('My BST applications', 'home')], [button('BST administration', 'admins')]]
+            if profile_url := public_url('main.profile', anchor='telegram-link'):
+                rows.append([{'text': 'Open GTM Profile', 'url': profile_url}])
             send(uid, 'For BST, use your group’s Apply to Sell button to apply, or /bst to view your applications. '
                  'BST applicants do not need a GTM account. Group admins can use /bstadmin. '
-                 'To use GTM group-test features, generate a Telegram link token from your GTM profile.',
-                 [[button('My BST applications', 'home')], [button('BST administration', 'admins')]])
+                 'To use GTM group-test features, open your GTM profile and select Generate Telegram Link.', rows)
             return True
     is_start = command == '/start' and args.startswith(('bst_', 'bsa_', 'bsz_'))
     if command in {'/bst', '/bstadmin', '/bstsetup'} or is_start:
@@ -593,12 +757,15 @@ def handle_message(message, command, args):
     if replied_id and str(replied_id) != state.get('prompt_message_id'):
         return False
     text = message.get('text') or ''
+    menu_context = _menu_message.set(state.get('prompt_message_id') if state.get('mode') in {
+        'field', 'email_code', 'review_reason',
+    } else None)
     try:
         mode = state.get('mode')
         if mode == 'field':
             vendor = own_vendor(uid, state['vendor_id'])
             bst.save_answer(vendor, state['field'], text, state['version'])
-            if vendor.group.approval_mode == 'formal':
+            if state.get('guided') and vendor.group.approval_mode == 'formal':
                 next_field(uid, vendor)
             else:
                 bst.conversation(uid, {})
@@ -607,8 +774,18 @@ def handle_message(message, command, args):
             vendor = own_vendor(uid, state['vendor_id'])
             bst.verify_email(vendor, text)
             bst.conversation(uid, {})
-            send(uid, 'Email verified.')
-            applicant_card(uid, vendor)
+            applicant_card(uid, vendor, feedback='Email verified.')
+        elif mode == 'review_reason':
+            vendor = db.session.get(BSTVendor, state['vendor_id'])
+            if vendor is None or vendor.status != 'pending' or vendor.version != state['version']:
+                raise bst.BSTError('This application changed. Reopen it before reviewing.')
+            bst.require_manager(vendor.topic, uid, permission=bst.DECISION_PERMISSIONS[state['action']])
+            reason = text.strip()
+            if not reason or len(reason) > 2000:
+                raise bst.BSTError('Enter a reason between 1 and 2,000 characters.')
+            state = dict(state, mode='review_confirmation', reason=reason, token=secrets.token_urlsafe(8))
+            bst.conversation(uid, state)
+            review_confirmation(uid, vendor, state)
         elif mode == 'decision':
             vendor = db.session.get(BSTVendor, state['vendor_id'])
             if vendor is None:
@@ -760,7 +937,13 @@ def handle_message(message, command, args):
             return False
     except (bst.BSTError, ValueError, TypeError) as exc:
         db.session.rollback()
-        send(uid, str(exc) + '\nUse /bst or /bstadmin to return to the menu.')
+        if state.get('mode') in {'field', 'email_code', 'review_reason'} and state.get('prompt_message_id'):
+            cancel = f"view:{state['vendor_id']}:{state.get('queue_page', -1)}" if state['mode'] == 'review_reason' else f"self:{state['vendor_id']}"
+            send(uid, f'{exc}\nReply to try again or go back.', [[button('Back', cancel)]], reuse_prompt=True)
+        else:
+            send(uid, str(exc) + '\nUse /bst or /bstadmin to return to the menu.')
+    finally:
+        _menu_message.reset(menu_context)
     return True
 
 
@@ -769,7 +952,11 @@ def handle_callback(query):
     chat = message.get('chat') or {}
     uid = str((query.get('from') or {}).get('id') or '')
     action = str(query.get('data') or '').split(':', 2)
-    navigational = {'marketlist', 'marketprofile', 'locations', 'cooldetail', 'rephistory', 'communities'}
+    navigational = {'marketlist', 'marketprofile', 'locations', 'cooldetail', 'rephistory', 'communities',
+                    'self', 'home', 'continue', 'fields', 'answers', 'approvedanswers', 'edit', 'apprules',
+                    'appack', 'submit', 'verify', 'withdraw', 'withdrawconfirm', 'posting', 'sellertools',
+                    'admin', 'list', 'view', 'details', 'decide', 'reviewconfirm', 'reviewfield', 'sellermanage',
+                    'reviewalerts', 'alertmode', 'alertreminder', 'nextreview'}
     edit = (chat.get('type') == 'private' and str(chat.get('id')) == uid and len(action) >= 2
             and action[1] in navigational)
     token = _menu_message.set(message.get('message_id') if edit else None)
@@ -787,7 +974,7 @@ def _handle_callback(query):
     parts = str(query.get('data') or '').split(':')[1:]
     try:
         action = parts[0]
-        if action in {'home', 'admins', 'self', 'admin', 'config', 'list', 'view', 'details', 'answers', 'approvedanswers', 'link'}:
+        if action in {'home', 'admins', 'self', 'admin', 'config', 'list', 'view', 'details', 'answers', 'approvedanswers', 'link', 'sellermanage', 'nextreview', 'fields', 'posting', 'sellertools'}:
             bst.conversation(uid, {})
         if action == 'communities':
             bst.conversation(uid, {})
@@ -879,11 +1066,13 @@ def _handle_callback(query):
                     BSTSellerReport.closed_at.is_not(None), BSTSellerReport.id.desc()).offset(page * 8).limit(9).all()
             rows = [[button(f'#{row.id} · {row.category} · {row.state}', f'reportview:{topic.id}:{row.id}')] for row in records[:8]]
             if page:
-                rows.append([button('Previous', f'reports:{topic.id}:{page - 1}')])
+                rows.append([button('Previous', f'reports:{topic.id}:{page - 1}{suffix}')])
             if len(records) > 8:
-                rows.append([button('Next', f'reports:{topic.id}:{page + 1}')])
+                rows.append([button('Next', f'reports:{topic.id}:{page + 1}{suffix}')])
+            rows.append([button('All reports', f'reports:{topic.id}:0') if open_only
+                         else button('Open reports', f'reports:{topic.id}:0:open')])
             rows.append([button('Back', f'admin:{topic.id}')])
-            send(uid, 'Private reports', rows, authorization=(topic, 'reports'))
+            send(uid, 'Open private reports' if open_only else 'Private reports', rows, authorization=(topic, 'reports'))
         elif action in {'reportview', 'reportaction'}:
             topic = admin_topic(uid, parts[1], 'reports')
             row = BSTSellerReport.query.join(BSTVendor).filter(
@@ -1142,24 +1331,76 @@ def _handle_callback(query):
             applicant_card(uid, own_vendor(uid, parts[1]))
         elif action in {'answers', 'approvedanswers'}:
             vendor = own_vendor(uid, parts[1])
-            data = vendor.approved if action == 'approvedanswers' else vendor.draft
-            labels = bst.FIELDS | applications.questions(vendor.group)
-            for field, value in data.items():
-                if field not in {'rules_ack', 'email_verified'}:
-                    send(uid, f'{labels.get(field, field)}:\n{value}')
-            if vendor.reason:
-                send(uid, 'Admin reason:\n' + vendor.reason)
-            applicant_card(uid, vendor)
+            review = applications.review(vendor)
+            approved = action == 'approvedanswers'
+            values = vendor.approved if approved else review['values']
+            answer_card(uid, 'Approved answers' if approved else 'Application answers',
+                        applications.answer_rows(review['config'], values), int(parts[2]) if len(parts) > 2 else 0,
+                        lambda page: f'{action}:{vendor.id}:{page}', button('Back', f'self:{vendor.id}'))
+        elif action in {'continue', 'fields', 'withdraw', 'withdrawconfirm', 'posting', 'sellertools'}:
+            vendor = own_vendor(uid, parts[1])
+            back = button('Back to application', f'self:{vendor.id}')
+            if action == 'continue':
+                if vendor.status in {'pending', 'revoked'}:
+                    raise bst.BSTError('This application cannot be edited.')
+                next_field(uid, vendor)
+            elif action == 'fields':
+                if vendor.status in {'pending', 'revoked'}:
+                    raise bst.BSTError('This application cannot be edited.')
+                fields = applications.questions(vendor.group)
+                if bst.group_requires_verification(vendor):
+                    fields.setdefault('email', 'Email')
+                send(uid, 'Choose an answer to edit.', [
+                    [button(label, f'edit:{vendor.id}:{field}')] for field, label in fields.items()
+                ] + [[back]])
+            elif action == 'withdraw':
+                if vendor.status != 'pending' or vendor.version != int(parts[2]):
+                    raise bst.BSTError('This application changed. Reopen it before continuing.')
+                send(uid, 'Withdraw this submission from the review queue? Submit it again after editing.',
+                     [[button('Confirm withdrawal', f'withdrawconfirm:{vendor.id}:{vendor.version}')], [back]])
+            elif action == 'withdrawconfirm':
+                bst.withdraw(vendor, int(parts[2]), uid)
+                applicant_card(uid, vendor, feedback='Application withdrawn. Your answers are saved.')
+            elif action == 'posting':
+                rep.require_membership(vendor.group, uid)
+                page = max(0, min(1000, int(parts[2])))
+                topics = BSTTopic.query.filter_by(group_id=vendor.group_id, enabled=True).order_by(
+                    BSTTopic.name, BSTTopic.id).offset(page * 6).limit(7).all()
+                lines = ['Where can I post?' if topics else 'This group has no enabled selling locations.']
+                rows = []
+                for topic in topics[:6]:
+                    eligibility = cooldowns.posting_eligibility(topic, vendor)
+                    summary = eligibility.restriction or (
+                        f'Next listing: {eligibility.next_at:%Y-%m-%d %H:%M} UTC' if eligibility.next_at
+                        else f'Can post now · {eligibility.remaining} remaining' if eligibility.pool else 'Can post now')
+                    if eligibility.pool and not eligibility.restriction:
+                        allowance, minutes = ((eligibility.override.allowance, eligibility.override.interval_minutes)
+                                              if eligibility.override else eligibility.ranked)
+                        summary += f' · {allowance} per {minutes} min'
+                    lines.append(f'{topic.name} — {summary}')
+                if page:
+                    rows.append([button('Previous', f'posting:{vendor.id}:{page - 1}')])
+                if len(topics) > 6:
+                    rows.append([button('Next', f'posting:{vendor.id}:{page + 1}')])
+                send(uid, '\n'.join(lines), rows + [[back]])
+            else:
+                count, level = rep.reputation(vendor)
+                rows = [[button('My Posting Cooldowns', f'cooldowns:{vendor.id}:0')],
+                        [button('Reputation history', f'rephistory:{vendor.id}:0')],
+                        [button('My active strikes', f'mystrikes:{vendor.id}:0')]]
+                if vendor.is_approved and not vendor.suspension_active:
+                    rows.append([button('Edit public seller description', f'description:{vendor.id}')])
+                send(uid, f'Seller tools · {level} · {count} active vouches', rows + [[back]])
         elif action == 'edit':
             vendor = own_vendor(uid, parts[1])
             field = parts[2]
             fields = applications.questions(vendor.group)
             if bst.group_requires_verification(vendor):
                 fields.setdefault('email', 'Email')
-            if vendor.status == 'revoked' or field not in fields:
+            if vendor.status in {'pending', 'revoked'} or field not in fields:
                 raise bst.BSTError('This application cannot be edited.')
             bst.conversation(uid, {'mode': 'field', 'vendor_id': vendor.id, 'field': field, 'version': vendor.version})
-            send(uid, 'Enter ' + fields[field] + ':', [[button('Cancel', f'self:{vendor.id}')]])
+            send(uid, 'Enter ' + fields[field] + ':', [[button('Cancel', f'self:{vendor.id}')]], reuse_prompt=True)
         elif action in {'apprules', 'appack'}:
             vendor = own_vendor(uid, parts[1])
             if action == 'appack':
@@ -1182,7 +1423,8 @@ def _handle_callback(query):
             vendor = own_vendor(uid, parts[1])
             bst.send_verification(vendor)
             bst.conversation(uid, {'mode': 'email_code', 'vendor_id': vendor.id})
-            send(uid, 'Enter the six-digit code sent to your email. It expires in 15 minutes.', [[button('Back / Resend', f'self:{vendor.id}')]])
+            send(uid, 'Enter the six-digit code sent to your email. It expires in 15 minutes.',
+                 [[button('Back / Resend', f'self:{vendor.id}')]], reuse_prompt=True)
         elif action == 'admin':
             admin_card(uid, admin_topic(uid, parts[1]))
         elif action == 'locations':
@@ -1302,51 +1544,101 @@ def _handle_callback(query):
             send(uid, 'Enter a short label for this BST topic:')
         elif action == 'list':
             topic = admin_topic(uid, parts[1], 'view_applications')
-            kind, page = parts[2], max(0, int(parts[3]))
-            query = bst.group_vendors(topic)
-            if kind == 'approved':
-                query = query.filter_by(is_approved=True)
-            elif kind == 'pending':
-                query = query.filter_by(status='pending')
-            elif kind != 'all':
-                raise bst.BSTError('Unknown vendor filter.')
-            vendors = query.order_by(BSTVendor.created_at, BSTVendor.id).offset(page * 8).limit(9).all()
-            rows = [[button(f'{v.draft.get("vendor_name") or v.telegram_user_id}: {v.status}', f'view:{v.id}')] for v in vendors[:8]]
-            navigation = []
+            vendor_list(uid, topic, parts[2], int(parts[3]))
+        elif action in {'reviewalerts', 'alertmode', 'alertreminder'}:
+            topic = admin_topic(uid, parts[1], 'view_applications')
+            pref = alerts.preference(topic, uid, mode=parts[2] if action == 'alertmode' else None,
+                                     reminder_hours=int(parts[2]) if action == 'alertreminder' else None)
+            mode = pref.mode if pref else None
+            hours = pref.reminder_hours if pref else 0
+            labels = {'immediate': 'Immediate', 'digest': 'Hourly digest', 'off': 'Off'}
+            text = f'Review alerts · {topic.name}\nDelivery: {labels.get(mode, "Use existing reviewer defaults")}'
+            text += f'\nOverdue reminder for new submissions: {"After " + str(hours) + " hours" if hours else "Off"}'
+            rows = [[button(label, f'alertmode:{topic.id}:{value}')] for value, label in labels.items()]
+            rows.append([button(label, f'alertreminder:{topic.id}:{value}') for value, label in
+                         [(0, 'No reminder'), (24, '24h'), (72, '72h')]])
+            send(uid, text, rows + [[button('Back', f'admin:{topic.id}')]], authorization=(topic, 'view_applications'))
+        elif action == 'groupappeals':
+            topic = admin_topic(uid, parts[1], 'reverse_strike')
+            page = max(0, min(1000, int(parts[2])))
+            appeals = seller_moderation.pending_appeals(topic.group_id).order_by(BSTEvent.id).offset(page * 8).limit(9).all()
+            rows = [[button(f'Appeal #{item.id}', f'appealview:{item.vendor_id}:{item.id}')] for item in appeals[:8]]
             if page:
-                navigation.append(button('Previous', f'list:{topic.id}:{kind}:{page - 1}'))
-            if len(vendors) > 8:
-                navigation.append(button('Next', f'list:{topic.id}:{kind}:{page + 1}'))
-            if navigation:
-                rows.append(navigation)
-            rows.append([button('Back', f'admin:{topic.id}')])
-            send(uid, f'{topic.name}: {kind} vendors', rows)
-        elif action in {'view', 'decide', 'details'}:
+                rows.append([button('Previous', f'groupappeals:{topic.id}:{page - 1}')])
+            if len(appeals) > 8:
+                rows.append([button('Next', f'groupappeals:{topic.id}:{page + 1}')])
+            send(uid, 'Open strike appeals' if appeals else 'No open strike appeals.', rows + [
+                [button('Back', f'admin:{topic.id}')]
+            ], authorization=(topic, 'reverse_strike'))
+        elif action in {'view', 'decide', 'details', 'reviewconfirm', 'reviewfield', 'sellermanage', 'nextreview'}:
             vendor = db.session.get(BSTVendor, int(parts[1]))
             if vendor is None:
                 raise bst.BSTError('Application not found.')
-            bst.require_manager(vendor.topic, uid, permission=bst.DECISION_PERMISSIONS[parts[2]] if action == 'decide' else 'view_applications')
-            if action == 'details':
-                for title, data in [('Latest application', vendor.draft), ('Approved profile', vendor.approved)]:
-                    if data:
-                        labels = bst.FIELDS | applications.questions(vendor.group)
-                        for field, value in data.items():
-                            if field not in {'rules_ack', 'email_verified'}:
-                                send(uid, f'{title}: {labels.get(field, field)}\n{value}')
-                admin_vendor_card(uid, vendor)
-            elif action == 'view':
-                admin_vendor_card(uid, vendor)
-            elif parts[2] == 'approve':
-                bst.decide(vendor, 'approve', int(parts[3]), uid=uid)
-                bst.conversation(uid, {})
-                admin_vendor_card(uid, vendor)
+            if action in {'reviewconfirm', 'reviewfield'}:
+                state = bst.conversation(uid)
+                if (state.get('mode') != 'review_confirmation' or state.get('vendor_id') != vendor.id
+                        or state.get('token') != parts[2] or vendor.version != state.get('version')):
+                    raise bst.BSTError('That confirmation is no longer current. Reopen the application.')
+                bst.require_manager(vendor.topic, uid, permission=bst.DECISION_PERMISSIONS[state['action']])
+                if action == 'reviewfield':
+                    field = parts[3]
+                    fields = state.get('fields', [])
+                    fields = [key for key in fields if key != field] if field in fields else [*fields, field]
+                    bst.review_message(vendor, 'changes', state['reason'], fields)
+                    state = dict(state, fields=fields)
+                    bst.conversation(uid, state)
+                    review_confirmation(uid, vendor, state)
+                else:
+                    bst.decide(vendor, state['action'], state['version'], state.get('reason', ''), uid=uid,
+                               requested_fields=state.get('fields', []))
+                    bst.conversation(uid, {})
+                    review_receipt(uid, vendor, state['queue_page'], 'Decision saved. Applicant notification queued.')
+            elif action == 'decide':
+                decision = parts[2]
+                bst.require_manager(vendor.topic, uid, permission=bst.DECISION_PERMISSIONS[decision])
+                version = int(parts[3])
+                page = int(parts[4]) if len(parts) > 4 else -1
+                if decision in {'approve', 'deny', 'changes'}:
+                    if vendor.status != 'pending' or vendor.version != version:
+                        raise bst.BSTError('This application changed. Reopen it before reviewing.')
+                    state = {'mode': 'review_confirmation' if decision == 'approve' else 'review_reason',
+                             'vendor_id': vendor.id, 'action': decision, 'version': version, 'queue_page': page,
+                             'token': secrets.token_urlsafe(8)}
+                    bst.conversation(uid, state)
+                    if decision == 'approve':
+                        review_confirmation(uid, vendor, state)
+                    else:
+                        send(uid, 'Enter the reason to share with the applicant.',
+                             [[button('Cancel', f'view:{vendor.id}:{page}')]], reuse_prompt=True)
+                else:
+                    bst.conversation(uid, {'mode': 'decision', 'vendor_id': vendor.id, 'action': decision, 'version': version})
+                    prompt = ('Enter hours | reason for a temporary suspension, or just the reason for an indefinite suspension.'
+                              if decision == 'suspend' else 'Enter the reason to share with the applicant:')
+                    send(uid, prompt, [[button('Cancel', f'sellermanage:{vendor.id}:{page}')]])
             else:
-                if parts[2] not in {'deny', 'changes', 'revoke', 'restore', 'suspend', 'reinstate'}:
-                    raise bst.BSTError('Unknown decision.')
-                bst.conversation(uid, {'mode': 'decision', 'vendor_id': vendor.id, 'action': parts[2], 'version': int(parts[3])})
-                prompt = ('Enter hours | reason for a temporary suspension, or just the reason for an indefinite suspension.'
-                          if parts[2] == 'suspend' else 'Enter the reason to share with the applicant:')
-                send(uid, prompt, [[button('Cancel', f'view:{vendor.id}')]])
+                bst.require_manager(vendor.topic, uid)
+                if action == 'details':
+                    review = applications.review(vendor)
+                    page = int(parts[3]) if len(parts) > 3 else -1
+                    approved = len(parts) > 4 and parts[4] == 'old'
+                    kind = 'old' if approved else 'new'
+                    fields = (applications.answer_rows(review['config'], vendor.approved) if approved else review['fields'])
+                    extra = (review['config']['rules'],) if not approved and review['config']['rules'] else ()
+                    answer_card(uid, 'Approved profile' if approved else 'Application answers', fields,
+                                int(parts[2]) if len(parts) > 2 else 0,
+                                lambda index: f'details:{vendor.id}:{index}:{page}:{kind}',
+                                button('Back to review', f'view:{vendor.id}:{page}'), extra=extra,
+                                authorization=(vendor.topic, 'view_applications'))
+                else:
+                    page = int(parts[2]) if len(parts) > 2 else -1
+                    if action == 'nextreview':
+                        next_vendor = applications.next_pending(
+                            vendor, bst.group_vendors(vendor.topic).filter_by(status='pending'))
+                        if next_vendor is None:
+                            review_receipt(uid, vendor, page, 'No pending applications in this group.', has_next=False)
+                            return
+                        vendor = next_vendor
+                    admin_vendor_card(uid, vendor, page, management=action == 'sellermanage')
         elif action == 'mode':
             topic = admin_topic(uid, parts[1], 'applications')
             if len(parts) == 3:

@@ -15,7 +15,7 @@ from pypdf import PdfReader, PdfWriter
 from app import create_app, db
 from app.telegram_client import DeliveryOutcome
 from app.models import (
-    GroupTest, NotificationConfig, Participation, PublicResult, ResultAnalysisRun, Tag, User,
+    GroupTest, NotificationConfig, Participation, PublicResult, ResultAnalysisRun, ResultFileDeletion, Tag, User,
 )
 from app.result_attachments import active_attachments, add_attachment, purge_removed_attachments, remove_attachment
 from app.result_analysis.service import AnalysisConflict, apply_analysis_run, enqueue_analysis, persist_extraction
@@ -586,6 +586,106 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertIn(('-10042', '10'), deleted)
         self.assertIn(('-10042', '11'), deleted)
         self.assertTrue(edit_message.called)
+
+    @patch('app.telegram_result_review.delete_telegram_message_outcome', return_value=DeliveryOutcome(True, 'delivered'))
+    @patch('app.telegram_result_review.edit_telegram_message', return_value=True)
+    @patch('app.telegram_result_review.send_telegram_interactive_message', side_effect=['20', '21'])
+    def test_telegram_approval_keeps_public_result_title_and_certificate_saved_on_web(
+            self, send_message, edit_message, delete_message):
+        old_key = 'reports/old.pdf'
+        new_key = 'reports/replacement.pdf'
+        result = PublicResult(
+            title='Original COA', item_results=[], created_by=self.user.id,
+            publication_status='needs_review', submission_platform='telegram', submission_chat_id='-10042',
+            review_state_json={'title': 'Original COA', 'draft_results_image_key': old_key,
+                               'draft_results_link': None},
+        )
+        db.session.add_all([result, NotificationConfig(key='result_analysis_enabled', value='true')])
+        db.session.flush()
+        original = add_attachment(result, old_key, 'Old.pdf', self.user.id)
+        additional = add_attachment(result, 'reports/additional.pdf', 'Additional.pdf', self.user.id)
+        db.session.flush()
+        old_run = ResultAnalysisRun(
+            public_result_id=result.id, attachment_id=original.id, source_kind='upload', source_reference=old_key,
+            provider='openai', provider_model='test-model', status='needs_review',
+        )
+        db.session.add(old_run)
+        db.session.commit()
+        self.assertTrue(notify_review_ready(old_run))
+
+        client = self.app.test_client()
+        client.post('/login', data={'username': self.user.username, 'password': 'secret-pass'})
+        with patch('app.routes.upload_result_image', return_value=new_key):
+            response = client.post(f'/admin/public-results/{result.id}/edit', data={
+                'title': 'Updated COA', 'tag_text': 'Updated tag',
+                'results_link': 'https://example.com/updated.pdf',
+                'results_image': (io.BytesIO(b'replacement certificate'), 'Replacement.pdf'),
+            })
+        self.assertEqual(response.status_code, 302)
+        new_run = ResultAnalysisRun.query.filter_by(public_result_id=result.id, source_reference=new_key).one()
+        new_run.status = 'analyzing'
+        persist_extraction(new_run, AnalysisExtraction(
+            extraction_payload([finding('Purity', 'Purity', '99.4%')]), 'test-model',
+        ))
+        db.session.commit()
+        self.assertTrue(notify_review_ready(new_run))
+        old_card_ok, _ = handle_review_callback(self.user, '-10042', None, f'ra:a:{old_run.id}', message_id=20)
+        self.assertFalse(old_card_ok)
+        ok, notice = handle_review_callback(self.user, '-10042', None, f'ra:a:{new_run.id}', message_id=21)
+        self.assertTrue(ok, notice)
+
+        self.assertEqual(result.title, 'Updated COA')
+        self.assertEqual(result.tag_names(), 'Updated tag')
+        self.assertEqual(result.results_link, 'https://example.com/updated.pdf')
+        self.assertEqual(result.results_image_key, new_key)
+        self.assertEqual([file.storage_key for file in active_attachments(result)], [additional.storage_key, new_key])
+        self.assertEqual([entry.storage_key for entry in ResultFileDeletion.query.all()], [old_key])
+        self.assertEqual(result.publication_status, 'published')
+        self.assertIn('Result name: Updated COA', send_message.call_args.args[1])
+        with patch('app.routes.generate_result_image_presigned_url', return_value='https://files.example/current') as sign:
+            response = client.get(f'/result-image/public/{result.id}')
+        self.assertEqual(response.location, 'https://files.example/current')
+        sign.assert_called_once_with(new_key)
+
+    @patch('app.telegram_result_review.edit_telegram_message', return_value=True)
+    def test_telegram_approval_distinguishes_stale_certificate_drafts_from_requested_removal(self, edit_message):
+        for scenario in ('link_only_draft', 'replaced_certificate', 'requested_removal'):
+            with self.subTest(scenario=scenario):
+                old_key = 'reports/old.pdf' if scenario == 'replaced_certificate' else None
+                current_key = f'reports/{scenario}.pdf'
+                result = PublicResult(
+                    title='Name saved on the web', item_results=[], created_by=self.user.id,
+                    publication_status='needs_review', submission_platform='telegram', submission_chat_id='-10042',
+                    review_message_id='20', review_state_json={'draft_results_image_key': old_key},
+                )
+                db.session.add(result)
+                db.session.flush()
+                if old_key:
+                    old_certificate = add_attachment(result, old_key, 'Old.pdf', self.user.id)
+                    db.session.flush()
+                    remove_attachment(old_certificate)
+                certificate = add_attachment(result, current_key, 'Current.pdf', self.user.id)
+                db.session.flush()
+                run = ResultAnalysisRun(
+                    public_result_id=result.id, attachment_id=certificate.id, source_kind='upload',
+                    source_reference=current_key, provider='openai', provider_model='test-model', status='needs_review',
+                )
+                if scenario != 'requested_removal':
+                    result.review_state_json = dict(result.review_state_json, title='Old draft name')
+                db.session.add(run)
+                db.session.commit()
+
+                remove_requested = scenario == 'requested_removal'
+                if remove_requested:
+                    ok, notice = handle_review_callback(self.user, '-10042', None, f'ra:unfile:{run.id}', message_id=20)
+                    self.assertTrue(ok, notice)
+                ok, notice = handle_review_callback(self.user, '-10042', None, f'ra:a:{run.id}', message_id=20)
+
+                self.assertTrue(ok, notice)
+                self.assertEqual(result.title, 'Name saved on the web')
+                self.assertEqual(result.results_image_key, None if remove_requested else current_key)
+                self.assertEqual(certificate.removed_at is not None, remove_requested)
+                self.assertEqual(ResultFileDeletion.query.filter_by(storage_key=current_key).count(), int(remove_requested))
 
     def test_public_result_detail_includes_back_link_and_attached_pdf(self):
         result = PublicResult(

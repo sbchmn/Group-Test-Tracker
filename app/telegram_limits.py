@@ -180,6 +180,15 @@ def configured_chat_moves(token, chat_ids):
     return _stored(lookup, bot_id)
 
 
+def has_private_interaction(token, chat_id):
+    bot_id, _ = _identity(token)
+    numeric = _numeric_chat(chat_id)
+    if not numeric:
+        return False
+    scope = f'allowed:{_destination(numeric)}'
+    return bool(_stored(lambda conn: _at(conn, bot_id, scope), bot_id))
+
+
 def observe_chat(token, chat_id, chat_type, *, private_interaction=False, membership=None, old_membership=None,
                  migrate_to=None, observed_at=None):
     bot_id, _ = _identity(token)

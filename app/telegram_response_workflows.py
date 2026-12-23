@@ -11,6 +11,15 @@ from .models import (
 
 def response_is_current(workflow):
     kind = workflow.get('kind')
+    if kind == 'bst_admin_notice' or (kind == 'bst_prompt' and 'permission' in workflow):
+        from .bst_service import can_manage
+
+        topic = db.session.get(BSTTopic, workflow['topic'])
+        if not topic or topic.group_id != workflow['group'] or not can_manage(
+                workflow['user'], topic.chat_id, permission=workflow['permission']):
+            return False
+        if kind == 'bst_admin_notice':
+            return True
     if kind == 'interaction_edit':
         interaction = db.session.get(TelegramInteraction, workflow['id'])
         return bool(interaction and interaction.closed_at is None and interaction.expires_at > datetime.utcnow())
@@ -18,11 +27,6 @@ def response_is_current(workflow):
         conversation = db.session.get(BSTConversation, workflow['user'])
         return bool(conversation and conversation.expires_at > datetime.utcnow()
                     and conversation.state == workflow['state'])
-    if kind == 'bst_admin_notice':
-        from .bst_service import can_manage
-        topic = db.session.get(BSTTopic, workflow['topic'])
-        return bool(topic and topic.group_id == workflow['group'] and can_manage(
-            workflow['user'], topic.chat_id, permission=workflow['permission']))
     if kind in {'bst_reminder', 'bst_private_reminder', 'bst_command_reminder', 'bst_onboarding', 'bst_pin'}:
         topic = db.session.get(BSTTopic, workflow['topic'])
         requires_enabled = kind in {'bst_reminder', 'bst_private_reminder'}
@@ -94,12 +98,14 @@ def complete_response(workflow, args, message_id, result):
         track_interaction(workflow, chat, message_id)
         return
     if not response_is_current(workflow):
-        from .telegram_interactions import queue_message_cleanup
-        queue_message_cleanup(chat, message_id, commit=False)
+        if message_id is not None:
+            from .telegram_interactions import queue_message_cleanup
+            queue_message_cleanup(chat, message_id, commit=False)
         return
     if kind == 'bst_prompt':
         conversation = db.session.get(BSTConversation, workflow['user'])
-        conversation.state = dict(conversation.state, prompt_message_id=message_id)
+        if message_id is not None:
+            conversation.state = dict(conversation.state, prompt_message_id=message_id)
     elif kind in {'bst_reminder', 'bst_command_reminder'}:
         db.session.add(BSTMessage(topic_id=workflow['topic'], message_id=message_id,
                                   telegram_user_id=workflow['user'], action='reminder',

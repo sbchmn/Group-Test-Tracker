@@ -15,7 +15,10 @@ from PIL import Image
 from werkzeug.datastructures import FileStorage
 
 from app import create_app, db
-from app.models import CertificateAccessGrant, CertificateDownloadAudit, GroupTest, NotificationConfig, PublicResult, User
+from app.models import (
+    CertificateAccessGrant, CertificateDownloadAudit, GroupTest, NotificationConfig, Participation, PublicResult, User,
+)
+from app.public_certificates import _viewer_code
 from app.result_analysis.service import enqueue_analysis
 from app.result_analysis.settings import get_analysis_settings
 from app.result_analysis.sources import acquire_run_source
@@ -427,7 +430,7 @@ def test_public_storage_opt_out_is_explicit_and_admin_only(certificate_site, mon
         return storage_client.put_object.call_args.kwargs
 
     assert 'ACL' not in uploaded('public-results')
-    assert uploaded('group-tests')['ACL'] == 'public-read'
+    assert 'ACL' not in uploaded('group-tests')
     member = app.test_client()
     _login(member, 'member-one')
     settings = '/admin/public-results/access'
@@ -435,6 +438,7 @@ def test_public_storage_opt_out_is_explicit_and_admin_only(certificate_site, mon
     assert 'ACL' not in uploaded('public-results')
     assert client.post(settings, data={'certificate_protection': 'disabled', 'allow_anonymous': 'y'}).status_code == 302
     assert uploaded('public-results')['ACL'] == 'public-read'
+    assert 'ACL' not in uploaded('group-tests')
     assert app.test_client().get(f'/result-image/public/{result}').location == sign.return_value
     assert client.post(settings, data={'certificate_protection': 'enabled', 'allow_anonymous': 'y'}).status_code == 302
     assert 'ACL' not in uploaded('public-results')
@@ -485,21 +489,92 @@ def test_preflight_flags_an_original_readable_without_credentials(certificate_si
     assert 'Checked 2 certificates. 1 failed.' in report.output
 
 
-def test_group_test_certificates_keep_existing_delivery_with_turnstile_enabled(certificate_site, monkeypatch):
-    app, *_ = certificate_site
+def test_group_test_certificates_watermark_for_paid_viewers_and_keep_admin_original(certificate_site):
+    app, _, (_, _, public_attachment_id), objects, read = certificate_site
+    original = objects['legacy.pdf']
+    objects.update({'group-cover.pdf': original, 'group-named.pdf': original})
     with app.app_context():
         admin = User.query.filter_by(username='admin').one()
+        member = User.query.filter_by(username='member-one').one()
+        other = User.query.filter_by(username='member-two').one()
         test = GroupTest(title='Private Group Test', status='closed', created_by=admin.id,
-                         results_image_key='group.pdf')
+                         results_image_key='group-cover.pdf')
         db.session.add(test)
+        db.session.flush()
+        attachment = add_attachment(test, 'group-named.pdf', 'Lab report.pdf', admin.id)
+        db.session.add_all([
+            Participation(group_test_id=test.id, user_id=member.id, approved=True, paid_lab=True),
+            Participation(group_test_id=test.id, user_id=other.id, approved=True, paid_lab=False),
+            NotificationConfig(key='public_results_certificate_protection', value='disabled'),
+        ])
         db.session.commit()
-        test_id = test.id
-    client = app.test_client()
-    _login(client, 'admin')
-    detail_url = f'/test/{test_id}/results'
-    cover_url = f'/result-image/group-test/{test_id}'
-    detail = client.get(detail_url).get_data(as_text=True)
-    assert f'<iframe src="{cover_url}"' in detail
-    assert 'Download original' not in detail
-    monkeypatch.setattr('app.routes.generate_result_image_presigned_url', lambda key: 'https://storage.example/group')
-    assert client.get(cover_url).location == 'https://storage.example/group'
+        test_id, attachment_id, admin_id, other_id = test.id, attachment.id, admin.id, other.id
+        member_code, other_code = _viewer_code(member.id), _viewer_code(other_id)
+
+    cover = f'/result-image/group-test/{test_id}'
+    named = f'/result-attachments/{attachment_id}'
+    original_url = f'/admin/group-tests/{test_id}/certificate-original'
+    named_original = f'{original_url}/{attachment_id}'
+    detail = f'/test/{test_id}/results'
+    guest, member_client, unpaid, admin_client = [app.test_client() for _ in range(4)]
+    _login(member_client, 'member-one')
+    _login(unpaid, 'member-two')
+    _login(admin_client, 'admin')
+
+    for certificate in (cover, named):
+        assert '/login' in guest.get(certificate).location
+        assert unpaid.get(certificate).status_code == 403
+    for client in (guest, unpaid, member_client):
+        for path in (original_url, named_original):
+            assert client.get(path).status_code == 403
+    read.assert_not_called()
+
+    page = member_client.get(detail).get_data(as_text=True)
+    assert f'<iframe src="{cover}"' in page
+    assert f'src="{named}"' in page
+    assert 'Download original' not in page
+    for path in (detail, f'/admin/edit-test/{test_id}', f'/test/{test_id}'):
+        admin_page = admin_client.get(path).get_data(as_text=True)
+        assert named_original in admin_page
+        if path != f'/test/{test_id}':
+            assert f'href="{original_url}"' in admin_page
+
+    first_view = {}
+    for certificate in (cover, named):
+        for suffix in ('', '?download=1'):
+            response = member_client.get(certificate + suffix)
+            assert response.status_code == 200
+            assert response.headers['Cache-Control'] == 'private, no-store'
+            assert response.data != original[0]
+            with pymupdf.open(stream=response.data, filetype='pdf') as doc:
+                assert all(f'Group Test #{test_id} | {member_code}' in page.get_text() for page in doc)
+            first_view[certificate] = response.data
+        ranged = member_client.get(certificate, headers={'Range': 'bytes=0-9'})
+        assert ranged.status_code == 206
+        assert ranged.data == first_view[certificate][:10]
+
+    with app.app_context():
+        membership = Participation.query.filter_by(group_test_id=test_id, user_id=other_id).one()
+        membership.paid_lab = True
+        db.session.commit()
+    second_view = unpaid.get(named)
+    assert second_view.status_code == 200
+    assert second_view.data != first_view[named]
+    with pymupdf.open(stream=second_view.data, filetype='pdf') as doc:
+        assert all(other_code in page.get_text() and member_code not in page.get_text() for page in doc)
+
+    assert admin_client.get(f'{original_url}/{public_attachment_id}').status_code == 404
+    for path in (original_url, named_original):
+        response = admin_client.get(path)
+        assert response.status_code == 200
+        assert response.headers['Cache-Control'] == 'private, no-store'
+        assert response.data == original[0]
+    with app.app_context():
+        audits = CertificateDownloadAudit.query.order_by(CertificateDownloadAudit.id).all()
+        assert [audit.attachment_id for audit in audits] == [None, attachment_id]
+        assert all(audit.admin_id == admin_id and audit.group_test_id == test_id
+                   and audit.public_result_id is None for audit in audits)
+        remove_attachment(db.session.get(GroupTest, test_id).result_attachments[0])
+        db.session.commit()
+    assert admin_client.get(named_original).status_code == 404
+    assert unpaid.get(named).status_code == 404

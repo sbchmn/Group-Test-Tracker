@@ -25,7 +25,7 @@ from flask_login import current_user
 from . import db, limiter
 from .abuse_protection import rate_identity
 from .branding import brand_name
-from .models import CertificateDownloadAudit, PublicResult
+from .models import CertificateDownloadAudit, GroupTest, PublicResult
 from .result_attachments import active_attachments
 from .storage import (
     MAX_CERTIFICATE_BYTES, StorageConfigurationError, StorageReadError, read_result_file, result_file_is_public,
@@ -90,9 +90,9 @@ def lookup_watermark_viewers(value, users):
     return [user for user in users if hmac.compare_digest(_viewer_code(user.id), code)]
 
 
-def _watermark(result_id, viewer_id):
+def _watermark(result_id, viewer_id, *, result_label='Public Result'):
     name = ' '.join(''.join(char for char in brand_name() if char.isprintable()).split())[:80]
-    label = f'{name} | Public Result #{result_id}'
+    label = f'{name} | {result_label} #{result_id}'
     code = _viewer_code(viewer_id)
     return f'{label} | {code}' if code else label
 
@@ -171,8 +171,8 @@ def _cached_render(directory, cache_key, storage_key, mark):
         raise CertificateUnavailable('cache_unavailable') from exc
 
 
-def rendered_certificate(result_id, storage_key, viewer_id):
-    mark = _watermark(result_id, viewer_id)
+def rendered_certificate(result_id, storage_key, viewer_id, *, result_label='Public Result'):
+    mark = _watermark(result_id, viewer_id, result_label=result_label)
     version = _source_version(storage_key)
     cache_key = hashlib.sha256(f'{WATERMARK_VERSION}:{version}:{mark}'.encode()).hexdigest()
     configured = current_app.config['CERTIFICATE_CACHE_DIR']
@@ -200,12 +200,13 @@ def rendered_certificate(result_id, storage_key, viewer_id):
 
 def deliver_watermarked(result, storage_key, filename, *, download=False, attachment_id=None):
     viewer_id = current_user.id if current_user.is_authenticated else None
+    label = 'Group Test' if isinstance(result, GroupTest) else 'Public Result'
     try:
-        extension, payload = rendered_certificate(result.id, storage_key, viewer_id)
+        extension, payload = rendered_certificate(result.id, storage_key, viewer_id, result_label=label)
     except CertificateUnavailable as exc:
         current_app.logger.warning(
-            'Certificate derivative unavailable for Public Result %s attachment=%s reason=%s renderer_status=%s',
-            result.id, attachment_id if attachment_id is not None else 'cover', exc.reason, exc.renderer_status,
+            'Certificate derivative unavailable for %s %s attachment=%s reason=%s renderer_status=%s',
+            label, result.id, attachment_id if attachment_id is not None else 'cover', exc.reason, exc.renderer_status,
         )
         return _unavailable(result)
     name = f'{Path(filename).stem}.{extension}'
@@ -216,7 +217,9 @@ def deliver_watermarked(result, storage_key, filename, *, download=False, attach
 
 
 def _unavailable(result):
-    response = private_response((render_template('public_certificate_unavailable.html', result=result), 503))
+    response = private_response((render_template(
+        'public_certificate_unavailable.html', result=result, group_test=isinstance(result, GroupTest),
+    ), 503))
     response.headers['Retry-After'] = '5'
     return response
 
@@ -229,9 +232,10 @@ def deliver_original(result, storage_key, filename, attachment_id):
     response = send_file(io.BytesIO(payload), mimetype='application/octet-stream',
                          download_name=filename, as_attachment=True, etag=False)
     if request.method == 'GET':
+        owner = {'group_test_id' if isinstance(result, GroupTest) else 'public_result_id': result.id}
         db.session.add(CertificateDownloadAudit(
-            admin_id=current_user.id, public_result_id=result.id, attachment_id=attachment_id,
-            source_version=_source_version(storage_key),
+            admin_id=current_user.id, attachment_id=attachment_id, source_version=_source_version(storage_key),
+            **owner,
         ))
         db.session.commit()
     return private_response(response)

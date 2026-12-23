@@ -520,11 +520,11 @@ class SecurityTests(unittest.TestCase):
             part.paid_lab = True
             db.session.commit()
 
-        with patch("app.routes.generate_result_image_presigned_url", return_value="https://signed.example.com/image"):
+        with patch("app.public_certificates.rendered_certificate", return_value=("png", b"watermarked")):
             response = self.client.get(f"/result-image/group-test/{test_id}", follow_redirects=False)
 
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.headers.get("Location"), "https://signed.example.com/image")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, b"watermarked")
 
     def test_public_result_image_requires_login(self):
         with self.app.app_context():
@@ -699,10 +699,10 @@ class SecurityTests(unittest.TestCase):
                 self.assertEqual(proof.status_code, 200)
                 self.assertIn('99.7%', proof.get_data(as_text=True))
                 self.assertIn(f'<iframe src="{file_url}"', proof.get_data(as_text=True))
-                with patch("app.routes.generate_result_image_presigned_url", return_value="https://signed.example.com/report.pdf"):
+                with patch("app.public_certificates.rendered_certificate", return_value=("pdf", b"watermarked")):
                     download = self.client.get(file_url)
-                self.assertEqual(download.status_code, 302)
-                self.assertEqual(download.headers["Location"], "https://signed.example.com/report.pdf")
+                self.assertEqual(download.status_code, 200)
+                self.assertEqual(download.data, b"watermarked")
             self.client.get("/logout")
 
         self.client.post("/login", data={"username": "member", "password": "secret"})

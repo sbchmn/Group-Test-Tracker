@@ -296,10 +296,19 @@ class CertificateDownloadAudit(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     admin_id = db.Column(db.Integer, nullable=False)
-    public_result_id = db.Column(db.Integer, nullable=False)
+    public_result_id = db.Column(db.Integer)
+    group_test_id = db.Column(db.Integer)
     attachment_id = db.Column(db.Integer)
     source_version = db.Column(db.String(64), nullable=False)
     downloaded_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        db.CheckConstraint(
+            '(group_test_id IS NOT NULL AND public_result_id IS NULL) OR '
+            '(group_test_id IS NULL AND public_result_id IS NOT NULL)',
+            name='ck_certificate_audit_exactly_one_target',
+        ),
+    )
 
 
 class ResultAnalysisRun(db.Model):

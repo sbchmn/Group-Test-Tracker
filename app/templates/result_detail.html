@@ -16,10 +16,7 @@
         {% if result.results_link | http_link %}<a class="btn btn-primary" href="{{ result.results_link | http_link }}" rel="noopener noreferrer">Open Source</a>{% endif %}
     </div>
 </div>
-{% set show_cover = not certificate_files %}
-{% if public_certificate %}
-    {% set show_cover = result.results_image_key not in certificate_files|map(attribute='storage_key')|list %}
-{% endif %}
+{% set show_cover = result.results_image_key not in certificate_files|map(attribute='storage_key')|list %}
 {% if result_file_url and show_cover %}
 <div class="card mt-4">
     <div class="card-header">Attached Report</div>
@@ -37,10 +34,16 @@
                 {% if current_user.is_admin and not result.is_telegram_draft %}
                 <a class="btn btn-outline-secondary" href="{{ url_for('main.download_public_certificate_original', result_id=result.id) }}">Download original</a>
                 {% endif %}
+            {% else %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.serve_group_test_result_image', test_id=result.id, download=1) }}">Download</a>
+                {% if current_user.is_admin %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.download_group_test_certificate_original', test_id=result.id) }}">Download original</a>
+                {% endif %}
             {% endif %}
         </div>
     </div>
 </div>
 {% endif %}
+{% if not public_certificate %}{% set group_certificate_test_id = result.id %}{% endif %}
 {% include '_certificate_links.html' %}
 {% endblock %}

@@ -229,7 +229,9 @@ def upload_result_image(file_storage, category):
     object_key = _build_object_key(settings, category, ext)
 
     client = _build_client(settings)
-    private_certificate = category == 'public-results' and public_certificate_protection_enabled()
+    private_certificate = category == 'group-tests' or (
+        category == 'public-results' and public_certificate_protection_enabled()
+    )
     put_kwargs = {
         "Bucket": settings["bucket"],
         "Key": object_key,

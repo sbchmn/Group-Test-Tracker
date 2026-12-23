@@ -275,7 +275,7 @@ class ResultAnalysisTests(unittest.TestCase):
             response = client.get(f'/result-attachments/{hplc.id}?download=1')
         self.assertEqual(response.data, b'watermarked')
         self.assertIn('attachment; filename=HPLC.pdf', response.headers['Content-Disposition'])
-        render.assert_called_once_with(result.id, 'reports/one.pdf', self.user.id)
+        render.assert_called_once_with(result.id, 'reports/one.pdf', self.user.id, result_label='Public Result')
         client.post(url, data={'action': 'remove', 'attachment_id': hplc.id})
         self.assertEqual(result.results_image_key, 'reports/two.pdf')
         self.assertEqual(client.get(f'/result-attachments/{hplc.id}').status_code, 404)
@@ -363,8 +363,8 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertNotIn('Certificates', load_workbook(io.BytesIO(response.data)).sheetnames)
         member_part.paid_lab = True
         db.session.commit()
-        with patch('app.routes.generate_result_image_presigned_url', return_value='https://files.example/report'):
-            self.assertEqual(client.get(file_url).status_code, 302)
+        with patch('app.public_certificates.rendered_certificate', return_value=('pdf', b'watermarked')):
+            self.assertEqual(client.get(file_url).data, b'watermarked')
         self.assertIn('=PRIVATE REPORT', client.get('/my-results').get_data(as_text=True))
         report_sheet = load_workbook(io.BytesIO(client.get(export_url).data))['Certificates']
         self.assertEqual(report_sheet['A2'].value, '=PRIVATE REPORT')
@@ -646,7 +646,7 @@ class ResultAnalysisTests(unittest.TestCase):
         with patch('app.public_certificates.rendered_certificate', return_value=('pdf', b'watermarked')) as render:
             response = client.get(f'/result-image/public/{result.id}')
         self.assertEqual(response.data, b'watermarked')
-        render.assert_called_once_with(result.id, new_key, self.user.id)
+        render.assert_called_once_with(result.id, new_key, self.user.id, result_label='Public Result')
 
     @patch('app.telegram_result_review.edit_telegram_message', return_value=True)
     def test_telegram_approval_distinguishes_stale_certificate_drafts_from_requested_removal(self, edit_message):

@@ -3396,17 +3396,14 @@ def _handle_telegram_update(dispatched, config_map):
 @main_bp.route('/result-image/group-test/<int:test_id>')
 @login_required
 def serve_group_test_result_image(test_id):
-    test = GroupTest.query.get_or_404(test_id)
-    if not test.results_image_key:
-        abort(404)
-    if not _can_user_view_group_test_result_image(test, current_user):
-        abort(403)
-
-    try:
-        secure_url = generate_result_image_presigned_url(test.results_image_key)
-    except (StorageConfigurationError, StorageUploadError):
-        abort(503)
-    return redirect(secure_url)
+    with certificate_limit:
+        test = GroupTest.query.get_or_404(test_id)
+        if not test.results_image_key:
+            abort(404)
+        if not _can_user_view_group_test_result_image(test, current_user):
+            abort(403)
+        return deliver_watermarked(test, test.results_image_key, 'certificate',
+                                   download=request.args.get('download') == '1')
 
 
 def _public_results_allow_anonymous():
@@ -3506,9 +3503,26 @@ def serve_result_attachment(attachment_id):
                                        attachment_id=attachment.id)
     if not current_user.is_authenticated:
         return login_manager.unauthorized()
-    if not _can_user_view_group_test_results(target, current_user):
-        abort(403)
-    return _redirect_to_stored_certificate(attachment.storage_key, filename if download else None)
+    with certificate_limit:
+        if not _can_user_view_group_test_results(target, current_user):
+            abort(403)
+        return deliver_watermarked(target, attachment.storage_key, filename, download=download,
+                                   attachment_id=attachment.id)
+
+
+def _original_certificate_source(target, attachment_id):
+    owner = {'group_test_id' if isinstance(target, GroupTest) else 'public_result_id': target.id}
+    attachments = ResultAttachment.query.filter_by(**owner, removed_at=None)
+    if attachment_id is not None:
+        attachment = attachments.filter_by(id=attachment_id).first_or_404()
+        storage_key = attachment.storage_key
+    else:
+        storage_key = target.results_image_key
+        if not storage_key:
+            abort(404)
+        attachment = attachments.filter_by(storage_key=storage_key).first()
+    filename = (attachment.original_filename if attachment else None) or f'certificate{PurePosixPath(storage_key).suffix}'
+    return storage_key, filename, attachment.id if attachment else None
 
 
 @main_bp.route('/admin/public-results/<int:result_id>/certificate-original')
@@ -3518,22 +3532,21 @@ def download_public_certificate_original(result_id, attachment_id=None):
         if not current_user.is_authenticated or not current_user.is_active or not current_user.is_admin:
             abort(403)
         result = PublicResult.query.filter(PublicResult.outside_telegram_editor()).filter_by(id=result_id).first_or_404()
-        if attachment_id is not None:
-            attachment = ResultAttachment.query.filter_by(
-                id=attachment_id, public_result_id=result.id, removed_at=None,
-            ).first_or_404()
-            storage_key = attachment.storage_key
-        else:
-            storage_key = result.results_image_key
-            if not storage_key:
-                abort(404)
-            attachment = ResultAttachment.query.filter_by(public_result_id=result.id, storage_key=storage_key,
-                                                          removed_at=None).first()
-        filename = (attachment.original_filename if attachment else None) or f'certificate{PurePosixPath(storage_key).suffix}'
+        source = _original_certificate_source(result, attachment_id)
         challenge = _certificate_verification_redirect()
         if challenge is not None:
             return challenge
-        return deliver_original(result, storage_key, filename, attachment.id if attachment else None)
+        return deliver_original(result, *source)
+
+
+@main_bp.route('/admin/group-tests/<int:test_id>/certificate-original')
+@main_bp.route('/admin/group-tests/<int:test_id>/certificate-original/<int:attachment_id>')
+def download_group_test_certificate_original(test_id, attachment_id=None):
+    with certificate_limit:
+        if not current_user.is_authenticated or not current_user.is_active or not current_user.is_admin:
+            abort(403)
+        test = GroupTest.query.get_or_404(test_id)
+        return deliver_original(test, *_original_certificate_source(test, attachment_id))
 
 
 @main_bp.route('/public-results/<int:result_id>')
@@ -3566,10 +3579,12 @@ def group_test_result_detail(test_id):
         'result_detail.html',
         public_certificate=False,
         result={
+            'id': test.id,
             'title': test.title,
             'summary': test.description,
             'item_results': [item for item in (test.lab_test_details or []) if item.get('result')],
             'results_link': test.results_link,
+            'results_image_key': test.results_image_key,
         },
         result_file_kind=_result_file_kind(test.results_image_key),
         **certificate_report_context(test),

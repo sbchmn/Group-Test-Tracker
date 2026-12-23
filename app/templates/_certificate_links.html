@@ -31,6 +31,8 @@
                 <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.serve_result_attachment', attachment_id=file.id, download=1) }}">Download</a>
                 {% if public_certificate and current_user.is_admin and not result.is_telegram_draft %}
                 <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.download_public_certificate_original', result_id=result.id, attachment_id=file.id) }}">Download original</a>
+                {% elif group_certificate_test_id and current_user.is_admin %}
+                <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.download_group_test_certificate_original', test_id=group_certificate_test_id, attachment_id=file.id) }}">Download original</a>
                 {% endif %}
             </div>
         </div>

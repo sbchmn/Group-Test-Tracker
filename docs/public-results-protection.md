@@ -12,8 +12,15 @@ secret changes viewer codes and invalidates existing application sessions.
 Active admins can use **Download original** on Edit Public Result and Public Result
 Detail. The original stays byte-for-byte intact for admins and AI analysis.
 `certificate_download_audits` records the admin ID, Public Result ID, optional
-attachment ID, source version, and UTC download time. Group Test certificates and
-externally hosted files follow their existing access paths.
+attachment ID, source version, and UTC download time.
+
+Group Test certificate previews and downloads also carry a viewer watermark,
+using the Group Test ID and the same viewer code. Approved participants can view
+certificates for closed tests once their lab payment is confirmed. Admins can
+download originals from the Group Test result or edit page. These downloads are
+also audited with the Group Test ID. The Public Results protection switch and
+certificate CAPTCHA apply to Public Results. External lab links continue to
+open at their source.
 
 ## Configuration
 
@@ -58,8 +65,9 @@ to verify signatures, since rendering produces a derivative.
 1. Install the dependencies and run `python -m flask --app app:create_app db upgrade`
    before starting web workers. Start the existing `run-worker` process to prune
    expired grants.
-2. Keep original Public Result objects private at the storage origin. Review bucket
-   policies and remove public ACLs from previously public originals. Clear public
+2. Keep protected originals private at the storage origin. New Group Test
+   certificates are uploaded privately. Review bucket policies and remove public
+   ACLs from previously public originals, including older Group Test files. Clear public
    CDN copies and allow previously issued presigned URLs to expire before relying
    on the new access controls.
 3. Run `python -m flask --app app:create_app check-public-certificates` with the

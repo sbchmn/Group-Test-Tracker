@@ -9,9 +9,11 @@ from alembic import context
 # access to the values within the .ini file in use.
 config = context.config
 
-# Interpret the config file for Python logging.
-# This line sets up loggers basically.
-fileConfig(config.config_file_name)
+# Embedded migrations share logging with the host process. Only configure
+# console output when neither Flask nor its parent loggers have handlers.
+# Looking up the logger by name avoids installing Flask's default handler.
+if not logging.getLogger(current_app.name).hasHandlers():
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 logger = logging.getLogger('alembic.env')
 
 

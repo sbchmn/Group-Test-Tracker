@@ -275,6 +275,14 @@ class ResultFileDeletion(db.Model):
     attempted_at = db.Column(db.DateTime)
 
 
+class WebRateLimitCounter(db.Model):
+    __tablename__ = 'web_rate_limit_counters'
+
+    key = db.Column(db.String(64), primary_key=True)
+    hits = db.Column(db.BigInteger, nullable=False)
+    expires_at = db.Column(db.BigInteger, nullable=False, index=True)
+
+
 class CertificateAccessGrant(db.Model):
     __tablename__ = 'certificate_access_grants'
 

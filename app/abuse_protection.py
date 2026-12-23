@@ -1,15 +1,21 @@
 """Turnstile verification and revocable browser grants for Public Results."""
 
+import base64
+import hmac
 import ipaddress
 import json
 import secrets
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from http.client import HTTPException
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from flask import current_app, flash, has_request_context, request, session
 from flask_login import current_user
+from flask.sessions import SecureCookieSessionInterface
+from sqlalchemy.engine import make_url
 
 from . import db
 from .models import CertificateAccessGrant, NotificationConfig
@@ -17,6 +23,89 @@ from .models import CertificateAccessGrant, NotificationConfig
 
 TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify'
 GRANT_SESSION_KEY = 'certificate_access_grant'
+TURNSTILE_CONFIG_KEY = 'turnstile_widget_settings'
+
+
+class HTTPSCookieSessionInterface(SecureCookieSessionInterface):
+    def get_cookie_secure(self, app):
+        return super().get_cookie_secure(app) or (has_request_context() and request.is_secure)
+
+
+@dataclass(frozen=True)
+class TurnstileSettings:
+    enabled: bool
+    site_key: str
+    secret_key: str = field(repr=False)
+    hostname: str
+
+
+def _turnstile_cipher():
+    keys = [current_app.secret_key, *(current_app.config.get('SECRET_KEY_FALLBACKS') or ())]
+    return MultiFernet([
+        Fernet(base64.urlsafe_b64encode(hmac.digest(
+            key.encode() if isinstance(key, str) else key, b'gtt-turnstile-secret-v1', 'sha256',
+        )))
+        for key in keys
+    ])
+
+
+def turnstile_settings():
+    if TURNSTILE_CONFIG_KEY in request.environ:
+        return request.environ[TURNSTILE_CONFIG_KEY]
+    config = current_app.config
+    saved = NotificationConfig.query.filter_by(key=TURNSTILE_CONFIG_KEY).first()
+    if saved is None:
+        settings = TurnstileSettings(config['TURNSTILE_ENABLED'], config['TURNSTILE_SITE_KEY'],
+                                     config['TURNSTILE_SECRET_KEY'], config['TURNSTILE_HOSTNAME'])
+    else:
+        try:
+            values = json.loads(saved.value)
+            encrypted = values['secret']
+            try:
+                secret = _turnstile_cipher().decrypt(encrypted.encode()).decode() if encrypted else ''
+            except (InvalidToken, UnicodeError):
+                secret = ''
+            settings = TurnstileSettings(values['enabled'], values['site_key'], secret, values['hostname'])
+        except (KeyError, TypeError, ValueError):
+            # Invalid persisted settings must not silently disable verification.
+            settings = TurnstileSettings(True, '', '', '')
+    request.environ[TURNSTILE_CONFIG_KEY] = settings
+    return settings
+
+
+def save_turnstile_settings(settings):
+    row = NotificationConfig.query.filter_by(key=TURNSTILE_CONFIG_KEY).first() or NotificationConfig(
+        key=TURNSTILE_CONFIG_KEY,
+    )
+    row.value = json.dumps({
+        'enabled': settings.enabled, 'site_key': settings.site_key, 'hostname': settings.hostname,
+        'secret': _turnstile_cipher().encrypt(settings.secret_key.encode()).decode() if settings.secret_key else '',
+    })
+    db.session.add(row)
+
+
+def active_turnstile_settings():
+    settings = turnstile_settings()
+    return replace(settings, enabled=False) if current_app.config['TURNSTILE_FORCE_DISABLED'] else settings
+
+
+def turnstile_site_key():
+    settings = active_turnstile_settings()
+    return settings.site_key if settings.enabled else ''
+
+
+def shared_rate_limits_available():
+    config = current_app.config
+    uri = config['RATELIMIT_STORAGE_URI']
+    if current_app.testing and not config['RATELIMIT_ENABLED']:
+        return True
+    return config['RATELIMIT_ENABLED'] and (
+        uri.startswith(('redis://', 'rediss://'))
+        or (uri == 'gtm-db://' and (current_app.testing
+                                   or make_url(config['SQLALCHEMY_DATABASE_URI']).get_backend_name() in {
+                                       'postgresql', 'mysql',
+                                   }))
+    )
 
 
 def rate_identity():
@@ -34,24 +123,18 @@ def rate_identity():
     return f'ip:{ip}'
 
 
-def configure_abuse_protection(app):
-    if not app.config['TURNSTILE_ENABLED']:
-        return
-    required = ('TURNSTILE_SITE_KEY', 'TURNSTILE_SECRET_KEY', 'TURNSTILE_HOSTNAME')
-    if any(not app.config.get(name) for name in required):
-        raise RuntimeError('Turnstile requires a site key, secret key, and expected hostname.')
-    if not app.testing and not app.config['RATELIMIT_STORAGE_URI'].startswith(('redis://', 'rediss://')):
-        raise RuntimeError('Turnstile requires a shared Redis RATELIMIT_STORAGE_URI.')
-
-
 def verify_challenge(action):
-    if not current_app.config['TURNSTILE_ENABLED']:
+    settings = active_turnstile_settings()
+    if not settings.enabled:
         return True
+    if not all((settings.site_key, settings.secret_key, settings.hostname)) or not shared_rate_limits_available():
+        flash('Verification is temporarily unavailable. Ask an administrator to check the Turnstile settings.', 'warning')
+        return False
     token = request.form.get('cf-turnstile-response', '')
     if not token or len(token) > 2048:
         flash('Complete the verification and try again.', 'warning')
         return False
-    payload = {'secret': current_app.config['TURNSTILE_SECRET_KEY'], 'response': token}
+    payload = {'secret': settings.secret_key, 'response': token}
     verification = Request(TURNSTILE_VERIFY_URL, data=urlencode(payload).encode('ascii'))
     try:
         with urlopen(verification, timeout=4) as response:
@@ -62,7 +145,7 @@ def verify_challenge(action):
         return False
     if (isinstance(result, dict) and result.get('success') is True
             and result.get('action') == action
-            and result.get('hostname') == current_app.config['TURNSTILE_HOSTNAME']):
+            and result.get('hostname') == settings.hostname):
         return True
     flash('Verification expired or could not be confirmed. Try again.', 'warning')
     return False
@@ -84,7 +167,7 @@ def public_certificate_protection_enabled():
 
 
 def certificate_granted():
-    if not current_app.config['TURNSTILE_ENABLED'] or not public_certificate_protection_enabled():
+    if not active_turnstile_settings().enabled or not public_certificate_protection_enabled():
         return True
     if 'gtm.certificate_granted' not in request.environ:
         key = session.get(GRANT_SESSION_KEY)

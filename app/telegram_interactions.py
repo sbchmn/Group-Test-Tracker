@@ -75,19 +75,21 @@ def close_public_results(interaction):
     return True
 
 
-def queue_message_cleanup(chat_id, message_id, *, commit=True, outcome=None):
+def queue_message_cleanup(chat_id, message_id, *, commit=True, outcome=None, receiver_user_id=None):
     """Persist cleanup of an owned message for the existing process."""
     message_id = normalize_telegram_thread_id(message_id)
     if not chat_id or message_id is None:
         return
     existing = TelegramInteraction.query.filter_by(
         kind='coa_cleanup', chat_id=str(chat_id), bot_message_id=str(message_id),
+        is_ephemeral=receiver_user_id is not None, telegram_user_id=str(receiver_user_id or ''),
     ).first()
     if existing is not None:
         return
     now = datetime.utcnow()
     db.session.add(TelegramInteraction(
-        kind='coa_cleanup', chat_id=str(chat_id), telegram_user_id='', bot_message_id=str(message_id),
+        kind='coa_cleanup', chat_id=str(chat_id), telegram_user_id=str(receiver_user_id or ''),
+        bot_message_id=str(message_id), is_ephemeral=receiver_user_id is not None,
         expires_at=now, closed_at=now, command_deleted=True,
         cleanup_attempts=int(outcome is not None and not outcome.deferred),
         next_attempt_at=now + timedelta(seconds=max(30, (outcome.retry_after or 0) if outcome else 0)),
@@ -99,7 +101,7 @@ def queue_message_cleanup(chat_id, message_id, *, commit=True, outcome=None):
 def cleanup_due_interactions(now=None):
     now = now or datetime.utcnow()
     due = TelegramInteraction.query.filter(
-        TelegramInteraction.kind.in_(['publicresults', 'coa_cleanup']),
+        TelegramInteraction.kind.in_(['publicresults', 'coa_cleanup', 'coa_editor']),
         TelegramInteraction.cleanup_complete.is_(False),
         or_(TelegramInteraction.expires_at <= now, TelegramInteraction.closed_at.is_not(None)),
         or_(TelegramInteraction.next_attempt_at.is_(None), TelegramInteraction.next_attempt_at <= now),
@@ -116,4 +118,7 @@ def cleanup_due_interactions(now=None):
         )
     ).delete(synchronize_session=False)
     db.session.commit()
+    from .telegram_coa_drafts import cleanup_expired_drafts
+
+    cleanup_expired_drafts(now)
     return len(due)

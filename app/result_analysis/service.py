@@ -28,7 +28,7 @@ def _target_filter(target):
 
 def enqueue_analysis(
         target, source_kind, requested_by_id=None, provider=None, automatic=False,
-        bypass_duplicate_check=False, attachment=None):
+        bypass_duplicate_check=False, attachment=None, commit=True):
     if not entitlement_enabled('result_analysis'):
         raise PermissionError('Result analysis is not enabled for this tenant.')
     settings = get_analysis_settings()
@@ -77,7 +77,10 @@ def enqueue_analysis(
         queued_at=datetime.utcnow(),
     )
     db.session.add(run)
-    db.session.commit()
+    if commit:
+        db.session.commit()
+    else:
+        db.session.flush()
     return run
 
 
@@ -265,16 +268,7 @@ def apply_analysis_run(run, decisions, reviewed_by_id, include_metadata=False, c
     if run.status != 'needs_review':
         raise AnalysisConflict('Only runs awaiting review can be applied.')
     now = datetime.utcnow()
-    accepted = []
-    for finding in run.findings:
-        decision = decisions.get(finding.id, {})
-        accept = bool(decision.get('accepted')) and finding.proposed_action in {'fill', 'create'}
-        finding.review_decision = 'accepted' if accept else 'rejected'
-        finding.reviewed_at = now
-        reviewed_value = str(decision.get('value') or finding.reported_value).strip()[:500]
-        finding.reviewed_value = reviewed_value if accept else None
-        if accept and reviewed_value:
-            accepted.append(finding)
+    accepted = _review_findings(run, decisions, now)
 
     if isinstance(target, GroupTest):
         rows = [dict(item) for item in (target.lab_test_details or [])]
@@ -320,11 +314,38 @@ def apply_analysis_run(run, decisions, reviewed_by_id, include_metadata=False, c
         if include_metadata:
             target.summary = _managed_description(target.summary, run.metadata_json or {})
 
-    run.status = 'applied'
-    run.reviewed_by_id = reviewed_by_id
-    run.reviewed_at = now
+    _finish_review(run, reviewed_by_id, now)
     if commit:
         db.session.commit()
     else:
         db.session.flush()
     return len(accepted)
+
+
+def _review_findings(run, decisions, now):
+    accepted = []
+    for finding in run.findings:
+        decision = decisions.get(finding.id, {})
+        accept = bool(decision.get('accepted')) and finding.proposed_action in {'fill', 'create'}
+        finding.review_decision = 'accepted' if accept else 'rejected'
+        finding.reviewed_at = now
+        reviewed_value = str(decision.get('value') or finding.reported_value).strip()[:500]
+        finding.reviewed_value = reviewed_value if accept else None
+        if accept and reviewed_value:
+            accepted.append(finding)
+    return accepted
+
+
+def _finish_review(run, reviewed_by_id, now):
+    run.status = 'applied'
+    run.reviewed_by_id = reviewed_by_id
+    run.reviewed_at = now
+
+
+def apply_certificate_findings(run, selected_ids, reviewed_by_id):
+    """Publish decisions for one report without changing result-wide values."""
+    if run.status != 'needs_review' or run.attachment_id is None:
+        raise AnalysisConflict('This certificate is no longer awaiting review.')
+    now = datetime.utcnow()
+    _review_findings(run, {item_id: {'accepted': True} for item_id in selected_ids}, now)
+    _finish_review(run, reviewed_by_id, now)

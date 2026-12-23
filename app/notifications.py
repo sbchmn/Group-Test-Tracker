@@ -548,7 +548,7 @@ def send_telegram_chat_message(chat_id, body, parse_mode=None, message_thread_id
 def send_telegram_interactive_message(
         chat_id, body, message_thread_id=None, reply_markup=None, reply_to_message_id=None,
         receiver_user_id=None, reply_to_ephemeral_message_id=None, *, background=False, continuation=None,
-        report_deferral=False, confirmed_chat=None):
+        report_deferral=False, confirmed_chat=None, ephemeral_callback_id=None):
     payload = {'chat_id': str(chat_id or ''), 'text': str(body or '')[:4096]}
     thread_id = normalize_telegram_thread_id(message_thread_id)
     if thread_id is not None:
@@ -557,6 +557,8 @@ def send_telegram_interactive_message(
         payload['reply_markup'] = reply_markup
     if receiver_user_id is not None:
         payload['ephemeral_message_parameters'] = {'receiver_user_id': int(receiver_user_id)}
+        if ephemeral_callback_id:
+            payload['ephemeral_message_parameters']['callback_query_id'] = ephemeral_callback_id
     if reply_to_ephemeral_message_id is not None:
         payload['reply_parameters'] = {'ephemeral_message_id': int(reply_to_ephemeral_message_id)}
     if reply_to_message_id is not None:

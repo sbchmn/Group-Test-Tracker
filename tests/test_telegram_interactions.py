@@ -104,7 +104,8 @@ class TelegramInteractionTests(unittest.TestCase):
         self.assertIn(prompt.command_message_id, result.review_state_json['submission_messages'])
         self.assertIn(prompt.bot_message_id, result.review_state_json['submission_messages'])
         self.assertEqual(len(result.review_state_json['submission_messages']), 3)
-        self.assertEqual(self.api_calls[0][1]['reply_markup'], {'force_reply': True, 'selective': True})
+        self.assertEqual([button['text'] for button in self.api_calls[0][1]['reply_markup']['inline_keyboard'][0]],
+                         ['New result', 'Update existing result'])
 
     def test_hidden_link_reply_is_supported(self):
         prompt = self.prompt()

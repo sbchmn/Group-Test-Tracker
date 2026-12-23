@@ -71,3 +71,12 @@ def public_results_for_tag_page(tag_id, page=1):
     page, total_pages = _page_window(total, page)
     results = query.offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE).all()
     return tag, results, page, total_pages
+
+
+def public_results_by_title_page(title, page=1):
+    query = PublicResult.query.filter(
+        PublicResult.publication_status == 'published',
+        func.lower(PublicResult.title).contains(title.lower(), autoescape=True),
+    ).order_by(func.lower(PublicResult.title), PublicResult.id)
+    page, total_pages = _page_window(query.count(), page)
+    return query.offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE).all(), page, total_pages

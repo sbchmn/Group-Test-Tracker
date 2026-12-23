@@ -16,11 +16,14 @@ MAX_ATTACHMENTS = 8
 MAX_BATCH_BYTES = 20 * 1024 * 1024
 
 
-def active_attachments(target):
+def active_attachments(target, *, lock=False):
     filters = {'group_test_id' if isinstance(target, GroupTest) else 'public_result_id': target.id}
-    return ResultAttachment.query.filter_by(**filters, removed_at=None).order_by(
+    query = ResultAttachment.query.filter_by(**filters, removed_at=None).order_by(
         ResultAttachment.position, ResultAttachment.id,
-    ).all()
+    )
+    if lock:
+        query = query.with_for_update().populate_existing()
+    return query.all()
 
 
 def certificate_report_context(target):

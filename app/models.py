@@ -187,6 +187,7 @@ class DashboardHiddenGroupTest(db.Model):
 
 class PublicResult(db.Model):
     __tablename__ = 'public_results'
+    TELEGRAM_DRAFT = 'telegram_draft'
 
     id = db.Column(db.Integer, primary_key=True)
     title = db.Column(db.String(200), nullable=False)
@@ -205,6 +206,15 @@ class PublicResult(db.Model):
     submission_message_id = db.Column(db.String(80), nullable=True)
     review_message_id = db.Column(db.String(80), nullable=True)
     review_state_json = db.Column(db.JSON, nullable=True)
+
+    @classmethod
+    def outside_telegram_editor(cls):
+        return db.or_(cls.submission_platform.is_(None), cls.submission_platform != cls.TELEGRAM_DRAFT,
+                      cls.publication_status == 'published')
+
+    @property
+    def is_telegram_draft(self):
+        return self.submission_platform == self.TELEGRAM_DRAFT and self.publication_status != 'published'
 
     tags = db.relationship(
         'Tag',
@@ -940,6 +950,7 @@ class TelegramInteraction(db.Model):
     cleanup_complete = db.Column(db.Boolean, nullable=False, default=False)
     cleanup_attempts = db.Column(db.Integer, nullable=False, default=0)
     next_attempt_at = db.Column(db.DateTime, nullable=True)
+    context_json = db.Column(db.JSON, nullable=True)
 
 
 class TelegramStatusDigestEvent(db.Model):

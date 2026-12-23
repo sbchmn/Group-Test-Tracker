@@ -24,6 +24,8 @@
                         {{ form.remember(class="form-check-input") }}
                         {{ form.remember.label(class="form-check-label") }}
                     </div>
+                    {% set turnstile_action = 'login' %}
+                    {% include '_turnstile.html' %}
                     <button type="submit" class="btn btn-primary w-100">{{ form.submit.label.text }}</button>
                 </form>
             </div>

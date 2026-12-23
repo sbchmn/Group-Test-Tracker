@@ -387,6 +387,8 @@ def change_vendor(vendor, version, **values):
 
 
 def save_answer(vendor, field, value, version):
+    if vendor.status == 'pending':
+        raise BSTError('Withdraw your application from review before editing it.')
     if vendor.status == 'revoked':
         raise BSTError('Approval was revoked. An admin must restore it before you can reapply.')
     draft = dict(vendor.draft or {})
@@ -394,15 +396,26 @@ def save_answer(vendor, field, value, version):
     if field == 'email' and field not in questions and group_requires_verification(vendor):
         questions[field] = 'Email'
     draft[field] = validate_answer(field, value, questions)
-    status = 'approved' if vendor.is_approved and vendor.group.approval_mode == 'simple' else 'draft'
+    status = vendor.status if vendor.status in {'changes', 'denied'} else (
+        'approved' if vendor.is_approved and vendor.group.approval_mode == 'simple' else 'draft')
     change_vendor(vendor, version, draft=draft, status=status, verification={} if field == 'email' else vendor.verification)
     db.session.commit()
 
 
 def acknowledge_rules(vendor, revision, version):
+    if vendor.status == 'pending':
+        raise BSTError('Withdraw your application from review before changing it.')
     if vendor.status == 'revoked' or revision != vendor.group.application_revision or not applications.definition(vendor.group)['rules']:
         raise BSTError('The rules changed. Reopen the application before acknowledging them.')
     change_vendor(vendor, version, draft=dict(vendor.draft, rules_ack=revision))
+    db.session.commit()
+
+
+def withdraw(vendor, version, uid):
+    if vendor.telegram_user_id != str(uid) or vendor.status != 'pending':
+        raise BSTError('This application is no longer available to withdraw.')
+    change_vendor(vendor, version, status='draft', submitted_at=None)
+    event(vendor.topic, 'withdraw_application', vendor, uid=uid, details={'revision': version})
     db.session.commit()
 
 
@@ -432,7 +445,15 @@ def notices(item, vendor, admins=False, text='', permission='view_applications')
             db.session.add(BSTNotice(event_id=item.id, recipient=f'tga:{uid}', subject=subject, body=body))
     else:
         db.session.add(BSTNotice(event_id=item.id, recipient=f'tg:{vendor.telegram_user_id}', subject=subject,
-                                body=f'{vendor.topic.name}: {text}\nOpen /bst to view your application.'))
+                                body=seller_notice_body(vendor, text)))
+
+
+def seller_notice_body(vendor, text):
+    from .bst_review_alerts import review_link
+
+    link = review_link('bsrself', vendor.id)
+    action = f'Open your application: {link}' if link else 'Open /bst to view your application.'
+    return f'{vendor.topic.name}: {text}\n{action}'
 
 
 def submit(vendor, version):
@@ -451,7 +472,8 @@ def submit(vendor, version):
     revision = vendor.group.application_revision
     if config['rules'] and vendor.draft.get('rules_ack') != revision:
         raise BSTError('Read and acknowledge the current group rules first.')
-    if config['verify_email'] and vendor.verified_email != draft.get('email'):
+    email_verified = bool(draft.get('email') and vendor.verified_email == draft['email'])
+    if config['verify_email'] and not email_verified:
         raise BSTError('Verify your email before submitting this application.')
     if config['rules']:
         draft['rules_ack'] = revision
@@ -459,8 +481,10 @@ def submit(vendor, version):
                   application_revision=revision)
     item = event(vendor.topic, 'submit', vendor, uid=vendor.telegram_user_id, details={
         'revision': vendor.version, 'profile': draft, 'definition': config, 'application_revision': revision,
+        'email_verified': email_verified,
     })
-    notices(item, vendor, admins=True, text=f'A BST application requires review: {draft["vendor_name"]}.')
+    from .bst_review_alerts import prepare_submission
+    prepare_submission(item, vendor)
     db.session.commit()
 
 
@@ -487,22 +511,44 @@ def add_suspension(vendor, reason, ends_at):
     return record.id
 
 
-def decide(vendor, action, version, reason='', uid=None, web_user=None, suspension_hours=None, suspension_id=None):
+def review_message(vendor, action, reason='', requested_fields=()):
+    labels = {key: label for key, label, *_ in applications.review(vendor)['fields']}
+    if requested_fields and (action != 'changes' or not set(requested_fields) <= labels.keys()):
+        raise BSTError('Select fields from this application to request changes.')
+    text = {
+        'approve': 'Your profile update was approved.' if vendor.is_approved else 'Your seller application was approved for this group.',
+        'deny': 'Your profile update was denied.' if vendor.is_approved else 'Your seller application was denied.',
+        'changes': 'Changes are required before your application can be reviewed again.',
+    }[action]
+    if action in {'deny', 'changes'}:
+        text += ' Open your application to revise and resubmit.'
+        if vendor.is_approved:
+            text += ' Your previously approved listing information remains active.'
+    if requested_fields:
+        text += '\nFields to revise: ' + ', '.join(labels[key] for key in dict.fromkeys(requested_fields))
+    return text + (f'\nReason: {reason}' if reason else '')
+
+
+def decide(vendor, action, version, reason='', uid=None, web_user=None, suspension_hours=None, suspension_id=None,
+           *, requested_fields=()):
     reason = str(reason or '').strip()
     if action not in DECISION_PERMISSIONS:
         raise BSTError('Unknown decision.')
     source = require_manager(vendor.topic, uid, web_user, permission=DECISION_PERMISSIONS[action])
-    if action != 'approve' and (not reason or len(reason) > 2000):
+    if len(reason) > 2000 or (action != 'approve' and not reason):
         raise BSTError('Provide an applicant-visible reason (maximum 2000 characters).')
     values = {'reason': reason}
-    if action in {'approve', 'deny', 'changes'} and vendor.status != 'pending':
+    reviewing = action in {'approve', 'deny', 'changes'}
+    if reviewing and vendor.status != 'pending':
         raise BSTError('This application is no longer awaiting review.')
+    applicant_message = review_message(vendor, action, reason, requested_fields) if reviewing else None
     if action == 'approve':
-        config = applications.submitted_definition(vendor)
-        data = applications.validate(vendor.draft, config)
-        if 'email' not in data and vendor.draft.get('email'):
-            data['email'] = validate_answer('email', vendor.draft['email'])
-        verified = bool(data.get('email') and vendor.verified_email == data['email'])
+        review = applications.review(vendor)
+        config = review['config']
+        data = applications.validate(review['values'], config)
+        if 'email' not in data and review['values'].get('email'):
+            data['email'] = validate_answer('email', review['values']['email'])
+        verified = review['email_verified']
         if config['verify_email'] and not verified:
             raise BSTError('The applicant must verify this email before approval.')
         data['email_verified'] = verified
@@ -541,17 +587,15 @@ def decide(vendor, action, version, reason='', uid=None, web_user=None, suspensi
     schedule(vendor)
     item = event(vendor.topic, action, vendor, uid, web_user,
                  {'reason': reason, 'profile': vendor.approved if action == 'approve' else vendor.draft if action in {'deny', 'changes'} else {},
+                  'requested_fields': list(dict.fromkeys(requested_fields)),
                   'revision': vendor.version, 'suspension_id': suspension_id,
                   'suspended_until': vendor.suspended_until.isoformat() if vendor.suspended_until else None},
                  source=source)
-    text = {'approve': 'Your application is approved.', 'deny': 'Your application was denied. You may revise and reapply.',
-            'changes': 'Changes are required before review.', 'revoke': 'Your vendor approval was revoked.',
+    text = applicant_message or {'revoke': 'Your vendor approval was revoked.',
             'restore': 'Your vendor approval was restored.', 'suspend': 'Your seller privileges were suspended.',
             'reinstate': 'One suspension was lifted. A separate suspension is still active.' if vendor.suspension_active
             else 'Your seller suspension was lifted.'}[action]
-    if vendor.is_approved and action in {'deny', 'changes'}:
-        text += ' Your previously approved listing information remains active.'
-    notices(item, vendor, text=text + (f' Reason: {reason}' if reason else ''))
+    notices(item, vendor, text=text + (f' Reason: {reason}' if reason and not reviewing else ''))
     db.session.commit()
 
 
@@ -594,6 +638,8 @@ def eligible(vendor, topic=None):
 
 
 def send_verification(vendor):
+    if vendor.status == 'pending':
+        raise BSTError('Withdraw your application from review before changing it.')
     email = validate_answer('email', (vendor.draft or {}).get('email'))
     state = vendor.verification or {}
     now = datetime.utcnow()
@@ -617,6 +663,8 @@ def send_verification(vendor):
 def verify_email(vendor, code):
     # Lock across code checks to enforce the attempt budget under concurrency.
     vendor = BSTVendor.query.filter_by(id=vendor.id).with_for_update().populate_existing().one()
+    if vendor.status == 'pending':
+        raise BSTError('Withdraw your application from review before changing it.')
     state = dict(vendor.verification or {})
     if not state or state.get('attempts', 0) >= 5 or datetime.fromisoformat(state['expires']) < datetime.utcnow():
         raise BSTError('Verification expired or too many attempts. Request a new code.')
@@ -660,7 +708,25 @@ def _notice_notification_outcome(admin, channel, row, email_body):
     return DeliveryOutcome(code in {'queued', 'accepted', 'delivered'}, code)
 
 
+def _reviewer_delivery_authority(topic, uid, permission, *, instance_admin=False):
+    if topic is None:
+        return DeliveryOutcome(False, 'recipient_not_authorized')
+    if instance_admin:
+        return DeliveryOutcome(True, 'authorized')
+    ok, response = _telegram_api_post('getChatMember', {'chat_id': topic.chat_id, 'user_id': int(uid)})
+    if ok:
+        allowed = member_can_receive(topic, uid, response.get('result'), permission)
+        return DeliveryOutcome(allowed, 'authorized' if allowed else 'recipient_not_authorized')
+    outcome = DeliveryOutcome.from_response(False, response)
+    return DeliveryOutcome(False, 'busy') if outcome.uncertain else outcome
+
+
 def deliver_notices():
+    from . import bst_review_alerts as alerts
+
+    now = datetime.utcnow()
+    alerts.discover_linked_native_reviewers(now)
+    alerts.prepare_due_digests(now)
     now = datetime.utcnow()
     BSTNotice.query.filter(
         BSTNotice.complete.is_(False), BSTNotice.started_at.isnot(None), BSTNotice.next_attempt_at <= now,
@@ -680,9 +746,11 @@ def deliver_notices():
         result = DeliveryOutcome(False, 'provider_rejected')
         sending = False
         try:
-            kind, recipient = row.recipient.split(':', 1)
+            reminder = row.recipient.startswith('reminder:')
+            kind, recipient = row.recipient.removeprefix('reminder:').split(':', 1)
             source_event = db.session.get(BSTEvent, row.event_id)
-            if not source_event or source_event.created_at < now - timedelta(days=1):
+            expiry = timedelta(days=4 if reminder else 1)
+            if not source_event or source_event.created_at < now - expiry:
                 result = DeliveryOutcome(False, 'expired')
             elif kind == 'gtm':
                 admin = db.session.get(User, int(recipient))
@@ -690,21 +758,12 @@ def deliver_notices():
                 if not admin or not admin.is_active or not admin.telegram_user_id or not topic:
                     result = DeliveryOutcome(False, 'recipient_not_authorized')
                 else:
-                    allowed = bool(admin.is_admin)
-                    if not allowed:
-                        ok, response = _telegram_api_post('getChatMember', {
-                            'chat_id': topic.chat_id, 'user_id': int(admin.telegram_user_id),
-                        })
-                        result = DeliveryOutcome.from_response(ok, response)
-                        if ok:
-                            member = response.get('result') or {}
-                            permission = source_event.details.get('notice_permission', 'view_applications')
-                            allowed = member_can_receive(topic, admin.telegram_user_id, member, permission)
-                            if not allowed:
-                                result = DeliveryOutcome(False, 'recipient_not_authorized')
-                        elif result.uncertain:
-                            result = DeliveryOutcome(False, 'busy')
-                    if allowed:
+                    permission = source_event.details.get('notice_permission', 'view_applications')
+                    result = _reviewer_delivery_authority(topic, admin.telegram_user_id, permission,
+                                                         instance_admin=admin.is_admin)
+                    if result.delivered and not alerts.notice_allowed(source_event, topic, admin.telegram_user_id, reminder, now):
+                        result = DeliveryOutcome(False, 'review_alert_superseded')
+                    elif result.delivered:
                         email_body = html.escape(row.body).replace('\n', '<br>')
                         channel = admin.notification_channel or 'email'
                         sending = True
@@ -712,6 +771,7 @@ def deliver_notices():
                             chat_id = telegram_private_destination(admin)
                             result = (DeliveryOutcome.from_response(*_telegram_api_post(
                                 'sendMessage', {'chat_id': chat_id, 'text': row.body}, personal=True,
+                                require_private_interaction=True,
                             )) if chat_id else DeliveryOutcome(False, 'destination_not_started'))
                             if not (result.delivered or result.deferred or result.uncertain):
                                 result = _notice_notification_outcome(admin, 'email', row, email_body)
@@ -720,13 +780,15 @@ def deliver_notices():
             elif kind == 'tga':
                 topic = db.session.get(BSTTopic, source_event.topic_id)
                 permission = source_event.details.get('notice_permission', 'view_applications')
-                if topic and can_manage(recipient, topic.chat_id, permission=permission):
-                    sending = True
-                    result = DeliveryOutcome.from_response(*_telegram_api_post(
-                        'sendMessage', {'chat_id': recipient, 'text': row.body}, personal=True, require_private_interaction=True,
-                    ))
-                else:
-                    result = DeliveryOutcome(False, 'recipient_not_authorized')
+                result = _reviewer_delivery_authority(topic, recipient, permission, instance_admin=bool(linked_admin(recipient)))
+                if result.delivered:
+                    if not alerts.notice_allowed(source_event, topic, recipient, reminder, now):
+                        result = DeliveryOutcome(False, 'review_alert_superseded')
+                    else:
+                        sending = True
+                        result = DeliveryOutcome.from_response(*_telegram_api_post(
+                            'sendMessage', {'chat_id': recipient, 'text': row.body}, personal=True, require_private_interaction=True,
+                        ))
             elif kind == 'tg' and recipient.isascii() and recipient.isdigit() and int(recipient) > 0:
                 sending = True
                 result = DeliveryOutcome.from_response(*_telegram_api_post(

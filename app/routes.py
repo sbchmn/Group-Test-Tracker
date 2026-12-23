@@ -38,6 +38,15 @@ import re
 
 from .branding import brand_text, bot_credit
 from . import db, csrf, limiter, login_manager
+from .abuse_protection import (
+    TurnstileSettings, certificate_granted, grant_certificate_access, public_certificate_protection_enabled,
+    rate_identity, revoke_certificate_grant, save_turnstile_settings, shared_rate_limits_available,
+    turnstile_settings, verify_challenge,
+)
+from .public_certificates import (
+    certificate_limit, certificate_return_path, deliver_original, deliver_watermarked, lookup_watermark_viewers,
+    private_response, public_results_limit,
+)
 import os
 import json
 
@@ -74,6 +83,7 @@ from .service_urls import public_url, public_base_url
 from .password_reset import RESET_BOUND_FIELDS, read_reset_token, reset_link, reset_token_matches
 from .telegram_client import TelegramFailure, TelegramFileReadDeferred, telegram_wire_dict
 from .telegram_dispatcher import HANDLED_UPDATES
+from .telegram_limits import has_private_interaction
 from .telegram_queue import bot_identity, enqueue_update, queue_guard
 from .saas import (
     entitlement_revision,
@@ -173,6 +183,7 @@ def enforce_managed_tenant_contract():
         'main.logout',
         'main.login',
         'main.password_reset',
+        'main.verify_certificate_access',
         'main.request_managed_support',
         'main.emergency_disable_managed_support',
     }
@@ -311,6 +322,12 @@ class PublicResultForm(FlaskForm):
     results_link = StringField('Results Link (optional when a file is uploaded)', validators=[Optional(), Length(max=500), validate_http_link])
     tag_text = StringField('Tags (comma-separated)', validators=[Optional(), Length(max=500)])
     submit = SubmitField('Save Public Result')
+
+
+class EditPublicResultForm(PublicResultForm):
+    publication_change = SelectField('Publication status', choices=[
+        ('', 'Keep current status'), ('published', 'Published'), ('unpublished', 'Unpublished'),
+    ], default='')
 
 
 class ResultAnalysisSettingsForm(FlaskForm):
@@ -556,7 +573,18 @@ class BuiltinCommandConfigForm(FlaskForm):
 
 class PublicResultAccessForm(FlaskForm):
     allow_anonymous = BooleanField('Allow viewing published Public Results without login')
+    certificate_protection = SelectField('Certificate protection', choices=[
+        ('enabled', 'Enabled'), ('disabled', 'Disabled'),
+    ], default='enabled')
     submit = SubmitField('Save Access Settings')
+
+
+class TurnstileSettingsForm(FlaskForm):
+    enabled = BooleanField('Enable Turnstile')
+    site_key = StringField('Site key', validators=[Optional(), Length(max=255)])
+    secret_key = PasswordField('New secret key', validators=[Optional(), Length(max=255)])
+    hostname = StringField('Allowed hostname', validators=[Optional(), Length(max=253)])
+    submit = SubmitField('Save Turnstile settings')
 
 
 class BotStatusTemplateForm(FlaskForm):
@@ -786,11 +814,20 @@ def _validate_payment_option_input(method_type, account_handle, wallet_address, 
     return []
 
 
-def _build_telegram_deep_link(token_value):
-    bot_username = str(_config_values_map().get('telegram_bot_username') or '').strip().lstrip('@')
-    if not bot_username or not token_value:
+def _build_telegram_deep_link(token_value=None, *, config=None):
+    settings = _config_values_map() if config is None else config
+    bot_username = str(settings.get('telegram_bot_username') or '').strip().lstrip('@')
+    if not re.fullmatch(r'[A-Za-z0-9_]+', bot_username):
         return None
-    return f"https://t.me/{bot_username}?start={token_value}"
+    bot_url = f'https://t.me/{bot_username}'
+    return f'{bot_url}?start={token_value}' if token_value else bot_url
+
+
+def _telegram_link_instructions(config):
+    instructions = brand_text('Open your Group Test Manager profile and select Generate Telegram Link.')
+    if profile_url := public_url('main.profile', config=config, anchor='telegram-link'):
+        return f'{instructions}\n\n{profile_url}'
+    return instructions
 
 
 def _resolve_telegram_webhook_url(config_map):
@@ -858,6 +895,8 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
         return False
     document, attachment, link = _telegram_coa_source(message)
     if not attachment and not link:
+        from .telegram_coa_editor import entry_keyboard
+
         sender_id = message.get('from', {}).get('id')
         workflow = {
             'kind': 'coa_prompt', 'user': str(sender_id),
@@ -869,7 +908,7 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
             chat_id, 'Reply to this message with a PDF/image or a public HTTP/HTTPS COA link. '
             'You can also attach it to /submitcoa. This prompt expires in 24 hours.',
             message_thread_id=thread_id, reply_to_message_id=message.get('message_id'),
-            reply_markup={'force_reply': True, 'selective': True},
+            reply_markup=entry_keyboard(),
             continuation=workflow,
         )
         if prompt_id and message.get('from', {}).get('id'):
@@ -881,8 +920,10 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
             ))
             db.session.commit()
         return True
+    from .telegram_result_review import PENDING_COA_TITLE
+
     result = PublicResult(
-        title='Pending COA review',
+        title=PENDING_COA_TITLE,
         results_link=link,
         item_results=[],
         created_by=user.id,
@@ -1489,6 +1530,7 @@ def index():
 
 
 @main_bp.route('/register', methods=['GET', 'POST'])
+@limiter.limit('5 per hour', methods=['POST'], key_func=rate_identity)
 def register():
     if current_user.is_authenticated:
         return redirect(url_for('main.dashboard'))
@@ -1498,7 +1540,7 @@ def register():
         (name, label) for name, label in form.notification_channel.choices
         if name == 'email' or channel_link_available(name, _config_values_map())
     ]
-    if form.validate_on_submit():
+    if form.is_submitted() and verify_challenge('signup') and form.validate():
         if is_reserved_identity(form.username.data, form.email.data):
             flash('That username or email is reserved.', 'warning')
             return render_template('register.html', form=form)
@@ -1548,16 +1590,17 @@ def register():
 
 
 @main_bp.route('/login', methods=['GET', 'POST'])
-@limiter.limit('10 per minute', methods=['POST'])
+@limiter.limit('10 per minute', methods=['POST'], key_func=rate_identity)
 def login():
     if current_user.is_authenticated:
         return redirect(url_for('main.dashboard'))
     form = LoginForm()
-    if form.validate_on_submit():
+    if form.is_submitted() and verify_challenge('login') and form.validate():
         user = User.query.filter_by(username=form.username.data).first()
         if user and user.check_password(form.password.data) and user.is_active and (
             not user.is_reserved_support_account or user.support_access_active
         ):
+            revoke_certificate_grant()
             login_user(user, remember=form.remember.data)
             flash(f'Welcome back, {user.username}!', 'success')
             pending = resolve_setup(user)
@@ -1573,6 +1616,7 @@ def login():
 @main_bp.route('/logout')
 @login_required
 def logout():
+    revoke_certificate_grant()
     logout_user()
     flash('Logged out successfully.', 'info')
     return redirect(url_for('main.index'))
@@ -1602,13 +1646,13 @@ def _require_link_channel(channel):
 
 
 @main_bp.route('/password-reset', methods=['GET', 'POST'])
-@limiter.limit('3 per hour', methods=['POST'])
+@limiter.limit('3 per hour', methods=['POST'], key_func=rate_identity)
 def password_reset():
     if current_user.is_authenticated:
         return redirect(url_for('main.dashboard'))
     form = PasswordResetForm()
     _apply_available_channels(form)
-    if form.validate_on_submit():
+    if form.is_submitted() and verify_challenge('password_reset') and form.validate():
         user = User.query.filter_by(username=form.username.data).first()
         if user and not user.is_reserved_support_account and user.is_active:
             selected_channel = form.notification_channel.data or user.notification_channel or 'email'
@@ -1786,6 +1830,7 @@ def profile():
         if changing_password:
             # The epoch rotation already killed other sessions; end this one cleanly
             # rather than depending on the stale cookie being rejected downstream.
+            revoke_certificate_grant()
             logout_user()
             flash('Profile updated. Please sign in again.', 'success')
             return redirect(url_for('main.login'))
@@ -1799,9 +1844,18 @@ def profile():
     discord_enabled = channel_link_available('discord', link_configs)
     root_enabled = channel_link_available('root', link_configs)
 
-    telegram_active_token = active_link_token('telegram', current_user) if telegram_enabled else None
+    telegram_linked = bool(current_user.telegram_user_id)
+    telegram_bot_url = _build_telegram_deep_link(config=link_configs) if telegram_enabled else None
+    telegram_started = False
+    if telegram_enabled and telegram_linked and (chat_id := telegram_private_destination(current_user)):
+        try:
+            telegram_started = has_private_interaction(str(link_configs['telegram_bot_token']).strip(), chat_id)
+        except TelegramFailure:
+            telegram_started = None
+
+    telegram_active_token = active_link_token('telegram', current_user) if telegram_enabled and not telegram_linked else None
     telegram_link_token = telegram_active_token.token if telegram_active_token else None
-    telegram_link_url = _build_telegram_deep_link(telegram_link_token) if telegram_link_token else None
+    telegram_link_url = _build_telegram_deep_link(telegram_link_token, config=link_configs) if telegram_link_token else None
     telegram_start_command = f"/start {telegram_link_token}" if telegram_link_token else None
 
     discord_active_token = active_link_token('discord', current_user) if discord_enabled else None
@@ -1819,7 +1873,9 @@ def profile():
         telegram_link_url=telegram_link_url,
         telegram_link_token=telegram_link_token,
         telegram_start_command=telegram_start_command,
-        telegram_chat_id=current_user.telegram_chat_id,
+        telegram_linked=telegram_linked,
+        telegram_bot_url=telegram_bot_url,
+        telegram_started=telegram_started,
         discord_enabled=discord_enabled,
         discord_link_token=discord_link_token,
         discord_start_command=discord_start_command,
@@ -2408,7 +2464,7 @@ def _telegram_help_message():
         "/testing - get signup/login links for group testing\n"
         "/status <test_id> - view your request/approval status\n"
         "/join <test_id> - submit a join request for recruiting tests\n"
-        "/submitcoa <public link> - submit a COA for administrator review (or attach a PDF/image)\n"
+        "/submitcoa - submit a COA or update a Public Result (attach a PDF/image or include a public link for quick submission)\n"
         "/help - show this help message")
     ) + _telegram_help_custom_commands_block()
     credit = bot_credit(format='html')
@@ -2954,7 +3010,12 @@ def _handle_telegram_update(dispatched, config_map):
                     callback_chat_id,
                     callback_message.get('message_thread_id'),
                     callback_data,
+                    message_id=callback_message_id,
                 )
+            elif callback_data.startswith('ce:') and callback_message_id and callback_chat_id:
+                from .telegram_coa_editor import handle_callback
+
+                handled, callback_notice = handle_callback(callback_user, callback_query)
             elif callback_data.startswith('pr:') and callback_message_id and callback_chat_id:
                 from .telegram_interactions import find_interaction, close_public_results
                 interaction = find_interaction(
@@ -3030,6 +3091,13 @@ def _handle_telegram_update(dispatched, config_map):
     telegram_user_id = str(telegram_user_id_raw).strip() if telegram_user_id_raw is not None else ''
     text = (message.get('text') or '').strip()
     command, command_args, addressed_elsewhere = dispatched.command, dispatched.args, dispatched.addressed_elsewhere
+    potential_user = _telegram_linked_user(telegram_user_id, chat_id if chat_type == 'private' else None)
+    if not command and not from_user.get('is_bot') and not message.get('sender_chat'):
+        from .telegram_coa_editor import handle_input
+
+        if handle_input(potential_user, message):
+            db.session.commit()
+            return jsonify({'ok': True})
     from .bst_bot import handle_message as handle_bst_message
     from .bst_moderation import moderate
     if not from_user.get('is_bot') and not addressed_elsewhere and handle_bst_message(message, command, command_args):
@@ -3047,7 +3115,6 @@ def _handle_telegram_update(dispatched, config_map):
         db.session.commit()
         return jsonify({'ok': True})
     normalized_command_text = f'{command} {command_args}'.strip() if command else text
-    potential_user = _telegram_linked_user(telegram_user_id, chat_id if chat_type == 'private' else None)
     if command == '/submitcoa' and _builtin_submitcoa_scope_allowed(chat_id, chat_type, message_thread_id):
         if potential_user is None:
             send_telegram_chat_message(chat_id, 'Your Telegram account must be linked before submitting a COA.', message_thread_id=message_thread_id)
@@ -3090,7 +3157,7 @@ def _handle_telegram_update(dispatched, config_map):
                 prompt.next_attempt_at = None
         db.session.commit()
         return jsonify({'ok': True})
-    if not command and _telegram_coa_watch_allowed(chat_id, chat_type, message_thread_id):
+    if not command and not message.get('ephemeral_message_id') and _telegram_coa_watch_allowed(chat_id, chat_type, message_thread_id):
         document, attachment, link = _telegram_coa_source(message)
         supported_document = (not document or str(document.get('mime_type') or '').startswith('image/')
                               or document.get('mime_type') == 'application/pdf'
@@ -3164,56 +3231,49 @@ def _handle_telegram_update(dispatched, config_map):
         db.session.commit()
         return jsonify({'ok': True})
 
-    if command_head == '/start':
-        token_value = command_args
-        if not token_value:
-            if incoming_username:
-                matched_users = User.query.filter(User.tg_username.ilike(incoming_username)).all()
-                if len(matched_users) == 1:
-                    send_telegram_chat_message(chat_id, 'We found a possible profile match by username. For security, generate a link token from your profile and use /start <token> to confirm.')
-                    db.session.commit()
-                    return jsonify({'ok': True})
-            send_telegram_chat_message(chat_id, brand_text('Welcome. To link this Telegram chat, open your profile in Group Test Manager and generate a link token.'))
-            db.session.commit()
-            return jsonify({'ok': True})
+    starting = command_head == '/start'
+    private_sender = chat_type == 'private' and bool(telegram_user_id) and chat_id == telegram_user_id
+    linked_user = User.query.filter_by(telegram_user_id=telegram_user_id).first() if telegram_user_id else None
 
-        linked_account, claim_reason = claim_link_token(
+    if starting and command_args:
+        _, claim_reason = claim_link_token(
             'telegram',
-            token_value,
+            command_args,
             external_id=telegram_user_id,
             chat_id=chat_id,
             username=incoming_username,
         )
-        if claim_reason != 'ok':
+        if claim_reason == 'ok':
+            try:
+                db.session.commit()
+            except IntegrityError:
+                db.session.rollback()
+                send_telegram_chat_message(chat_id, 'That account identity is already in use. Contact an administrator for linking support.')
+                return jsonify({'ok': True})
+            send_telegram_chat_message(chat_id, 'Your Telegram account is now linked. Use /help to see available commands.')
+            return jsonify({'ok': True})
+
+        if claim_reason != 'invalid' or not (private_sender and linked_user):
             refusal_messages = {
                 'inactive-user': 'This account is deactivated. Contact an administrator for account support.',
                 'external-owned': 'This Telegram account is already linked to a different user. Contact an admin for relink support.',
                 'user-owned': 'This account is already linked to a different Telegram user. Contact an admin for relink support.',
                 'username-owned': 'That Telegram username is already recorded on another account. Contact an administrator to resolve it before linking.',
             }
-            send_telegram_chat_message(
-                chat_id,
-                refusal_messages.get(claim_reason, 'This link token is invalid or expired. Please generate a new link token from your profile.'),
-            )
+            reply = refusal_messages.get(claim_reason)
+            if reply is None:
+                reply = f'This link token is invalid or expired. {_telegram_link_instructions(config_map)}'
+            send_telegram_chat_message(chat_id, reply)
             db.session.commit()
             return jsonify({'ok': True})
 
-        try:
-            db.session.commit()
-        except IntegrityError:
-            db.session.rollback()
-            send_telegram_chat_message(chat_id, 'That account identity is already in use. Contact an administrator for linking support.')
-            return jsonify({'ok': True})
-        send_telegram_chat_message(chat_id, 'Your Telegram account is now linked. Use /help to see available commands.')
+    if starting and not private_sender:
         return jsonify({'ok': True})
 
-    linked_user = None
-    if telegram_user_id:
-        linked_user = User.query.filter_by(telegram_user_id=telegram_user_id).first()
-    if linked_user is None:
+    if linked_user is None and not starting:
         linked_user = User.query.filter_by(telegram_chat_id=chat_id).first()
     if linked_user is None:
-        send_telegram_chat_message(chat_id, brand_text('Your Telegram chat is not linked yet. Open Group Test Manager profile and generate a bot link token first.'))
+        send_telegram_chat_message(chat_id, f'Your Telegram account is not linked yet. {_telegram_link_instructions(config_map)}')
         db.session.commit()
         return jsonify({'ok': True})
 
@@ -3234,6 +3294,15 @@ def _handle_telegram_update(dispatched, config_map):
     if chat_id != (linked_user.telegram_chat_id or '').strip():
         linked_user.telegram_chat_id = chat_id
     db.session.commit()
+
+    if starting:
+        reply = 'Your Telegram account is fully linked.'
+        if linked_user.notification_channel == 'telegram':
+            reply += ' Your Telegram notifications are restored.'
+        else:
+            reply += ' To receive notifications here, select Telegram as your notification channel in your profile.'
+        send_telegram_chat_message(chat_id, reply)
+        return jsonify({'ok': True})
 
     if lower == '/help':
         _send_telegram_help(chat_id)
@@ -3327,17 +3396,14 @@ def _handle_telegram_update(dispatched, config_map):
 @main_bp.route('/result-image/group-test/<int:test_id>')
 @login_required
 def serve_group_test_result_image(test_id):
-    test = GroupTest.query.get_or_404(test_id)
-    if not test.results_image_key:
-        abort(404)
-    if not _can_user_view_group_test_result_image(test, current_user):
-        abort(403)
-
-    try:
-        secure_url = generate_result_image_presigned_url(test.results_image_key)
-    except (StorageConfigurationError, StorageUploadError):
-        abort(503)
-    return redirect(secure_url)
+    with certificate_limit:
+        test = GroupTest.query.get_or_404(test_id)
+        if not test.results_image_key:
+            abort(404)
+        if not _can_user_view_group_test_result_image(test, current_user):
+            abort(403)
+        return deliver_watermarked(test, test.results_image_key, 'certificate',
+                                   download=request.args.get('download') == '1')
 
 
 def _public_results_allow_anonymous():
@@ -3351,25 +3417,66 @@ def _public_result_login_redirect():
 
 
 def _check_public_result_publication(result):
-    if result.publication_status != 'published' and not (current_user.is_authenticated and current_user.is_admin):
+    if result.publication_status == 'published':
+        return
+    if result.is_telegram_draft:
+        if not (current_user.is_authenticated and current_user.is_active
+                and (current_user.id == result.created_by or (current_user.is_admin and result.publication_status == 'coa_review'))):
+            abort(404)
+    elif not (current_user.is_authenticated and current_user.is_admin):
         abort(404)
+
+
+def _certificate_verification_redirect():
+    if certificate_granted():
+        return None
+    return private_response(redirect(url_for('main.verify_certificate_access', next=request.full_path)))
+
+
+@main_bp.route('/public-results/verify', methods=['GET', 'POST'])
+@limiter.limit('12 per minute', key_func=rate_identity)
+def verify_certificate_access():
+    destination = certificate_return_path(request.args.get('next'))
+    if destination is None:
+        abort(400)
+    login_redirect = _public_result_login_redirect()
+    if login_redirect is not None:
+        return private_response(login_redirect)
+    if request.method == 'POST' and not certificate_granted() and verify_challenge('certificate'):
+        grant_certificate_access()
+    if certificate_granted():
+        return private_response(redirect(destination, code=303))
+    return private_response(render_template('verify_certificate_access.html'))
+
+
+def _redirect_to_stored_certificate(storage_key, filename=None):
+    try:
+        url = (generate_result_image_presigned_url(storage_key, download_name=filename)
+               if filename else generate_result_image_presigned_url(storage_key))
+        return redirect(url)
+    except (StorageConfigurationError, StorageUploadError):
+        abort(503)
 
 
 @main_bp.route('/result-image/public/<int:result_id>')
 def serve_public_result_image(result_id):
-    login_redirect = _public_result_login_redirect()
-    if login_redirect is not None:
-        return login_redirect
-    result = PublicResult.query.get_or_404(result_id)
-    _check_public_result_publication(result)
-    if not result.results_image_key:
-        abort(404)
-
-    try:
-        secure_url = generate_result_image_presigned_url(result.results_image_key)
-    except (StorageConfigurationError, StorageUploadError):
-        abort(503)
-    return redirect(secure_url)
+    with certificate_limit:
+        login_redirect = _public_result_login_redirect()
+        if login_redirect is not None:
+            return private_response(login_redirect)
+        result = PublicResult.query.get_or_404(result_id)
+        _check_public_result_publication(result)
+        if not result.results_image_key:
+            abort(404)
+        if not public_certificate_protection_enabled():
+            filename = 'certificate' + PurePosixPath(result.results_image_key).suffix
+            return _redirect_to_stored_certificate(result.results_image_key,
+                                                   filename if request.args.get('download') == '1' else None)
+        challenge = _certificate_verification_redirect()
+        if challenge is not None:
+            return challenge
+        return deliver_watermarked(result, result.results_image_key, 'certificate',
+                                   download=request.args.get('download') == '1')
 
 
 @main_bp.route('/result-attachments/<int:attachment_id>')
@@ -3377,38 +3484,87 @@ def serve_result_attachment(attachment_id):
     login_redirect = _public_result_login_redirect()
     if login_redirect is not None:
         return login_redirect
-    attachment = ResultAttachment.query.filter_by(id=attachment_id, removed_at=None).first_or_404()
+    attachment = ResultAttachment.query.filter_by(id=attachment_id, removed_at=None).first()
+    if attachment is None:
+        with certificate_limit:
+            abort(404)
     target = attachment.target
-    if isinstance(target, GroupTest):
-        if not current_user.is_authenticated:
-            return login_manager.unauthorized()
+    filename = attachment.original_filename or f'certificate{PurePosixPath(attachment.storage_key).suffix}'
+    download = request.args.get('download') == '1'
+    if isinstance(target, PublicResult):
+        with certificate_limit:
+            _check_public_result_publication(target)
+            if not public_certificate_protection_enabled():
+                return _redirect_to_stored_certificate(attachment.storage_key, filename if download else None)
+            challenge = _certificate_verification_redirect()
+            if challenge is not None:
+                return challenge
+            return deliver_watermarked(target, attachment.storage_key, filename, download=download,
+                                       attachment_id=attachment.id)
+    if not current_user.is_authenticated:
+        return login_manager.unauthorized()
+    with certificate_limit:
         if not _can_user_view_group_test_results(target, current_user):
             abort(403)
+        return deliver_watermarked(target, attachment.storage_key, filename, download=download,
+                                   attachment_id=attachment.id)
+
+
+def _original_certificate_source(target, attachment_id):
+    owner = {'group_test_id' if isinstance(target, GroupTest) else 'public_result_id': target.id}
+    attachments = ResultAttachment.query.filter_by(**owner, removed_at=None)
+    if attachment_id is not None:
+        attachment = attachments.filter_by(id=attachment_id).first_or_404()
+        storage_key = attachment.storage_key
     else:
-        _check_public_result_publication(target)
-    try:
-        if request.args.get('download') == '1':
-            filename = attachment.original_filename or f'certificate{PurePosixPath(attachment.storage_key).suffix}'
-            return redirect(generate_result_image_presigned_url(attachment.storage_key, download_name=filename))
-        return redirect(generate_result_image_presigned_url(attachment.storage_key))
-    except (StorageConfigurationError, StorageUploadError):
-        abort(503)
+        storage_key = target.results_image_key
+        if not storage_key:
+            abort(404)
+        attachment = attachments.filter_by(storage_key=storage_key).first()
+    filename = (attachment.original_filename if attachment else None) or f'certificate{PurePosixPath(storage_key).suffix}'
+    return storage_key, filename, attachment.id if attachment else None
+
+
+@main_bp.route('/admin/public-results/<int:result_id>/certificate-original')
+@main_bp.route('/admin/public-results/<int:result_id>/certificate-original/<int:attachment_id>')
+def download_public_certificate_original(result_id, attachment_id=None):
+    with certificate_limit:
+        if not current_user.is_authenticated or not current_user.is_active or not current_user.is_admin:
+            abort(403)
+        result = PublicResult.query.filter(PublicResult.outside_telegram_editor()).filter_by(id=result_id).first_or_404()
+        source = _original_certificate_source(result, attachment_id)
+        challenge = _certificate_verification_redirect()
+        if challenge is not None:
+            return challenge
+        return deliver_original(result, *source)
+
+
+@main_bp.route('/admin/group-tests/<int:test_id>/certificate-original')
+@main_bp.route('/admin/group-tests/<int:test_id>/certificate-original/<int:attachment_id>')
+def download_group_test_certificate_original(test_id, attachment_id=None):
+    with certificate_limit:
+        if not current_user.is_authenticated or not current_user.is_active or not current_user.is_admin:
+            abort(403)
+        test = GroupTest.query.get_or_404(test_id)
+        return deliver_original(test, *_original_certificate_source(test, attachment_id))
 
 
 @main_bp.route('/public-results/<int:result_id>')
+@public_results_limit
 def public_result_detail(result_id):
     login_redirect = _public_result_login_redirect()
     if login_redirect is not None:
         return login_redirect
     result = PublicResult.query.get_or_404(result_id)
     _check_public_result_publication(result)
-    return render_template(
+    return private_response(render_template(
         'result_detail.html',
         result=result,
+        public_certificate=True,
         **certificate_report_context(result),
         result_file_kind=_result_file_kind(result.results_image_key),
         result_file_url=url_for('main.serve_public_result_image', result_id=result.id) if result.results_image_key else None,
-    )
+    ))
 
 
 @main_bp.route('/test/<int:test_id>/results')
@@ -3421,11 +3577,14 @@ def group_test_result_detail(test_id):
         abort(404)
     return render_template(
         'result_detail.html',
+        public_certificate=False,
         result={
+            'id': test.id,
             'title': test.title,
             'summary': test.description,
             'item_results': [item for item in (test.lab_test_details or []) if item.get('result')],
             'results_link': test.results_link,
+            'results_image_key': test.results_image_key,
         },
         result_file_kind=_result_file_kind(test.results_image_key),
         **certificate_report_context(test),
@@ -3525,6 +3684,7 @@ def _listed_certificates(target):
 
 @main_bp.route('/my-results')
 @login_required
+@public_results_limit
 def my_results():
     group_by = request.args.get('group_by', 'none')
     sort_by = request.args.get('sort_by', 'posted_at')
@@ -4068,7 +4228,7 @@ def _analysis_target(target_type, target_id):
     if target_type == 'group-test':
         return GroupTest.query.get_or_404(target_id)
     if target_type == 'public-result':
-        return PublicResult.query.get_or_404(target_id)
+        return PublicResult.query.filter(PublicResult.outside_telegram_editor()).filter_by(id=target_id).first_or_404()
     abort(404)
 
 
@@ -4082,6 +4242,7 @@ def update_result_attachments(target_type, target_id):
     ).with_for_update().execution_options(populate_existing=True)).scalar_one()
     endpoint = 'main.edit_test' if isinstance(target, GroupTest) else 'main.edit_public_result'
     id_arg = 'test_id' if isinstance(target, GroupTest) else 'result_id'
+    previous_primary = target.results_image_key
     action = request.form.get('action')
     uploaded = []
     try:
@@ -4105,6 +4266,10 @@ def update_result_attachments(target_type, target_id):
                 attachment.position = position - 1
         else:
             abort(400)
+        if isinstance(target, PublicResult) and target.results_image_key != previous_primary:
+            from .telegram_result_review import sync_web_review_edits
+
+            sync_web_review_edits(target, certificate_changed=True)
         db.session.commit()
     except (ValueError, StorageConfigurationError, StorageUploadError) as exc:
         db.session.rollback()
@@ -4153,7 +4318,7 @@ def queue_result_analysis(target_type, target_id, source_kind):
 @login_required
 @admin_required
 def review_result_analysis(run_id):
-    run = ResultAnalysisRun.query.get_or_404(run_id)
+    run = _web_result_analysis_run(run_id)
     return render_template('admin/result_analysis_review.html', run=run, target=run.target)
 
 
@@ -4161,7 +4326,7 @@ def review_result_analysis(run_id):
 @login_required
 @admin_required
 def acknowledge_result_analysis_failure(run_id):
-    run = ResultAnalysisRun.query.get_or_404(run_id)
+    run = _web_result_analysis_run(run_id)
     if run.status != 'failed':
         flash('Only failed result-analysis runs can be acknowledged.', 'warning')
     elif run.reviewed_at is not None:
@@ -4178,7 +4343,7 @@ def acknowledge_result_analysis_failure(run_id):
 @login_required
 @admin_required
 def apply_result_analysis(run_id):
-    run = ResultAnalysisRun.query.get_or_404(run_id)
+    run = _web_result_analysis_run(run_id)
     decisions = {}
     for finding in run.findings:
         decisions[finding.id] = {
@@ -4200,6 +4365,13 @@ def apply_result_analysis(run_id):
     if run.group_test_id:
         return redirect(url_for('main.edit_test', test_id=run.group_test_id))
     return redirect(url_for('main.edit_public_result', result_id=run.public_result_id))
+
+
+def _web_result_analysis_run(run_id):
+    run = ResultAnalysisRun.query.get_or_404(run_id)
+    if run.public_result and run.public_result.is_telegram_draft:
+        abort(404)
+    return run
 
 
 @main_bp.route('/admin/manage-participants/<int:test_id>')
@@ -4334,12 +4506,13 @@ def action_queue():
     item_type = request.args.get('type', 'all')
     if item_type not in {'all', 'join', 'payment', 'analysis', 'bst'}:
         item_type = 'all'
-    pagination, queue_items = build_queue(status_filter, search, page, item_type)
+    bst_group = request.args.get('bst_group', type=int) if item_type == 'bst' else None
+    pagination, queue_items = build_queue(status_filter, search, page, item_type, bst_group)
     return render_template(
         'admin/action_queue.html', queue_items=queue_items,
         pending_parts=[item.target for item in queue_items if item.kind in {'join', 'payment'}],
         pending_parts_pagination=pagination, pagination=pagination,
-        status_filter=status_filter, search=search, page=page, analysis_page=1, item_type=item_type,
+        status_filter=status_filter, search=search, page=page, analysis_page=1, item_type=item_type, bst_group=bst_group,
     )
 
 
@@ -4811,6 +4984,39 @@ def admin_settings():
     )
 
 
+@main_bp.route('/admin/settings/turnstile', methods=['GET', 'POST'])
+@login_required
+@admin_required
+def turnstile_config():
+    current = turnstile_settings()
+    shared_limits = shared_rate_limits_available()
+    form = TurnstileSettingsForm(enabled=current.enabled, site_key=current.site_key, hostname=current.hostname)
+    if form.validate_on_submit():
+        site_key = (form.site_key.data or '').strip()
+        secret_key = (form.secret_key.data or '').strip() or current.secret_key
+        hostname = (form.hostname.data or '').strip().lower()
+        if hostname and any(not re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', label)
+                            for label in hostname.split('.')):
+            form.hostname.errors.append('Enter a hostname such as gtt.example.com.')
+        if form.enabled.data:
+            for field, value in ((form.site_key, site_key), (form.secret_key, secret_key), (form.hostname, hostname)):
+                if not value:
+                    field.errors.append('Required to enable Turnstile.')
+            if not shared_limits:
+                form.enabled.errors.append('Configure shared rate limiting before enabling Turnstile.')
+            if not current_app.testing and not request.is_secure:
+                form.enabled.errors.append('Open this page over HTTPS before enabling Turnstile.')
+        if not form.errors:
+            save_turnstile_settings(TurnstileSettings(form.enabled.data, site_key, secret_key, hostname))
+            db.session.commit()
+            flash('Turnstile settings saved.', 'success')
+            return redirect(url_for('main.turnstile_config'))
+    return private_response(render_template(
+        'admin/turnstile_config.html', form=form, has_secret=bool(current.secret_key),
+        shared_limits=shared_limits, forced_disabled=current_app.config['TURNSTILE_FORCE_DISABLED'],
+    ))
+
+
 def _save_notification_config_values(values):
     for key, value in values.items():
         config = NotificationConfig.query.filter_by(key=key).first() or NotificationConfig(key=key)
@@ -4975,7 +5181,7 @@ def _telegram_command_menu_entries(include_groups=False):
         'status': 'View your status for a test',
         'join': 'Request to join a recruiting test',
         'publicresults': 'Browse published public results',
-        'submitcoa': 'Submit a COA for administrator review',
+        'submitcoa': 'Submit a COA or update a Public Result',
         'bst': 'Apply to sell or view your BST applications',
         'bstadmin': 'Manage BST topics and vendors (admins)',
     }
@@ -6300,12 +6506,23 @@ def storage_config():
     )
 
 
-@main_bp.route('/admin/users')
+@main_bp.route('/admin/users', methods=['GET', 'POST'])
 @login_required
 @admin_required
 def manage_users():
     """Admin page to view all users."""
     users = User.query.order_by(User.created_at.desc()).all()
+    watermark_input = request.form.get('watermark', '').strip()
+    watermark_matches = None
+    watermark_error = None
+    if request.method == 'POST':
+        if len(watermark_input) > 200:
+            watermark_error = 'Enter a viewer code or watermark up to 200 characters.'
+        else:
+            try:
+                watermark_matches = lookup_watermark_viewers(watermark_input, users)
+            except ValueError as exc:
+                watermark_error = str(exc)
     support_user = User.query.filter_by(system_account_key='control_plane_support').first()
     support_status = None
     if support_user is not None:
@@ -6315,7 +6532,10 @@ def manage_users():
             support_status = 'expired'
         else:
             support_status = 'disabled'
-    return render_template('admin/manage_users.html', users=users, support_user=support_user, support_status=support_status)
+    return private_response(render_template(
+        'admin/manage_users.html', users=users, support_user=support_user, support_status=support_status,
+        watermark_input=watermark_input[:200], watermark_matches=watermark_matches, watermark_error=watermark_error,
+    ))
 
 
 @main_bp.route('/admin/users/merge', methods=['GET', 'POST'])
@@ -6585,7 +6805,7 @@ def manage_public_results():
         result_link = (form.results_link.data or '').strip()
         if not result_link and not (upload_file and upload_file.filename):
             flash('Provide a results link or upload an image/PDF.', 'danger')
-            public_results = PublicResult.query.order_by(PublicResult.posted_at.desc()).all()
+            public_results = PublicResult.query.filter(PublicResult.outside_telegram_editor()).order_by(PublicResult.posted_at.desc()).all()
             return render_template(
                 'admin/public_results.html',
                 form=form,
@@ -6598,7 +6818,7 @@ def manage_public_results():
                 uploaded_image_key = upload_result_image(upload_file, 'public-results')
             except (StorageConfigurationError, StorageUploadError) as exc:
                 flash(str(exc), 'danger')
-                public_results = PublicResult.query.order_by(PublicResult.posted_at.desc()).all()
+                public_results = PublicResult.query.filter(PublicResult.outside_telegram_editor()).order_by(PublicResult.posted_at.desc()).all()
                 return render_template(
                     'admin/public_results.html',
                     form=form,
@@ -6626,7 +6846,7 @@ def manage_public_results():
         flash('Public result created.', 'success')
         return redirect(url_for('main.manage_public_results'))
 
-    public_results = PublicResult.query.order_by(PublicResult.posted_at.desc()).all()
+    public_results = PublicResult.query.filter(PublicResult.outside_telegram_editor()).order_by(PublicResult.posted_at.desc()).all()
     return render_template(
         'admin/public_results.html',
         form=form,
@@ -6643,11 +6863,14 @@ def public_result_access_settings():
     form = PublicResultAccessForm()
     if form.validate_on_submit():
         _save_config_value('public_results_allow_anonymous', 'true' if form.allow_anonymous.data else 'false')
+        if 'certificate_protection' in request.form:
+            _save_config_value('public_results_certificate_protection', form.certificate_protection.data)
         db.session.commit()
         flash('Public Results access settings saved.', 'success')
         return redirect(url_for('main.public_result_access_settings'))
     if not form.is_submitted():
         form.allow_anonymous.data = _public_results_allow_anonymous()
+        form.certificate_protection.data = 'enabled' if public_certificate_protection_enabled() else 'disabled'
     return render_template('admin/public_result_access.html', form=form)
 
 
@@ -6655,13 +6878,26 @@ def public_result_access_settings():
 @login_required
 @admin_required
 def edit_public_result(result_id):
-    result = PublicResult.query.get_or_404(result_id)
-    form = PublicResultForm(obj=result)
+    from .telegram_result_review import PENDING_COA_TITLE, sync_web_review_edits
+
+    result_query = PublicResult.query.filter(PublicResult.outside_telegram_editor()).filter_by(id=result_id)
+    if request.method == 'POST':
+        result_query = result_query.with_for_update()
+    result = result_query.first_or_404()
+    form = EditPublicResultForm(obj=result)
     form.submit.label.text = 'Save Changes'
     if 'tag_text' not in request.form:
         form.tag_text.data = result.tag_names()
 
-    if form.validate_on_submit():
+    valid = form.validate_on_submit()
+    if valid and form.publication_change.data == 'published' and form.title.data.strip() == PENDING_COA_TITLE:
+        form.title.errors.append('Set the result title before publishing.')
+        valid = False
+    if valid:
+        previous_title = result.title
+        previous_link = result.results_link
+        previous_primary = result.results_image_key
+        previous_tag_ids = {tag.id for tag in result.tags}
         result.item_results = parse_item_results(
             request.form.getlist('result_item_name'),
             request.form.getlist('result_item_value'),
@@ -6679,7 +6915,7 @@ def edit_public_result(result_id):
                 new_key = upload_result_image(upload_file, 'public-results')
             except (StorageConfigurationError, StorageUploadError) as exc:
                 flash(str(exc), 'danger')
-                public_results = PublicResult.query.order_by(PublicResult.posted_at.desc()).all()
+                public_results = PublicResult.query.filter(PublicResult.outside_telegram_editor()).order_by(PublicResult.posted_at.desc()).all()
                 return render_template(
                     'admin/public_results.html',
                     form=form,
@@ -6698,13 +6934,22 @@ def edit_public_result(result_id):
             remove_primary_attachment(result)
 
         apply_tags_to_record(result, form.tag_text.data)
+        sync_web_review_edits(
+            result,
+            title_changed=result.title != previous_title,
+            link_changed=result.results_link != previous_link,
+            certificate_changed=result.results_image_key != previous_primary,
+            tags_changed={tag.id for tag in result.tags} != previous_tag_ids,
+        )
+        if form.publication_change.data:
+            result.publication_status = form.publication_change.data
         db.session.commit()
         if has_new_upload and result.results_image_key:
             _queue_uploaded_result_analysis(result, current_user.id)
         flash('Public result updated.', 'success')
         return redirect(url_for('main.manage_public_results'))
 
-    public_results = PublicResult.query.order_by(PublicResult.posted_at.desc()).all()
+    public_results = PublicResult.query.filter(PublicResult.outside_telegram_editor()).order_by(PublicResult.posted_at.desc()).all()
     return render_template(
         'admin/public_results.html',
         form=form,
@@ -6721,7 +6966,7 @@ def edit_public_result(result_id):
 @login_required
 @admin_required
 def delete_public_result(result_id):
-    result = PublicResult.query.get_or_404(result_id)
+    result = PublicResult.query.filter(PublicResult.outside_telegram_editor()).filter_by(id=result_id).first_or_404()
     title = result.title
     queue_target_file_deletions(result)
     db.session.delete(result)

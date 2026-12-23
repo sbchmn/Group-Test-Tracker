@@ -187,6 +187,7 @@ class DashboardHiddenGroupTest(db.Model):
 
 class PublicResult(db.Model):
     __tablename__ = 'public_results'
+    TELEGRAM_DRAFT = 'telegram_draft'
 
     id = db.Column(db.Integer, primary_key=True)
     title = db.Column(db.String(200), nullable=False)
@@ -205,6 +206,16 @@ class PublicResult(db.Model):
     submission_message_id = db.Column(db.String(80), nullable=True)
     review_message_id = db.Column(db.String(80), nullable=True)
     review_state_json = db.Column(db.JSON, nullable=True)
+
+    @classmethod
+    def outside_telegram_editor(cls):
+        return db.or_(cls.submission_platform.is_(None), cls.submission_platform != cls.TELEGRAM_DRAFT,
+                      cls.publication_status.in_(('published', 'unpublished')))
+
+    @property
+    def is_telegram_draft(self):
+        return (self.submission_platform == self.TELEGRAM_DRAFT
+                and self.publication_status not in {'published', 'unpublished'})
 
     tags = db.relationship(
         'Tag',
@@ -262,6 +273,42 @@ class ResultFileDeletion(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     storage_key = db.Column(db.String(500), nullable=False, index=True)
     attempted_at = db.Column(db.DateTime)
+
+
+class WebRateLimitCounter(db.Model):
+    __tablename__ = 'web_rate_limit_counters'
+
+    key = db.Column(db.String(64), primary_key=True)
+    hits = db.Column(db.BigInteger, nullable=False)
+    expires_at = db.Column(db.BigInteger, nullable=False, index=True)
+
+
+class CertificateAccessGrant(db.Model):
+    __tablename__ = 'certificate_access_grants'
+
+    id = db.Column(db.String(43), primary_key=True)
+    viewer = db.Column(db.String(80), nullable=False)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+
+
+class CertificateDownloadAudit(db.Model):
+    __tablename__ = 'certificate_download_audits'
+
+    id = db.Column(db.Integer, primary_key=True)
+    admin_id = db.Column(db.Integer, nullable=False)
+    public_result_id = db.Column(db.Integer)
+    group_test_id = db.Column(db.Integer)
+    attachment_id = db.Column(db.Integer)
+    source_version = db.Column(db.String(64), nullable=False)
+    downloaded_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        db.CheckConstraint(
+            '(group_test_id IS NOT NULL AND public_result_id IS NULL) OR '
+            '(group_test_id IS NULL AND public_result_id IS NOT NULL)',
+            name='ck_certificate_audit_exactly_one_target',
+        ),
+    )
 
 
 class ResultAnalysisRun(db.Model):
@@ -685,6 +732,16 @@ class BSTGroupDelegate(db.Model):
     permissions = db.Column(db.JSON, nullable=False)
 
 
+class BSTReviewPreference(db.Model):
+    __tablename__ = 'bst_review_preferences'
+    group_id = db.Column(db.Integer, db.ForeignKey('bst_groups.id'), primary_key=True)
+    telegram_user_id = db.Column(db.String(40), primary_key=True)
+    mode = db.Column(db.String(12), nullable=False, default='immediate')
+    reminder_hours = db.Column(db.Integer, nullable=False, default=0)
+    digest_since = db.Column(db.DateTime)
+    digest_due_at = db.Column(db.DateTime, index=True)
+
+
 class BSTCooldownPool(db.Model):
     __tablename__ = 'bst_cooldown_pools'
     __table_args__ = (db.UniqueConstraint('group_id', 'name', name='uq_bst_cooldown_pool_name'),
@@ -930,6 +987,7 @@ class TelegramInteraction(db.Model):
     cleanup_complete = db.Column(db.Boolean, nullable=False, default=False)
     cleanup_attempts = db.Column(db.Integer, nullable=False, default=0)
     next_attempt_at = db.Column(db.DateTime, nullable=True)
+    context_json = db.Column(db.JSON, nullable=True)
 
 
 class TelegramStatusDigestEvent(db.Model):

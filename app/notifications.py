@@ -453,7 +453,7 @@ def send_telegram_message(user, body, *, report_outcome=False, group_test_id=Non
     continuation = {'kind': 'personal', 'user': user_id, 'chat': chat_id} if user_id and not _account_security_delivery.get() else None
     if continuation and group_test_id is not None:
         continuation['group_test_id'] = group_test_id
-    return _send_telegram_bot_message(chat_id, body, personal=True, continuation=continuation,
+    return _send_telegram_bot_message(chat_id, body, background=True, continuation=continuation,
                                       report_outcome=report_outcome)
 
 
@@ -548,7 +548,7 @@ def send_telegram_chat_message(chat_id, body, parse_mode=None, message_thread_id
 def send_telegram_interactive_message(
         chat_id, body, message_thread_id=None, reply_markup=None, reply_to_message_id=None,
         receiver_user_id=None, reply_to_ephemeral_message_id=None, *, background=False, continuation=None,
-        report_deferral=False, confirmed_chat=None):
+        report_deferral=False, confirmed_chat=None, ephemeral_callback_id=None):
     payload = {'chat_id': str(chat_id or ''), 'text': str(body or '')[:4096]}
     thread_id = normalize_telegram_thread_id(message_thread_id)
     if thread_id is not None:
@@ -557,6 +557,8 @@ def send_telegram_interactive_message(
         payload['reply_markup'] = reply_markup
     if receiver_user_id is not None:
         payload['ephemeral_message_parameters'] = {'receiver_user_id': int(receiver_user_id)}
+        if ephemeral_callback_id:
+            payload['ephemeral_message_parameters']['callback_query_id'] = ephemeral_callback_id
     if reply_to_ephemeral_message_id is not None:
         payload['reply_parameters'] = {'ephemeral_message_id': int(reply_to_ephemeral_message_id)}
     if reply_to_message_id is not None:
@@ -640,7 +642,7 @@ def delete_telegram_message(chat_id, message_id):
     return delete_telegram_message_outcome(chat_id, message_id).delivered
 
 
-def edit_telegram_message(chat_id, message_id, body, reply_markup=None, *, interaction=None):
+def edit_telegram_message(chat_id, message_id, body, reply_markup=None, *, interaction=None, continuation=None):
     message_id = normalize_telegram_thread_id(message_id)
     if message_id is None:
         return False
@@ -651,15 +653,16 @@ def edit_telegram_message(chat_id, message_id, body, reply_markup=None, *, inter
     }
     if reply_markup is not None:
         payload['reply_markup'] = reply_markup
-    return _edit_telegram_message('editMessageText', payload, interaction)
+    return _edit_telegram_message('editMessageText', payload, interaction, continuation=continuation)
 
 
-def _edit_telegram_message(method, payload, interaction):
+def _edit_telegram_message(method, payload, interaction, *, continuation=None):
     from .telegram_responses import enqueue_response, inbound_response
 
     if inbound_response.get():
         # A newer edit must not overtake an earlier rate-limited edit.
-        continuation = {'kind': 'interaction_edit', 'id': interaction.id} if interaction else None
+        if interaction:
+            continuation = {'kind': 'interaction_edit', 'id': interaction.id}
         return enqueue_response(method, payload, continuation=continuation)
     ok, _ = _telegram_api_post(method, payload)
     return ok

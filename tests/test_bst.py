@@ -41,7 +41,7 @@ class BSTTests(unittest.TestCase):
         self.next_id = 500
         self.group_admins = {'7'}
 
-        def api(method, payload, *, personal=False, require_private_interaction=False):
+        def api(method, payload, *, personal=False, require_private_interaction=False, settings=None):
             self.calls.append((method, payload))
             if method == 'getMe':
                 return True, {'result': {'id': 900, 'username': 'OurBot'}}
@@ -170,6 +170,8 @@ class BSTTests(unittest.TestCase):
     def test_group_admin_without_gtm_link_can_review_and_configure(self):
         vendor = self.vendor()
         self.callback(f'decide:{vendor.id}:approve:{vendor.version}', uid=7)
+        self.assertFalse(vendor.is_approved)
+        self.callback(f"reviewconfirm:{vendor.id}:{bst.conversation('7')['token']}", uid=7)
         self.assertTrue(vendor.is_approved)
         self.assertEqual(User.query.filter_by(telegram_user_id='7').count(), 0)
         self.callback(f'toggle:{self.topic.id}:allow_links:{self.topic.version}', uid=7)
@@ -599,7 +601,7 @@ class BSTTests(unittest.TestCase):
         self.assertIn('type=bst', response.location)
         self.assertTrue(vendor.is_approved)
         self.callback(f'view:{vendor.id}', uid=7)
-        self.assertTrue(any('Status: approved' in payload.get('text', '') for _, payload in self.calls))
+        self.assertTrue(any('Application: Approved' in payload.get('text', '') for _, payload in self.calls))
 
     def test_duplicate_updates_do_not_resubmit_or_duplicate_notifications(self):
         self.dm('/start bst_code')
@@ -674,7 +676,8 @@ class BSTTests(unittest.TestCase):
             bst.deliver_notices()
         email_body = deliver.call_args.kwargs['email_body']
         self.assertNotIn('<img', email_body)
-        self.assertIn('&lt;img', email_body)
+        self.assertNotIn('&lt;img', email_body)
+        self.assertIn('application is ready for review', email_body)
         with patch.dict('app.notifications._CHANNEL_SENDERS', {'discord': lambda *args: False}), \
                 patch('app.notifications.send_mailjet_message', return_value=True) as email:
             send_notification_message(self.admin, 'discord', 'Subject', '<img src=x>', email_body=email_body)
@@ -1106,14 +1109,186 @@ class BSTTests(unittest.TestCase):
         self.assertFalse(handled)
         self.assertEqual(vendor.draft, {})
 
-    def test_full_application_is_available_to_telegram_reviewers(self):
-        vendor = self.vendor()
-        vendor.draft = dict(vendor.draft, guarantees='Guarantees. ' * 200, dispute_process='Specific dispute process.')
+    def test_full_application_is_paginated_and_uses_the_submitted_snapshot(self):
+        vendor = bst.get_vendor(self.topic, '42')
+        guarantee = 'Guarantees. ' * 200
+        vendor.draft = dict(DATA, guarantees=guarantee, dispute_process='Specific dispute process.')
         db.session.commit()
-        self.callback(f'details:{vendor.id}', uid=7)
-        bodies = [payload.get('text', '') for _, payload in self.calls]
-        self.assertTrue(any('Specific dispute process.' in body for body in bodies))
-        self.assertTrue(any(vendor.draft['guarantees'] in body for body in bodies))
+        bst.submit(vendor, vendor.version)
+        vendor.draft = dict(vendor.draft, dispute_process='New draft must stay out of this review.')
+        db.session.commit()
+
+        pages = []
+        for page in range(8):
+            start = len(self.calls)
+            self.callback(f'details:{vendor.id}:{page}:-1:new', uid=7)
+            sent = [payload for method, payload in self.calls[start:] if method == 'sendMessage']
+            self.assertEqual(len(sent), 1)
+            pages.append(sent[0]['text'])
+            buttons = [button for row in sent[0]['reply_markup']['inline_keyboard'] for button in row]
+            if not any(button['text'] == 'Next' for button in buttons):
+                break
+        self.assertGreater(len(pages), 1)
+        self.assertIn('Specific dispute process.', '\n'.join(pages))
+        self.assertNotIn('New draft must stay out', '\n'.join(pages))
+        self.assertEqual(sum(page.count('Guarantees.') for page in pages), 200)
+
+    def test_application_reuses_card_and_explicit_withdrawal_preserves_approval(self):
+        db.session.add(NotificationConfig(key='telegram_bot_token', value='900:fixture'))
+        db.session.commit()
+        self.dm('/start bst_code')
+        for value in DATA.values():
+            self.dm(value)
+        vendor = BSTVendor.query.one()
+        self.assertEqual(sum(method == 'sendMessage' for method, _ in self.calls), 1)
+        self.assertEqual(sum(method == 'editMessageText' for method, _ in self.calls), 5)
+        self.callback(f'submit:{vendor.id}:{vendor.version}')
+        self.assertEqual(sum(method == 'sendMessage' for method, _ in self.calls), 1)
+        self.assertEqual(sum(method == 'editMessageText' for method, _ in self.calls), 6)
+        bst.decide(vendor, 'approve', vendor.version, uid='7')
+        bst.save_answer(vendor, 'guarantees', 'New guarantee', vendor.version)
+        bst.submit(vendor, vendor.version)
+        version = vendor.version
+        self.callback(f'edit:{vendor.id}:guarantees')
+        self.assertEqual(vendor.status, 'pending')
+        self.callback(f'withdraw:{vendor.id}:{version}')
+        self.assertEqual(vendor.status, 'pending')
+        self.callback(f'withdrawconfirm:{vendor.id}:{version}')
+        self.assertEqual(vendor.status, 'draft')
+        self.assertEqual(vendor.approved['guarantees'], DATA['guarantees'])
+        self.assertTrue(bst.eligible(vendor))
+        self.assertEqual(BSTEvent.query.filter_by(vendor_id=vendor.id, action='withdraw_application').count(), 1)
+        with self.assertRaises(bst.BSTError):
+            bst.decide(vendor, 'approve', version, uid='7')
+
+    def test_application_resumes_in_another_topic_and_lists_only_group_posting_eligibility(self):
+        from app.models import BSTPosting
+
+        sibling = BSTTopic(group=self.topic.group, chat_id=self.topic.chat_id, thread_id=8, name='Gear BST',
+                           code='gear-code', enabled=True, options={'verify_email': True})
+        other = BSTTopic(group=BSTGroup(chat_id='-1002'), chat_id='-1002', thread_id=7,
+                         name='Separate marketplace', code='separate-code', enabled=True, options={})
+        db.session.add_all([sibling, other])
+        db.session.commit()
+        self.dm('/start bst_code')
+        self.dm('Shared seller')
+        self.dm('/start bst_gear-code')
+        vendor = BSTVendor.query.one()
+        self.assertEqual(vendor.topic_id, self.topic.id)
+        self.assertEqual(vendor.draft['vendor_name'], 'Shared seller')
+        self.assertIn('email', self.calls[-1][1]['text'].lower())
+
+        vendor.draft = dict(DATA, vendor_name='Shared seller')
+        db.session.commit()
+        bst.submit(vendor, vendor.version)
+        bst.decide(vendor, 'approve', vendor.version, uid='7')
+        self.callback(f'posting:{vendor.id}:0')
+        sent = [payload['text'] for method, payload in self.calls if method in {'sendMessage', 'editMessageText'}]
+        self.assertIn('Vendor listings — Can post now', sent[-1])
+        self.assertIn('Gear BST — Verify your approved email', sent[-1])
+        self.assertNotIn('Separate marketplace', sent[-1])
+        self.assertEqual(BSTPosting.query.count(), 0)
+
+    def test_reviewer_previews_requested_fields_and_stale_confirmation_is_rejected(self):
+        vendor = self.vendor()
+        self.callback(f'decide:{vendor.id}:changes:{vendor.version}:0', uid=7)
+        self.dm('Explain the warranty.', uid=7)
+        token = bst.conversation('7')['token']
+        self.callback(f'reviewfield:{vendor.id}:{token}:guarantees', uid=7)
+        self.assertEqual(vendor.status, 'pending')
+        shown = [payload['text'] for method, payload in self.calls if method in {'sendMessage', 'editMessageText'}]
+        self.assertIn('Fields to revise: Vendor guarantees', shown[-1])
+        self.callback(f'reviewconfirm:{vendor.id}:{token}', uid=7)
+        self.callback(f'reviewconfirm:{vendor.id}:{token}', uid=7)
+        self.assertEqual(vendor.status, 'changes')
+        decision = BSTEvent.query.filter_by(vendor_id=vendor.id, action='changes').one()
+        self.assertEqual(decision.details['requested_fields'], ['guarantees'])
+        self.assertIn('Fields to revise: Vendor guarantees', BSTNotice.query.filter_by(event_id=decision.id).one().body)
+
+    def test_pending_queue_uses_submission_order_and_deep_link_requires_group_role(self):
+        first = self.vendor()
+        second = bst.get_vendor(self.topic, '43')
+        second.draft = dict(DATA, vendor_name='Earlier submission')
+        db.session.commit()
+        bst.submit(second, second.version)
+        second.submitted_at = first.submitted_at - timedelta(hours=1)
+        other = BSTTopic(group=BSTGroup(chat_id='-1002'), chat_id='-1002', thread_id=7,
+                         name='Other group', code='elsewhere', options={}, enabled=True)
+        db.session.add(other)
+        db.session.commit()
+        private = bst.get_vendor(other, '42')
+        private.draft = dict(DATA, vendor_name='Private other seller')
+        db.session.commit()
+        bst.submit(private, private.version)
+
+        self.dm(f'/start bsrqueue_{self.topic.id}', uid=7)
+        menu = [payload for method, payload in self.calls if method == 'sendMessage'][-1]
+        self.assertIn(f'bs:view:{second.id}:0', str(menu['reply_markup']))
+        self.assertIn('Earlier submission', menu['reply_markup']['inline_keyboard'][0][0]['text'])
+        self.assertNotIn('Private other seller', str(menu))
+        self.dm(f'/start bsrview_{private.id}', uid=7)
+        self.assertIn('do not have permission', self.calls[-1][1]['text'])
+
+        self.callback(f'decide:{first.id}:approve:{first.version}:0', uid=7)
+        token = bst.conversation('7')['token']
+        self.group_admins.clear()
+        self.callback(f'reviewconfirm:{first.id}:{token}', uid=7)
+        self.assertEqual(first.status, 'pending')
+        self.assertFalse(first.is_approved)
+
+    def test_native_reviewer_digest_and_reminder_deduplicate_and_require_bot_interaction(self):
+        from app import bst_review_alerts as alerts
+        from app.models import BSTReviewPreference
+
+        alerts.preference(self.topic, '7', mode='digest', reminder_hours=24)
+        first = self.vendor()
+        second = bst.get_vendor(self.topic, '43')
+        second.draft = DATA
+        db.session.commit()
+        bst.submit(second, second.version)
+        preference = db.session.get(BSTReviewPreference, (self.topic.group_id, '7'))
+        preference.digest_due_at = datetime.utcnow() - timedelta(seconds=1)
+        db.session.commit()
+        original_api = bst._telegram_api_post
+        with patch('app.bst_service._telegram_api_post', wraps=original_api) as api:
+            bst.deliver_notices()
+            bst.deliver_notices()
+        sends = [call for call in api.call_args_list if call.args[0] == 'sendMessage']
+        self.assertEqual(len(sends), 1)
+        self.assertEqual(sends[0].args[1]['chat_id'], '7')
+        self.assertIn('2 B/S/T applications', sends[0].args[1]['text'])
+        self.assertIn(f'bsrqueue_{self.topic.id}', sends[0].args[1]['text'])
+        self.assertTrue(sends[0].kwargs['require_private_interaction'])
+        self.assertEqual(BSTNotice.query.filter_by(recipient='reminder:tga:7').count(), 2)
+        bst.withdraw(first, first.version, first.telegram_user_id)
+        reminder = BSTNotice.query.join(BSTEvent).filter(BSTEvent.vendor_id == first.id).filter(
+            BSTNotice.recipient == 'reminder:tga:7').one()
+        reminder.next_attempt_at = datetime.utcnow() - timedelta(seconds=1)
+        db.session.commit()
+        bst.deliver_notices()
+        self.assertEqual(reminder.delivery_error, 'review_alert_superseded')
+
+    def test_web_review_renders_custom_snapshot_and_requires_confirm_action(self):
+        self.topic.group.application_definition = {'questions': [['vendor_name', 'Shop name', True],
+            ['returns', 'Returns policy', True]], 'rules': '', 'verify_email': False}
+        vendor = bst.get_vendor(self.topic, '42')
+        vendor.draft = {'vendor_name': 'Example shop', 'returns': 'Accept returns within 30 days.'}
+        db.session.commit()
+        bst.submit(vendor, vendor.version)
+        self.topic.group.application_definition = {'questions': [['vendor_name', 'Seller name', True]],
+                                                   'rules': '', 'verify_email': False}
+        db.session.commit()
+        self.login()
+        page = self.client.get(f'/admin/bst/vendors/{vendor.id}').get_data(as_text=True)
+        self.assertIn('Returns policy', page)
+        self.assertIn('Accept returns within 30 days.', page)
+        self.assertIn('No email provided', page)
+        response = self.client.post(f'/admin/bst/vendors/{vendor.id}/decision', data={
+            'preview': 'changes', 'version': vendor.version, 'requested_fields': 'returns', 'reason': 'Add exceptions',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('Fields to revise: Returns policy', response.get_data(as_text=True))
+        self.assertEqual(vendor.status, 'pending')
 
     def test_reminders_are_rate_limited_and_failed_dms_use_temporary_topic_notice(self):
         from app.bst_moderation import reminder
@@ -1137,8 +1312,12 @@ class BSTTests(unittest.TestCase):
         self.assertEqual(BSTVendor.query.count(), 0)
 
     def test_unlinked_start_and_help_offer_bst_without_requiring_gtm_registration(self):
+        db.session.add(NotificationConfig(key='service_base_url', value='https://gtm.example'))
+        db.session.commit()
         self.dm('/start')
         self.assertIn('BST applicants do not need a GTM account', self.calls[-1][1]['text'])
+        self.assertEqual(self.calls[-1][1]['reply_markup']['inline_keyboard'][-1][0]['url'],
+                         'https://gtm.example/profile#telegram-link')
         self.dm('/help')
         self.assertIn('/bstadmin', self.calls[-1][1]['text'])
         self.assertEqual(User.query.filter_by(telegram_user_id='42').count(), 0)
@@ -1146,7 +1325,7 @@ class BSTTests(unittest.TestCase):
     def test_cancelling_bot_decision_clears_old_reason_prompt(self):
         vendor = self.vendor()
         self.callback(f'decide:{vendor.id}:deny:{vendor.version}', uid=7)
-        self.assertEqual(bst.conversation('7')['mode'], 'decision')
+        self.assertEqual(bst.conversation('7')['mode'], 'review_reason')
         self.callback(f'view:{vendor.id}', uid=7)
         self.assertEqual(bst.conversation('7'), {})
         self.dm('This is not a denial reason.', uid=7)
@@ -1207,9 +1386,10 @@ class BSTTests(unittest.TestCase):
         db.session.add(group_admin)
         db.session.commit()
         self.vendor()
-        self.assertEqual(BSTNotice.query.filter_by(recipient=f'gtm:{group_admin.id}').count(), 1)
+        self.assertEqual(BSTNotice.query.filter_by(recipient=f'gtm:{group_admin.id}').count(), 0)
         with patch('app.bst_service.send_notification_message', return_value='accepted') as send:
             bst.deliver_notices()
+        self.assertEqual(BSTNotice.query.filter_by(recipient=f'gtm:{group_admin.id}').count(), 1)
         channels = [call.args[1] for call in send.call_args_list]
         self.assertIn('email', channels)
         self.assertIn('discord', channels)

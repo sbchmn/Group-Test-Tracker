@@ -42,8 +42,6 @@ def create_app(config_overrides=None):
     app = Flask(__name__, 
                 template_folder='templates',
                 static_folder='static')
-    # DigitalOcean App Platform and similar proxies terminate TLS upstream.
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
     app.config['APP_VERSION'] = APP_VERSION
     app.config['LEGAL_OPERATOR_NAME'] = os.environ.get('LEGAL_OPERATOR_NAME', '').strip()
     app.config['LEGAL_CONTACT_EMAIL'] = os.environ.get('LEGAL_CONTACT_EMAIL', '').strip()
@@ -88,8 +86,8 @@ def create_app(config_overrides=None):
 
     if database_url:
         # Normalize common cloud provider URL schemes for SQLAlchemy
-        if database_url.startswith('postgres://'):
-            database_url = database_url.replace('postgres://', 'postgresql://', 1)
+        if database_url.startswith(('postgres://', 'postgresql://')):
+            database_url = 'postgresql+psycopg2://' + database_url.split('://', 1)[1]
         elif database_url.startswith('mysql://'):
             database_url = database_url.replace('mysql://', 'mysql+pymysql://', 1)
             # DigitalOcean MySQL often uses ssl-mode=REQUIRED → convert to ssl_mode
@@ -123,8 +121,19 @@ def create_app(config_overrides=None):
     app.config['WTF_CSRF_TIME_LIMIT'] = 3600  # 1 hour forms
     app.config['MAX_CONTENT_LENGTH'] = int(os.environ.get('MAX_CONTENT_LENGTH_MB', '12')) * 1024 * 1024
     app.config['RATELIMIT_ENABLED'] = not testing_mode
-    app.config['RATELIMIT_STORAGE_URI'] = os.environ.get('RATELIMIT_STORAGE_URI', 'memory://')
+    app.config['RATELIMIT_STORAGE_URI'] = os.environ.get('RATELIMIT_STORAGE_URI')
+    app.config['RATELIMIT_KEY_PREFIX'] = os.environ.get('RATELIMIT_KEY_PREFIX', '')
     app.config['RATELIMIT_HEADERS_ENABLED'] = True
+    app.config['TRUSTED_PROXY_HOPS'] = int(os.environ.get('TRUSTED_PROXY_HOPS', '1'))
+    app.config['TURNSTILE_ENABLED'] = os.environ.get('TURNSTILE_ENABLED', '').lower() in {'true', '1', 'yes'}
+    app.config['TURNSTILE_FORCE_DISABLED'] = os.environ.get('TURNSTILE_FORCE_DISABLED', '').lower() in {'true', '1', 'yes'}
+    app.config['TURNSTILE_SITE_KEY'] = os.environ.get('TURNSTILE_SITE_KEY', '').strip()
+    app.config['TURNSTILE_SECRET_KEY'] = os.environ.get('TURNSTILE_SECRET_KEY', '').strip()
+    app.config['TURNSTILE_HOSTNAME'] = os.environ.get('TURNSTILE_HOSTNAME', '').strip().lower()
+    app.config['CERTIFICATE_GRANT_MINUTES'] = 15
+    app.config['CERTIFICATE_CACHE_DIR'] = os.environ.get('CERTIFICATE_CACHE_DIR', '').strip()
+    app.config['PUBLIC_CERTIFICATE_RATE_LIMIT'] = os.environ.get('PUBLIC_CERTIFICATE_RATE_LIMIT', '120 per minute')
+    app.config['PUBLIC_RESULTS_RATE_LIMIT'] = os.environ.get('PUBLIC_RESULTS_RATE_LIMIT', '60 per minute')
 
     # Ensure csrf_token() is always available in Jinja2 templates
     @app.context_processor
@@ -135,7 +144,25 @@ def create_app(config_overrides=None):
     # Apply any test overrides
     if config_overrides:
         app.config.update(config_overrides)
-    
+    if not app.config['RATELIMIT_STORAGE_URI']:
+        db_scheme = make_url(app.config['SQLALCHEMY_DATABASE_URI']).get_backend_name()
+        app.config['RATELIMIT_STORAGE_URI'] = 'gtm-db://' if db_scheme in {'postgresql', 'mysql'} else 'memory://'
+    if app.config['TURNSTILE_ENABLED'] and not app.testing:
+        app.config['SESSION_COOKIE_SECURE'] = True
+
+    from . import rate_limit_storage  # Registers gtm-db:// with Flask-Limiter.
+    from .abuse_protection import HTTPSCookieSessionInterface, certificate_granted, turnstile_site_key
+    from .public_certificates import check_public_certificates
+
+    proxy_hops = app.config['TRUSTED_PROXY_HOPS']
+    if proxy_hops < 0:
+        raise RuntimeError('TRUSTED_PROXY_HOPS must be non-negative.')
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=proxy_hops, x_proto=proxy_hops, x_host=proxy_hops)
+    app.session_interface = HTTPSCookieSessionInterface()
+    app.jinja_env.globals['certificate_granted'] = certificate_granted
+    app.jinja_env.globals['turnstile_site_key'] = turnstile_site_key
+    app.cli.add_command(check_public_certificates)
+
     # === Initialize Extensions ===
     # Keep migration history intact when changing database schema: prefer adding a new
     # Alembic revision on top of the existing chain rather than rewriting earlier ones.
@@ -350,6 +377,8 @@ def create_app(config_overrides=None):
         import time
         from threading import Event, Thread
         from sqlalchemy.exc import SQLAlchemyError
+        from .abuse_protection import purge_expired_grants
+        from .rate_limit_storage import purge_expired_rate_limits
         from .result_analysis.jobs import process_next_run
         from .telegram_worker import poll_callbacks, poll_deliveries, poll_inbox, poll_interactions, poll_responses, run_queue
         from .result_attachments import purge_removed_attachments
@@ -380,6 +409,8 @@ def create_app(config_overrides=None):
                     try:
                         try:
                             purge_removed_attachments()
+                            purge_expired_grants()
+                            purge_expired_rate_limits()
                         except (SQLAlchemyError, StorageConfigurationError):
                             db.session.rollback()
                             app.logger.exception('Certificate cleanup failed; retrying on the next analysis poll')

@@ -158,6 +158,9 @@ window.onload = function() {
                     <label class="form-check-label" for="clearResultsImage">Remove existing file</label>
                 </div>
             </div>
+            {% if test.results_image_key not in certificate_files|map(attribute='storage_key')|list %}
+            <a class="btn btn-outline-secondary btn-sm mt-2" href="{{ url_for('main.download_group_test_certificate_original', test_id=test.id) }}">Download original</a>
+            {% endif %}
         {% endif %}
         {% if storage_settings.enabled %}
             <small class="text-muted d-block mt-1">Upload a replacement image or PDF to overwrite the current file.</small>

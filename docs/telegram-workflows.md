@@ -7,13 +7,28 @@ For Telegram transport, deployment, and operator controls, see the
 
 Open **Admin → Settings → Built-in Bot Commands** (`/admin/settings/commands/builtins`).
 
-COA intake still requires an active, linked GTM account and uses the existing
-analysis queue and administrator review. It does not publish submissions directly.
+COA intake requires an active, linked GTM account and uses the existing analysis
+queue. Quick submissions go to administrator review. GTM admins can publish
+their own result drafts from the editor.
 
-- Sending `/submitcoa` without a source produces a selective reply prompt. The
-  requesting user can reply in the same chat/topic with a PDF, image, HTTP/HTTPS
+- Sending `/submitcoa` without a source produces a prompt with **New result** and
+  **Update existing result**. To use quick submission, choose Telegram’s **Reply**
+  in the same chat/topic and send a PDF, image, HTTP/HTTPS
   link, or both a file and a link. Prompts expire in 24 hours and are consumed
   after a successful submission. A caption or Telegram hidden link is supported.
+- **Update existing result** opens the Public Results tag picker and title search.
+  **New result** and **Update existing result** use the same result card. Set the
+  name for a new result, edit the tags, and use **Add certificate** for each PDF
+  or image. Open each certificate on the card to select findings and inspect
+  evidence. Analysis runs separately for each certificate.
+- In a group, the editor opens as an ephemeral card in the same topic. Use the
+  bot’s private reply prompt for uploads and text. Draft details stay off the
+  shared group timeline. In the configured review chat, **Review draft** opens
+  the complete draft for a linked GTM admin. Group review cards are ephemeral.
+- **Send for review** submits all certificates and edits together. Approving an
+  update keeps the public result URL and appends its certificates. An admin can
+  choose an existing certificate to replace from an incoming certificate’s card.
+  GTM accepts up to eight certificates per published result.
 - Approve and Reject share the same review cleanup: remove the original command,
   submission reply/file, submission prompt and confirmation, and review prompts
   and user replies (including the result title). The completed review card stays.
@@ -39,7 +54,7 @@ analysis queue and administrator review. It does not publish submissions directl
   for different topic policies per group, configure one group at a time until
   per-chat rules exist.
 - Bot accounts, commands addressed to other bots, other slash commands, edited
-  messages, and administrator review replies are excluded from passive intake.
+  messages, ephemeral messages, and administrator review replies are excluded from passive intake.
   Photos/PDFs/images and HTTP/HTTPS links qualify. One message creates one COA;
   an album arrives as multiple messages and creates multiple submissions. The
   first link is used if a message contains several links.

@@ -40,6 +40,40 @@
     <a href="{{ url_for('main.dashboard') }}" class="btn btn-outline-secondary">Back to Dashboard</a>
 </div>
 
+<section class="card mb-3" aria-labelledby="watermark-lookup-heading">
+    <div class="card-body">
+        <h4 id="watermark-lookup-heading" class="h5">Certificate watermark lookup</h4>
+        <form method="POST" action="{{ url_for('main.manage_users') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <label for="watermark-lookup" class="form-label">Viewer code or full watermark</label>
+            <div class="d-flex flex-column flex-sm-row gap-2">
+                <input id="watermark-lookup" name="watermark" value="{{ watermark_input }}"
+                       class="form-control{% if watermark_error %} is-invalid{% endif %}"
+                       {% if watermark_error %}aria-invalid="true" aria-describedby="watermark-lookup-error"{% endif %}
+                       maxlength="200" autocomplete="off" spellcheck="false" required>
+                <button type="submit" class="btn btn-outline-primary text-nowrap align-self-start">Find user</button>
+            </div>
+            {% if watermark_error %}<p id="watermark-lookup-error" class="text-danger small mt-2 mb-0">{{ watermark_error }}</p>{% endif %}
+        </form>
+        {% if watermark_matches %}
+            <ul class="list-unstyled mb-0 mt-3" aria-label="Matching accounts">
+                {% for viewer in watermark_matches %}
+                    <li>
+                        {% if viewer.is_reserved_support_account %}
+                            <strong>{{ viewer.username }}</strong>
+                        {% else %}
+                            <a href="{{ url_for('main.edit_user', user_id=viewer.id) }}" class="fw-semibold">{{ viewer.username }}</a>
+                        {% endif %}
+                        <span class="text-muted">User ID {{ viewer.id }}{% if not viewer.is_active %} · Inactive{% endif %}</span>
+                    </li>
+                {% endfor %}
+            </ul>
+        {% elif watermark_matches is not none %}
+            <p class="mt-3 mb-0">No account matches this code. Guest watermarks have no viewer code. A deleted account or a rotated app secret can also prevent a match.</p>
+        {% endif %}
+    </div>
+</section>
+
 <div class="card">
     <div class="card-body p-0 record-container">
         <table class="table table-hover mb-0 record-table ">

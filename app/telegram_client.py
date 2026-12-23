@@ -255,6 +255,9 @@ async def _call(runtime: _Runtime, token: str, method_name: str, payload: dict[s
             return True
         if method_name in _EDIT_METHODS and 'message is not modified' in message:
             return True
+        if method_name == 'editMessageText' and any(part in message for part in (
+                'message to edit not found', "message can't be edited", 'message_id_invalid')):
+            raise TelegramFailure('message_edit_unavailable', 'Telegram could not edit the original message.') from None
         raise _failure(exc) from None
     except (TelegramAPIError, ClientDecodeError, TokenValidationError, ValidationError) as exc:
         raise _failure(exc) from None

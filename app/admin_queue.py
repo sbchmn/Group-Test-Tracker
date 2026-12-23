@@ -8,7 +8,17 @@ from . import db
 from .models import Participation, GroupTest, PublicResult, ResultAnalysisRun, BSTVendor, BSTTopic
 
 
-def build_queue(status, search, page, item_type='all'):
+def pending_vendors(search='', group_id=None):
+    query = BSTVendor.query.join(BSTTopic).filter(BSTVendor.status == 'pending')
+    if group_id is not None:
+        query = query.filter(BSTVendor.group_id == group_id)
+    if search:
+        query = query.filter(or_(BSTTopic.name.ilike(f'%{search}%'), BSTVendor.telegram_user_id.ilike(f'%{search}%'),
+                                 cast(BSTVendor.draft, String).ilike(f'%{search}%')))
+    return query
+
+
+def build_queue(status, search, page, item_type='all', bst_group=None):
     from .routes import _build_pending_queue_query
     queries = []
     if item_type in {'all', 'join', 'payment'}:
@@ -21,19 +31,17 @@ def build_queue(status, search, page, item_type='all'):
             case((Participation.approved.is_(True), Participation.payment_claimed_at), else_=Participation.requested_at).label('queued_at')))
     if item_type in {'all', 'analysis'}:
         query = db.session.query(literal('analysis').label('kind'), ResultAnalysisRun.id.label('id'),
-                                  func.coalesce(ResultAnalysisRun.completed_at, ResultAnalysisRun.created_at).label('queued_at')).filter(or_(
+                                  func.coalesce(ResultAnalysisRun.completed_at, ResultAnalysisRun.created_at).label('queued_at')).outerjoin(
+            PublicResult, ResultAnalysisRun.public_result_id == PublicResult.id).filter(PublicResult.outside_telegram_editor()).filter(or_(
             ResultAnalysisRun.status == 'needs_review', and_(ResultAnalysisRun.status == 'failed', ResultAnalysisRun.reviewed_at.is_(None))))
         if search:
-            query = query.outerjoin(GroupTest, ResultAnalysisRun.group_test_id == GroupTest.id).outerjoin(
-                PublicResult, ResultAnalysisRun.public_result_id == PublicResult.id).filter(or_(
+            query = query.outerjoin(GroupTest, ResultAnalysisRun.group_test_id == GroupTest.id).filter(or_(
                 GroupTest.title.ilike(f'%{search}%'), PublicResult.title.ilike(f'%{search}%'), ResultAnalysisRun.error_message.ilike(f'%{search}%')))
         queries.append(query)
     if item_type in {'all', 'bst'}:
-        query = db.session.query(literal('bst').label('kind'), BSTVendor.id.label('id'),
-                                  BSTVendor.submitted_at.label('queued_at')).join(BSTTopic).filter(BSTVendor.status == 'pending')
-        if search:
-            query = query.filter(or_(BSTTopic.name.ilike(f'%{search}%'), BSTVendor.telegram_user_id.ilike(f'%{search}%'),
-                                     cast(BSTVendor.draft, String).ilike(f'%{search}%')))
+        query = pending_vendors(search, bst_group).with_entities(
+            literal('bst').label('kind'), BSTVendor.id.label('id'),
+            func.coalesce(BSTVendor.submitted_at, BSTVendor.created_at).label('queued_at'))
         queries.append(query)
     combined = queries[0].union_all(*queries[1:]).subquery() if len(queries) > 1 else queries[0].subquery()
     query = db.session.query(combined).order_by(combined.c.queued_at.asc(), combined.c.kind, combined.c.id)

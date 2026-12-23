@@ -15,7 +15,7 @@ from pypdf import PdfReader, PdfWriter
 from app import create_app, db
 from app.telegram_client import DeliveryOutcome
 from app.models import (
-    GroupTest, NotificationConfig, Participation, PublicResult, ResultAnalysisRun, Tag, User,
+    GroupTest, NotificationConfig, Participation, PublicResult, ResultAnalysisRun, ResultFileDeletion, Tag, User,
 )
 from app.result_attachments import active_attachments, add_attachment, purge_removed_attachments, remove_attachment
 from app.result_analysis.service import AnalysisConflict, apply_analysis_run, enqueue_analysis, persist_extraction
@@ -178,13 +178,13 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertIn('href="https://lab.example/report"', body)
         self.assertIn(f'href="/result-attachments/{published_file.id}?download=1"', body)
         self.assertNotIn('Back to My Results', body)
-        with patch('app.routes.generate_result_image_presigned_url', return_value='https://storage.example/signed') as sign:
+        with patch('app.public_certificates.rendered_certificate', return_value=('pdf', b'watermarked')) as render:
             for url in public_urls[1:]:
                 with self.subTest(anonymous_file=url):
                     response = request(guest, 'get', url)
-                    self.assertEqual(response.status_code, 302)
-                    self.assertEqual(response.location, 'https://storage.example/signed')
-            self.assertEqual(sign.call_count, 3)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.data, b'watermarked')
+            self.assertEqual(render.call_count, 3)
 
         for url in [
             f'/public-results/{draft.id}', f'/result-image/public/{draft.id}',
@@ -271,10 +271,11 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertIn('99.4%', cards[1])
         self.assertNotIn('0.2 EU/mL', cards[1])
         self.assertIn('Endotoxin.pdf', client.get('/my-results').get_data(as_text=True))
-        with patch('app.routes.generate_result_image_presigned_url', return_value='https://files.example/report') as sign:
+        with patch('app.public_certificates.rendered_certificate', return_value=('pdf', b'watermarked')) as render:
             response = client.get(f'/result-attachments/{hplc.id}?download=1')
-        self.assertEqual(response.location, 'https://files.example/report')
-        sign.assert_called_once_with('reports/one.pdf', download_name='HPLC.pdf')
+        self.assertEqual(response.data, b'watermarked')
+        self.assertIn('attachment; filename=HPLC.pdf', response.headers['Content-Disposition'])
+        render.assert_called_once_with(result.id, 'reports/one.pdf', self.user.id, result_label='Public Result')
         client.post(url, data={'action': 'remove', 'attachment_id': hplc.id})
         self.assertEqual(result.results_image_key, 'reports/two.pdf')
         self.assertEqual(client.get(f'/result-attachments/{hplc.id}').status_code, 404)
@@ -362,8 +363,8 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertNotIn('Certificates', load_workbook(io.BytesIO(response.data)).sheetnames)
         member_part.paid_lab = True
         db.session.commit()
-        with patch('app.routes.generate_result_image_presigned_url', return_value='https://files.example/report'):
-            self.assertEqual(client.get(file_url).status_code, 302)
+        with patch('app.public_certificates.rendered_certificate', return_value=('pdf', b'watermarked')):
+            self.assertEqual(client.get(file_url).data, b'watermarked')
         self.assertIn('=PRIVATE REPORT', client.get('/my-results').get_data(as_text=True))
         report_sheet = load_workbook(io.BytesIO(client.get(export_url).data))['Certificates']
         self.assertEqual(report_sheet['A2'].value, '=PRIVATE REPORT')
@@ -586,6 +587,106 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertIn(('-10042', '10'), deleted)
         self.assertIn(('-10042', '11'), deleted)
         self.assertTrue(edit_message.called)
+
+    @patch('app.telegram_result_review.delete_telegram_message_outcome', return_value=DeliveryOutcome(True, 'delivered'))
+    @patch('app.telegram_result_review.edit_telegram_message', return_value=True)
+    @patch('app.telegram_result_review.send_telegram_interactive_message', side_effect=['20', '21'])
+    def test_telegram_approval_keeps_public_result_title_and_certificate_saved_on_web(
+            self, send_message, edit_message, delete_message):
+        old_key = 'reports/old.pdf'
+        new_key = 'reports/replacement.pdf'
+        result = PublicResult(
+            title='Original COA', item_results=[], created_by=self.user.id,
+            publication_status='needs_review', submission_platform='telegram', submission_chat_id='-10042',
+            review_state_json={'title': 'Original COA', 'draft_results_image_key': old_key,
+                               'draft_results_link': None},
+        )
+        db.session.add_all([result, NotificationConfig(key='result_analysis_enabled', value='true')])
+        db.session.flush()
+        original = add_attachment(result, old_key, 'Old.pdf', self.user.id)
+        additional = add_attachment(result, 'reports/additional.pdf', 'Additional.pdf', self.user.id)
+        db.session.flush()
+        old_run = ResultAnalysisRun(
+            public_result_id=result.id, attachment_id=original.id, source_kind='upload', source_reference=old_key,
+            provider='openai', provider_model='test-model', status='needs_review',
+        )
+        db.session.add(old_run)
+        db.session.commit()
+        self.assertTrue(notify_review_ready(old_run))
+
+        client = self.app.test_client()
+        client.post('/login', data={'username': self.user.username, 'password': 'secret-pass'})
+        with patch('app.routes.upload_result_image', return_value=new_key):
+            response = client.post(f'/admin/public-results/{result.id}/edit', data={
+                'title': 'Updated COA', 'tag_text': 'Updated tag',
+                'results_link': 'https://example.com/updated.pdf',
+                'results_image': (io.BytesIO(b'replacement certificate'), 'Replacement.pdf'),
+            })
+        self.assertEqual(response.status_code, 302)
+        new_run = ResultAnalysisRun.query.filter_by(public_result_id=result.id, source_reference=new_key).one()
+        new_run.status = 'analyzing'
+        persist_extraction(new_run, AnalysisExtraction(
+            extraction_payload([finding('Purity', 'Purity', '99.4%')]), 'test-model',
+        ))
+        db.session.commit()
+        self.assertTrue(notify_review_ready(new_run))
+        old_card_ok, _ = handle_review_callback(self.user, '-10042', None, f'ra:a:{old_run.id}', message_id=20)
+        self.assertFalse(old_card_ok)
+        ok, notice = handle_review_callback(self.user, '-10042', None, f'ra:a:{new_run.id}', message_id=21)
+        self.assertTrue(ok, notice)
+
+        self.assertEqual(result.title, 'Updated COA')
+        self.assertEqual(result.tag_names(), 'Updated tag')
+        self.assertEqual(result.results_link, 'https://example.com/updated.pdf')
+        self.assertEqual(result.results_image_key, new_key)
+        self.assertEqual([file.storage_key for file in active_attachments(result)], [additional.storage_key, new_key])
+        self.assertEqual([entry.storage_key for entry in ResultFileDeletion.query.all()], [old_key])
+        self.assertEqual(result.publication_status, 'published')
+        self.assertIn('Result name: Updated COA', send_message.call_args.args[1])
+        with patch('app.public_certificates.rendered_certificate', return_value=('pdf', b'watermarked')) as render:
+            response = client.get(f'/result-image/public/{result.id}')
+        self.assertEqual(response.data, b'watermarked')
+        render.assert_called_once_with(result.id, new_key, self.user.id, result_label='Public Result')
+
+    @patch('app.telegram_result_review.edit_telegram_message', return_value=True)
+    def test_telegram_approval_distinguishes_stale_certificate_drafts_from_requested_removal(self, edit_message):
+        for scenario in ('link_only_draft', 'replaced_certificate', 'requested_removal'):
+            with self.subTest(scenario=scenario):
+                old_key = 'reports/old.pdf' if scenario == 'replaced_certificate' else None
+                current_key = f'reports/{scenario}.pdf'
+                result = PublicResult(
+                    title='Name saved on the web', item_results=[], created_by=self.user.id,
+                    publication_status='needs_review', submission_platform='telegram', submission_chat_id='-10042',
+                    review_message_id='20', review_state_json={'draft_results_image_key': old_key},
+                )
+                db.session.add(result)
+                db.session.flush()
+                if old_key:
+                    old_certificate = add_attachment(result, old_key, 'Old.pdf', self.user.id)
+                    db.session.flush()
+                    remove_attachment(old_certificate)
+                certificate = add_attachment(result, current_key, 'Current.pdf', self.user.id)
+                db.session.flush()
+                run = ResultAnalysisRun(
+                    public_result_id=result.id, attachment_id=certificate.id, source_kind='upload',
+                    source_reference=current_key, provider='openai', provider_model='test-model', status='needs_review',
+                )
+                if scenario != 'requested_removal':
+                    result.review_state_json = dict(result.review_state_json, title='Old draft name')
+                db.session.add(run)
+                db.session.commit()
+
+                remove_requested = scenario == 'requested_removal'
+                if remove_requested:
+                    ok, notice = handle_review_callback(self.user, '-10042', None, f'ra:unfile:{run.id}', message_id=20)
+                    self.assertTrue(ok, notice)
+                ok, notice = handle_review_callback(self.user, '-10042', None, f'ra:a:{run.id}', message_id=20)
+
+                self.assertTrue(ok, notice)
+                self.assertEqual(result.title, 'Name saved on the web')
+                self.assertEqual(result.results_image_key, None if remove_requested else current_key)
+                self.assertEqual(certificate.removed_at is not None, remove_requested)
+                self.assertEqual(ResultFileDeletion.query.filter_by(storage_key=current_key).count(), int(remove_requested))
 
     def test_public_result_detail_includes_back_link_and_attached_pdf(self):
         result = PublicResult(
@@ -1302,6 +1403,66 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertEqual(processed.source_sha256, 'a' * 64)
         self.assertEqual(processed.usage_json['request_id'], 'request-1')
         self.assertEqual(len(processed.findings), 1)
+
+    @patch('app.telegram_result_review.notify_review_ready')
+    @patch('app.result_analysis.jobs.acquire_run_source')
+    @patch('app.result_analysis.jobs.build_provider')
+    def test_web_reanalysis_keeps_published_telegram_result_visible(self, build_provider, acquire_source, notify_review):
+        result = PublicResult(title='Published Telegram report', results_link='https://lab.example/report',
+                              created_by=self.user.id, submission_platform='telegram')
+        db.session.add(result)
+        db.session.commit()
+        client = self.app.test_client()
+        client.post('/login', data={'username': self.user.username, 'password': 'secret-pass'})
+        queue_url = f'/admin/result-analysis/public-result/{result.id}/queue/link'
+        self.assertEqual(client.post(queue_url).status_code, 302)
+        acquire_source.return_value = AnalysisDocument('image/png', b'png-bytes', 'a' * 64)
+        provider = build_provider.return_value
+        provider.capabilities = ProviderCapabilities(True, ('image/png',))
+        provider.analyze.return_value = AnalysisExtraction(
+            extraction_payload([finding('Purity', 'Purity', '99.4%')]), 'test-model',
+        )
+        run = process_next_run()
+        self.assertEqual(run.status, 'needs_review')
+        self.assertIn(result.title, client.get('/my-results').get_data(as_text=True))
+        response = client.post(f'/admin/result-analysis/{run.id}/apply',
+                               data={f'accept_{run.findings[0].id}': 'yes'})
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('99.4%', client.get('/my-results').get_data(as_text=True))
+
+        self.assertEqual(client.post(queue_url).status_code, 302)
+        acquire_source.side_effect = SourceError('Invalid report source.')
+        self.assertEqual(process_next_run().status, 'failed')
+        self.assertEqual(result.publication_status, 'published')
+        notify_review.assert_not_called()
+
+    def test_web_editor_shows_and_changes_publication_status(self):
+        for platform, original_status in [('telegram', 'needs_review'), (PublicResult.TELEGRAM_DRAFT, 'published')]:
+            with self.subTest(platform=platform):
+                result = PublicResult(title=f'Report from {platform}', results_link='https://lab.example/report',
+                                      created_by=self.user.id, submission_platform=platform,
+                                      publication_status=original_status)
+                db.session.add(result)
+                db.session.commit()
+                posted_at = result.posted_at
+                client = self.app.test_client()
+                client.post('/login', data={'username': self.user.username, 'password': 'secret-pass'})
+                edit_url = f'/admin/public-results/{result.id}/edit'
+                page = client.get(edit_url).get_data(as_text=True)
+                self.assertIn('Publication status', page)
+                self.assertIn(original_status.replace('_', ' ').title() + '</span>', page)
+                form = {'title': result.title, 'results_link': result.results_link}
+
+                self.assertEqual(client.post(edit_url, data=form).status_code, 302)
+                self.assertEqual(result.publication_status, original_status)
+                self.assertEqual(client.post(edit_url, data=dict(form, publication_change='unpublished')).status_code, 302)
+                self.assertEqual(result.publication_status, 'unpublished')
+                self.assertEqual(client.get(edit_url).status_code, 200)
+                self.assertNotIn(result.title, client.get('/my-results').get_data(as_text=True))
+                self.assertEqual(client.post(edit_url, data=dict(form, publication_change='published')).status_code, 302)
+                self.assertEqual(result.publication_status, 'published')
+                self.assertEqual(result.posted_at, posted_at)
+                self.assertIn(result.title, client.get('/my-results').get_data(as_text=True))
 
     @patch('app.result_analysis.jobs.acquire_run_source')
     @patch('app.result_analysis.jobs.build_provider')

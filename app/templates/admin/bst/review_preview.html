@@ -1,0 +1,22 @@
+{% extends 'base.html' %}
+{% block title %}Confirm B/S/T decision{% endblock %}
+{% block content %}
+<h3>Confirm B/S/T decision</h3>
+<p>{{ vendor.draft.get('vendor_name') or 'Seller #' ~ vendor.id }} · {{ vendor.topic.name }}</p>
+<div class="card mb-3"><div class="card-body">
+  <h5>Message to applicant</h5>
+  <p class="mb-0 text-break" style="white-space:pre-wrap">{{ message }}</p>
+</div></div>
+<form method="post" action="{{ url_for('bst.decision', vendor_id=vendor.id) }}" class="d-flex flex-wrap gap-2">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <input type="hidden" name="version" value="{{ vendor.version }}">
+  <input type="hidden" name="action" value="{{ action }}">
+  <input type="hidden" name="reason" value="{{ reason }}">
+  <input type="hidden" name="return_to" value="{{ return_to }}">
+  {% for key, value in queue_params.items() %}<input type="hidden" name="{{ key }}" value="{{ value }}">{% endfor %}
+  {% for field in fields %}<input type="hidden" name="requested_fields" value="{{ field }}">{% endfor %}
+  <button class="btn btn-primary">Confirm decision</button>
+  <button class="btn btn-outline-primary" name="next_pending" value="1">Confirm and review next</button>
+  <a class="btn btn-outline-secondary" href="{{ back }}">Cancel</a>
+</form>
+{% endblock %}

@@ -11,6 +11,40 @@ from .models import (
 
 def response_is_current(workflow):
     kind = workflow.get('kind')
+    if kind == 'coa_editor_input':
+        interaction = db.session.get(TelegramInteraction, workflow['editor'])
+        context = (interaction.context_json or {}) if interaction else {}
+        return bool(interaction and interaction.closed_at is None and interaction.expires_at > datetime.utcnow()
+                    and context.get('input') and context.get('input_revision') == workflow['revision'])
+    if kind == 'coa_editor_review':
+        draft = db.session.get(PublicResult, workflow['draft'])
+        return bool(draft and draft.publication_status == 'coa_review')
+    if kind == 'coa_editor':
+        user = db.session.get(User, workflow['actor'])
+        context = workflow['context']
+        if not user or not user.is_active:
+            return False
+        if context.get('review'):
+            draft = db.session.get(PublicResult, context['draft'])
+            if not (user.is_admin and draft and draft.publication_status == 'coa_review'):
+                return False
+            open_card = TelegramInteraction.query.filter_by(
+                kind='coa_editor', chat_id=workflow['chat'], thread_id=workflow['thread'],
+                telegram_user_id=workflow['user'], closed_at=None,
+            ).filter(TelegramInteraction.expires_at > datetime.utcnow(),
+                     TelegramInteraction.context_json['draft'].as_integer() == draft.id).first()
+            return open_card is None
+        entry = db.session.get(TelegramInteraction, context['entry'])
+        return bool(entry and entry.closed_at is None and entry.expires_at > datetime.utcnow())
+    if kind == 'bst_admin_notice' or (kind == 'bst_prompt' and 'permission' in workflow):
+        from .bst_service import can_manage
+
+        topic = db.session.get(BSTTopic, workflow['topic'])
+        if not topic or topic.group_id != workflow['group'] or not can_manage(
+                workflow['user'], topic.chat_id, permission=workflow['permission']):
+            return False
+        if kind == 'bst_admin_notice':
+            return True
     if kind == 'interaction_edit':
         interaction = db.session.get(TelegramInteraction, workflow['id'])
         return bool(interaction and interaction.closed_at is None and interaction.expires_at > datetime.utcnow())
@@ -18,11 +52,6 @@ def response_is_current(workflow):
         conversation = db.session.get(BSTConversation, workflow['user'])
         return bool(conversation and conversation.expires_at > datetime.utcnow()
                     and conversation.state == workflow['state'])
-    if kind == 'bst_admin_notice':
-        from .bst_service import can_manage
-        topic = db.session.get(BSTTopic, workflow['topic'])
-        return bool(topic and topic.group_id == workflow['group'] and can_manage(
-            workflow['user'], topic.chat_id, permission=workflow['permission']))
     if kind in {'bst_reminder', 'bst_private_reminder', 'bst_command_reminder', 'bst_onboarding', 'bst_pin'}:
         topic = db.session.get(BSTTopic, workflow['topic'])
         requires_enabled = kind in {'bst_reminder', 'bst_private_reminder'}
@@ -68,16 +97,19 @@ def track_interaction(workflow, chat, message_id):
     now = datetime.utcnow()
     if workflow.get('ephemeral'):
         TelegramInteraction.query.filter_by(
-            kind='publicresults', chat_id=chat, telegram_user_id=workflow['user'],
+            chat_id=chat, telegram_user_id=workflow['user'],
             bot_message_id=message_id, is_ephemeral=True,
         ).update({'menu_deleted': True, 'closed_at': now}, synchronize_session=False)
-    db.session.add(TelegramInteraction(
+    interaction = TelegramInteraction(
         kind=workflow['kind'], chat_id=chat, thread_id=workflow['thread'],
         telegram_user_id=workflow['user'], bot_message_id=message_id,
         command_message_id=workflow['command'], is_ephemeral=workflow.get('ephemeral', False),
         command_is_ephemeral=workflow.get('command_ephemeral', False),
         expires_at=now + timedelta(seconds=workflow['timeout']),
-    ))
+    )
+    db.session.add(interaction)
+    db.session.flush()
+    return interaction
 
 
 def complete_response(workflow, args, message_id, result):
@@ -94,12 +126,27 @@ def complete_response(workflow, args, message_id, result):
         track_interaction(workflow, chat, message_id)
         return
     if not response_is_current(workflow):
-        from .telegram_interactions import queue_message_cleanup
-        queue_message_cleanup(chat, message_id, commit=False)
+        if message_id is not None:
+            from .telegram_interactions import queue_message_cleanup
+            receiver = (args.get('ephemeral_message_parameters') or {}).get('receiver_user_id')
+            queue_message_cleanup(chat, message_id, commit=False, receiver_user_id=receiver)
         return
-    if kind == 'bst_prompt':
+    if kind == 'coa_editor':
+        from .telegram_coa_editor import finish_opening
+
+        finish_opening(workflow, chat, message_id, queued=True)
+    elif kind == 'coa_editor_input':
+        from .telegram_coa_editor import record_input_prompt
+
+        record_input_prompt(workflow, chat, message_id)
+    elif kind == 'coa_editor_review':
+        from .telegram_coa_editor import record_review_notice
+
+        record_review_notice(workflow['draft'], chat, args.get('message_thread_id'), message_id)
+    elif kind == 'bst_prompt':
         conversation = db.session.get(BSTConversation, workflow['user'])
-        conversation.state = dict(conversation.state, prompt_message_id=message_id)
+        if message_id is not None:
+            conversation.state = dict(conversation.state, prompt_message_id=message_id)
     elif kind in {'bst_reminder', 'bst_command_reminder'}:
         db.session.add(BSTMessage(topic_id=workflow['topic'], message_id=message_id,
                                   telegram_user_id=workflow['user'], action='reminder',

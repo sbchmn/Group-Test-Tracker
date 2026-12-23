@@ -16,20 +16,34 @@
         {% if result.results_link | http_link %}<a class="btn btn-primary" href="{{ result.results_link | http_link }}" rel="noopener noreferrer">Open Source</a>{% endif %}
     </div>
 </div>
-{% if result_file_url and not certificate_files %}
+{% set show_cover = result.results_image_key not in certificate_files|map(attribute='storage_key')|list %}
+{% if result_file_url and show_cover %}
 <div class="card mt-4">
     <div class="card-header">Attached Report</div>
     <div class="card-body">
-        {% if result_file_kind == 'pdf' %}
+        {% set preview_allowed = not public_certificate or certificate_granted() %}
+        {% if preview_allowed and result_file_kind == 'pdf' %}
             <iframe src="{{ result_file_url }}" title="{{ result.title }} report" class="w-100 border rounded" style="height: 720px;"></iframe>
-        {% else %}
+        {% elif preview_allowed %}
             <img src="{{ result_file_url }}" alt="{{ result.title }} report" class="img-fluid d-block mx-auto" style="max-height: 720px;">
         {% endif %}
         <div class="mt-3">
             <a class="btn btn-outline-primary" href="{{ result_file_url }}" target="_blank" rel="noopener noreferrer">Open Attached Report</a>
+            {% if public_certificate %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.serve_public_result_image', result_id=result.id, download=1) }}">Download</a>
+                {% if current_user.is_admin and not result.is_telegram_draft %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.download_public_certificate_original', result_id=result.id) }}">Download original</a>
+                {% endif %}
+            {% else %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.serve_group_test_result_image', test_id=result.id, download=1) }}">Download</a>
+                {% if current_user.is_admin %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.download_group_test_certificate_original', test_id=result.id) }}">Download original</a>
+                {% endif %}
+            {% endif %}
         </div>
     </div>
 </div>
 {% endif %}
+{% if not public_certificate %}{% set group_certificate_test_id = result.id %}{% endif %}
 {% include '_certificate_links.html' %}
 {% endblock %}

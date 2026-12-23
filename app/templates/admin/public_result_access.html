@@ -13,7 +13,13 @@
                 {{ form.allow_anonymous(class="form-check-input") }}
                 {{ form.allow_anonymous.label(class="form-check-label") }}
             </div>
-            <p class="text-muted">When enabled, anyone with a link can view published Public Results and their certificates. Unpublished results and Group Test results remain protected. Previously issued signed links remain valid until they expire; publicly accessible storage objects may remain available independently.</p>
+            <p class="form-text mb-3">When enabled, anyone with a link can open published Public Results.</p>
+            <div class="mb-3">
+                {{ form.certificate_protection.label(class="form-label") }}
+                {{ form.certificate_protection(class="form-select") }}
+                {% for error in form.certificate_protection.errors %}<div class="text-danger small">{{ error }}</div>{% endfor %}
+                <div class="form-text">Enabled requires watermarks and applies CAPTCHA when <a href="{{ url_for('main.turnstile_config') }}">Turnstile</a> is configured. Disabled restores unwatermarked certificate delivery and allows new originals to use the storage public-read setting. Before re-enabling, make existing originals private and clear any public CDN copies.</div>
+            </div>
             {{ form.submit(class="btn btn-primary") }}
         </form>
     </div>

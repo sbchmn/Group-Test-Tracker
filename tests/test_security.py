@@ -520,11 +520,11 @@ class SecurityTests(unittest.TestCase):
             part.paid_lab = True
             db.session.commit()
 
-        with patch("app.routes.generate_result_image_presigned_url", return_value="https://signed.example.com/image"):
+        with patch("app.public_certificates.rendered_certificate", return_value=("png", b"watermarked")):
             response = self.client.get(f"/result-image/group-test/{test_id}", follow_redirects=False)
 
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.headers.get("Location"), "https://signed.example.com/image")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data, b"watermarked")
 
     def test_public_result_image_requires_login(self):
         with self.app.app_context():
@@ -551,11 +551,11 @@ class SecurityTests(unittest.TestCase):
         self.assertIn("/login", anonymous_response.headers.get("Location", ""))
 
         self.client.post("/login", data={"username": "admin", "password": "secret"}, follow_redirects=True)
-        with patch("app.routes.generate_result_image_presigned_url", return_value="https://signed.example.com/public-image"):
+        with patch("app.public_certificates.rendered_certificate", return_value=("png", b"watermarked")):
             authed_response = self.client.get(f"/result-image/public/{public_result_id}", follow_redirects=False)
 
-        self.assertEqual(authed_response.status_code, 302)
-        self.assertEqual(authed_response.headers.get("Location"), "https://signed.example.com/public-image")
+        self.assertEqual(authed_response.status_code, 200)
+        self.assertEqual(authed_response.data, b"watermarked")
 
     def test_unpaid_member_cannot_see_group_test_results_until_paid(self):
         with self.app.app_context():
@@ -699,10 +699,10 @@ class SecurityTests(unittest.TestCase):
                 self.assertEqual(proof.status_code, 200)
                 self.assertIn('99.7%', proof.get_data(as_text=True))
                 self.assertIn(f'<iframe src="{file_url}"', proof.get_data(as_text=True))
-                with patch("app.routes.generate_result_image_presigned_url", return_value="https://signed.example.com/report.pdf"):
+                with patch("app.public_certificates.rendered_certificate", return_value=("pdf", b"watermarked")):
                     download = self.client.get(file_url)
-                self.assertEqual(download.status_code, 302)
-                self.assertEqual(download.headers["Location"], "https://signed.example.com/report.pdf")
+                self.assertEqual(download.status_code, 200)
+                self.assertEqual(download.data, b"watermarked")
             self.client.get("/logout")
 
         self.client.post("/login", data={"username": "member", "password": "secret"})
@@ -2713,6 +2713,59 @@ class SecurityTests(unittest.TestCase):
         body = response.get_data(as_text=True)
         self.assertIn("Start Command", body)
         self.assertIn("/start", body)
+
+    def test_profile_prompts_linked_user_to_start_current_telegram_bot(self):
+        from app.telegram_limits import observe_chat
+
+        with self.app.app_context():
+            db.create_all()
+            user = User(username="linked-profile", email="linked@example.com", telegram_user_id="42",
+                        telegram_chat_id="42", notification_channel="telegram")
+            user.set_password("secret")
+            db.session.add_all([user, NotificationConfig(key="telegram_bot_token", value="123456:new-token"),
+                                NotificationConfig(key="telegram_bot_username", value="ReplacementBot")])
+            db.session.commit()
+            observe_chat("123455:old-token", "42", "private", private_interaction=True)
+
+        self.client.post("/login", data={"username": "linked-profile", "password": "secret"})
+        body = self.client.get("/profile").get_data(as_text=True)
+        self.assertIn('href="https://t.me/ReplacementBot"', body)
+        self.assertIn("press Start or send /start", body)
+        self.assertNotIn("Generate Telegram Link", body)
+
+        for command in ("/start", "/start old-link"):
+            with self.subTest(command=command), patch("app.routes.send_telegram_chat_message") as send:
+                response = self.client.post("/telegram/webhook", json={"message": {
+                    "chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": command,
+                }})
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("notifications are restored", send.call_args.args[1])
+
+        body = self.client.get("/profile").get_data(as_text=True)
+        self.assertIn("current bot is ready", body)
+        self.assertNotIn("press Start or send /start", body)
+
+    def test_telegram_start_sends_profile_link_when_only_chat_id_and_username_match(self):
+        with self.app.app_context():
+            db.create_all()
+            user = User(username="legacy-link", email="legacy@example.com", telegram_chat_id="42",
+                        tg_username="legacyhandle", password_hash="fixture")
+            db.session.add_all([user, NotificationConfig(key="service_base_url", value="https://gtm.example/team")])
+            db.session.commit()
+
+        for command in ("/start", "/start old-link"):
+            with self.subTest(command=command), patch("app.routes.send_telegram_chat_message") as send:
+                response = self.client.post("/telegram/webhook", json={"message": {
+                    "chat": {"id": 42, "type": "private"}, "from": {"id": 42, "username": "legacyhandle"},
+                    "text": command,
+                }})
+                self.assertEqual(response.status_code, 200)
+                send.assert_called_once()
+                self.assertIn("Generate Telegram Link", send.call_args.args[1])
+                self.assertIn("https://gtm.example/team/profile#telegram-link", send.call_args.args[1])
+
+        with self.app.app_context():
+            self.assertIsNone(User.query.filter_by(username="legacy-link").one().telegram_user_id)
 
     def test_edit_test_image_clear_defers_object_delete_until_after_commit(self):
         with self.app.app_context():

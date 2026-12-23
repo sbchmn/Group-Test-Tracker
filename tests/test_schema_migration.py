@@ -72,6 +72,9 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertIn("discord_command_invocations", table_names)
             self.assertIn("result_analysis_runs", table_names)
             self.assertIn("result_analysis_findings", table_names)
+            self.assertIn("certificate_access_grants", table_names)
+            self.assertIn("certificate_download_audits", table_names)
+            self.assertIn("web_rate_limit_counters", table_names)
             analysis_columns = [column["name"] for column in inspector.get_columns("result_analysis_runs")]
             self.assertIn("source_sha256", analysis_columns)
             self.assertIn("lease_expires_at", analysis_columns)
@@ -147,6 +150,8 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertIn('result_analysis_runs', tables)
             self.assertIn('result_analysis_findings', tables)
             self.assertIn('telegram_interactions', tables)
+            interaction_columns = {item['name'] for item in inspector.get_columns('telegram_interactions')}
+            self.assertIn('context_json', interaction_columns)
             self.assertTrue({'bst_topics', 'bst_vendors', 'bst_events', 'bst_notices', 'bst_conversations', 'bst_messages'}.issubset(tables))
             run_indexes = {item['name'] for item in inspector.get_indexes('result_analysis_runs')}
             self.assertIn('ix_result_analysis_status_queue', run_indexes)
@@ -254,6 +259,8 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertEqual(BSTSuspension.query.one().ends_at, now + timedelta(days=1))
             self.assertEqual(BSTNotice.query.one().attempts, 1)
             self.assertEqual(db.session.get(BSTGroupDelegate, (gid, '43')).permissions, ['sellers'])
+            preferences = inspect(db.engine).get_pk_constraint('bst_review_preferences')
+            self.assertEqual(preferences['constrained_columns'], ['group_id', 'telegram_user_id'])
 
     def test_alembic_upgrade_adds_payment_review_fields(self):
         migration_dir = Path(__file__).resolve().parent.parent / 'migrations'

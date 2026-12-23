@@ -31,11 +31,11 @@ def build_queue(status, search, page, item_type='all', bst_group=None):
             case((Participation.approved.is_(True), Participation.payment_claimed_at), else_=Participation.requested_at).label('queued_at')))
     if item_type in {'all', 'analysis'}:
         query = db.session.query(literal('analysis').label('kind'), ResultAnalysisRun.id.label('id'),
-                                  func.coalesce(ResultAnalysisRun.completed_at, ResultAnalysisRun.created_at).label('queued_at')).filter(or_(
+                                  func.coalesce(ResultAnalysisRun.completed_at, ResultAnalysisRun.created_at).label('queued_at')).outerjoin(
+            PublicResult, ResultAnalysisRun.public_result_id == PublicResult.id).filter(PublicResult.outside_telegram_editor()).filter(or_(
             ResultAnalysisRun.status == 'needs_review', and_(ResultAnalysisRun.status == 'failed', ResultAnalysisRun.reviewed_at.is_(None))))
         if search:
-            query = query.outerjoin(GroupTest, ResultAnalysisRun.group_test_id == GroupTest.id).outerjoin(
-                PublicResult, ResultAnalysisRun.public_result_id == PublicResult.id).filter(or_(
+            query = query.outerjoin(GroupTest, ResultAnalysisRun.group_test_id == GroupTest.id).filter(or_(
                 GroupTest.title.ilike(f'%{search}%'), PublicResult.title.ilike(f'%{search}%'), ResultAnalysisRun.error_message.ilike(f'%{search}%')))
         queries.append(query)
     if item_type in {'all', 'bst'}:

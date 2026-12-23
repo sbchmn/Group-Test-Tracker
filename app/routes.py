@@ -868,6 +868,8 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
         return False
     document, attachment, link = _telegram_coa_source(message)
     if not attachment and not link:
+        from .telegram_coa_editor import entry_keyboard
+
         sender_id = message.get('from', {}).get('id')
         workflow = {
             'kind': 'coa_prompt', 'user': str(sender_id),
@@ -879,7 +881,7 @@ def _submit_telegram_coa(message, user, chat_id, chat_type, thread_id, assumed=F
             chat_id, 'Reply to this message with a PDF/image or a public HTTP/HTTPS COA link. '
             'You can also attach it to /submitcoa. This prompt expires in 24 hours.',
             message_thread_id=thread_id, reply_to_message_id=message.get('message_id'),
-            reply_markup={'force_reply': True, 'selective': True},
+            reply_markup=entry_keyboard(),
             continuation=workflow,
         )
         if prompt_id and message.get('from', {}).get('id'):
@@ -2431,7 +2433,7 @@ def _telegram_help_message():
         "/testing - get signup/login links for group testing\n"
         "/status <test_id> - view your request/approval status\n"
         "/join <test_id> - submit a join request for recruiting tests\n"
-        "/submitcoa <public link> - submit a COA for administrator review (or attach a PDF/image)\n"
+        "/submitcoa - submit a COA or update a Public Result (attach a PDF/image or include a public link for quick submission)\n"
         "/help - show this help message")
     ) + _telegram_help_custom_commands_block()
     credit = bot_credit(format='html')
@@ -2979,6 +2981,10 @@ def _handle_telegram_update(dispatched, config_map):
                     callback_data,
                     message_id=callback_message_id,
                 )
+            elif callback_data.startswith('ce:') and callback_message_id and callback_chat_id:
+                from .telegram_coa_editor import handle_callback
+
+                handled, callback_notice = handle_callback(callback_user, callback_query)
             elif callback_data.startswith('pr:') and callback_message_id and callback_chat_id:
                 from .telegram_interactions import find_interaction, close_public_results
                 interaction = find_interaction(
@@ -3054,6 +3060,13 @@ def _handle_telegram_update(dispatched, config_map):
     telegram_user_id = str(telegram_user_id_raw).strip() if telegram_user_id_raw is not None else ''
     text = (message.get('text') or '').strip()
     command, command_args, addressed_elsewhere = dispatched.command, dispatched.args, dispatched.addressed_elsewhere
+    potential_user = _telegram_linked_user(telegram_user_id, chat_id if chat_type == 'private' else None)
+    if not command and not from_user.get('is_bot') and not message.get('sender_chat'):
+        from .telegram_coa_editor import handle_input
+
+        if handle_input(potential_user, message):
+            db.session.commit()
+            return jsonify({'ok': True})
     from .bst_bot import handle_message as handle_bst_message
     from .bst_moderation import moderate
     if not from_user.get('is_bot') and not addressed_elsewhere and handle_bst_message(message, command, command_args):
@@ -3071,7 +3084,6 @@ def _handle_telegram_update(dispatched, config_map):
         db.session.commit()
         return jsonify({'ok': True})
     normalized_command_text = f'{command} {command_args}'.strip() if command else text
-    potential_user = _telegram_linked_user(telegram_user_id, chat_id if chat_type == 'private' else None)
     if command == '/submitcoa' and _builtin_submitcoa_scope_allowed(chat_id, chat_type, message_thread_id):
         if potential_user is None:
             send_telegram_chat_message(chat_id, 'Your Telegram account must be linked before submitting a COA.', message_thread_id=message_thread_id)
@@ -3114,7 +3126,7 @@ def _handle_telegram_update(dispatched, config_map):
                 prompt.next_attempt_at = None
         db.session.commit()
         return jsonify({'ok': True})
-    if not command and _telegram_coa_watch_allowed(chat_id, chat_type, message_thread_id):
+    if not command and not message.get('ephemeral_message_id') and _telegram_coa_watch_allowed(chat_id, chat_type, message_thread_id):
         document, attachment, link = _telegram_coa_source(message)
         supported_document = (not document or str(document.get('mime_type') or '').startswith('image/')
                               or document.get('mime_type') == 'application/pdf'
@@ -3377,7 +3389,13 @@ def _public_result_login_redirect():
 
 
 def _check_public_result_publication(result):
-    if result.publication_status != 'published' and not (current_user.is_authenticated and current_user.is_admin):
+    if result.publication_status == 'published':
+        return
+    if result.is_telegram_draft:
+        if not (current_user.is_authenticated and current_user.is_active
+                and (current_user.id == result.created_by or (current_user.is_admin and result.publication_status == 'coa_review'))):
+            abort(404)
+    elif not (current_user.is_authenticated and current_user.is_admin):
         abort(404)
 
 
@@ -4094,7 +4112,7 @@ def _analysis_target(target_type, target_id):
     if target_type == 'group-test':
         return GroupTest.query.get_or_404(target_id)
     if target_type == 'public-result':
-        return PublicResult.query.get_or_404(target_id)
+        return PublicResult.query.filter(PublicResult.outside_telegram_editor()).filter_by(id=target_id).first_or_404()
     abort(404)
 
 
@@ -4184,7 +4202,7 @@ def queue_result_analysis(target_type, target_id, source_kind):
 @login_required
 @admin_required
 def review_result_analysis(run_id):
-    run = ResultAnalysisRun.query.get_or_404(run_id)
+    run = _web_result_analysis_run(run_id)
     return render_template('admin/result_analysis_review.html', run=run, target=run.target)
 
 
@@ -4192,7 +4210,7 @@ def review_result_analysis(run_id):
 @login_required
 @admin_required
 def acknowledge_result_analysis_failure(run_id):
-    run = ResultAnalysisRun.query.get_or_404(run_id)
+    run = _web_result_analysis_run(run_id)
     if run.status != 'failed':
         flash('Only failed result-analysis runs can be acknowledged.', 'warning')
     elif run.reviewed_at is not None:
@@ -4209,7 +4227,7 @@ def acknowledge_result_analysis_failure(run_id):
 @login_required
 @admin_required
 def apply_result_analysis(run_id):
-    run = ResultAnalysisRun.query.get_or_404(run_id)
+    run = _web_result_analysis_run(run_id)
     decisions = {}
     for finding in run.findings:
         decisions[finding.id] = {
@@ -4231,6 +4249,13 @@ def apply_result_analysis(run_id):
     if run.group_test_id:
         return redirect(url_for('main.edit_test', test_id=run.group_test_id))
     return redirect(url_for('main.edit_public_result', result_id=run.public_result_id))
+
+
+def _web_result_analysis_run(run_id):
+    run = ResultAnalysisRun.query.get_or_404(run_id)
+    if run.public_result and run.public_result.is_telegram_draft:
+        abort(404)
+    return run
 
 
 @main_bp.route('/admin/manage-participants/<int:test_id>')
@@ -5007,7 +5032,7 @@ def _telegram_command_menu_entries(include_groups=False):
         'status': 'View your status for a test',
         'join': 'Request to join a recruiting test',
         'publicresults': 'Browse published public results',
-        'submitcoa': 'Submit a COA for administrator review',
+        'submitcoa': 'Submit a COA or update a Public Result',
         'bst': 'Apply to sell or view your BST applications',
         'bstadmin': 'Manage BST topics and vendors (admins)',
     }
@@ -6617,7 +6642,7 @@ def manage_public_results():
         result_link = (form.results_link.data or '').strip()
         if not result_link and not (upload_file and upload_file.filename):
             flash('Provide a results link or upload an image/PDF.', 'danger')
-            public_results = PublicResult.query.order_by(PublicResult.posted_at.desc()).all()
+            public_results = PublicResult.query.filter(PublicResult.outside_telegram_editor()).order_by(PublicResult.posted_at.desc()).all()
             return render_template(
                 'admin/public_results.html',
                 form=form,
@@ -6630,7 +6655,7 @@ def manage_public_results():
                 uploaded_image_key = upload_result_image(upload_file, 'public-results')
             except (StorageConfigurationError, StorageUploadError) as exc:
                 flash(str(exc), 'danger')
-                public_results = PublicResult.query.order_by(PublicResult.posted_at.desc()).all()
+                public_results = PublicResult.query.filter(PublicResult.outside_telegram_editor()).order_by(PublicResult.posted_at.desc()).all()
                 return render_template(
                     'admin/public_results.html',
                     form=form,
@@ -6658,7 +6683,7 @@ def manage_public_results():
         flash('Public result created.', 'success')
         return redirect(url_for('main.manage_public_results'))
 
-    public_results = PublicResult.query.order_by(PublicResult.posted_at.desc()).all()
+    public_results = PublicResult.query.filter(PublicResult.outside_telegram_editor()).order_by(PublicResult.posted_at.desc()).all()
     return render_template(
         'admin/public_results.html',
         form=form,
@@ -6687,7 +6712,7 @@ def public_result_access_settings():
 @login_required
 @admin_required
 def edit_public_result(result_id):
-    result_query = PublicResult.query.filter_by(id=result_id)
+    result_query = PublicResult.query.filter(PublicResult.outside_telegram_editor()).filter_by(id=result_id)
     if request.method == 'POST':
         result_query = result_query.with_for_update()
     result = result_query.first_or_404()
@@ -6718,7 +6743,7 @@ def edit_public_result(result_id):
                 new_key = upload_result_image(upload_file, 'public-results')
             except (StorageConfigurationError, StorageUploadError) as exc:
                 flash(str(exc), 'danger')
-                public_results = PublicResult.query.order_by(PublicResult.posted_at.desc()).all()
+                public_results = PublicResult.query.filter(PublicResult.outside_telegram_editor()).order_by(PublicResult.posted_at.desc()).all()
                 return render_template(
                     'admin/public_results.html',
                     form=form,
@@ -6752,7 +6777,7 @@ def edit_public_result(result_id):
         flash('Public result updated.', 'success')
         return redirect(url_for('main.manage_public_results'))
 
-    public_results = PublicResult.query.order_by(PublicResult.posted_at.desc()).all()
+    public_results = PublicResult.query.filter(PublicResult.outside_telegram_editor()).order_by(PublicResult.posted_at.desc()).all()
     return render_template(
         'admin/public_results.html',
         form=form,
@@ -6769,7 +6794,7 @@ def edit_public_result(result_id):
 @login_required
 @admin_required
 def delete_public_result(result_id):
-    result = PublicResult.query.get_or_404(result_id)
+    result = PublicResult.query.filter(PublicResult.outside_telegram_editor()).filter_by(id=result_id).first_or_404()
     title = result.title
     queue_target_file_deletions(result)
     db.session.delete(result)

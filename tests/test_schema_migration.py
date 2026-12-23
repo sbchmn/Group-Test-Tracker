@@ -147,6 +147,8 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertIn('result_analysis_runs', tables)
             self.assertIn('result_analysis_findings', tables)
             self.assertIn('telegram_interactions', tables)
+            interaction_columns = {item['name'] for item in inspector.get_columns('telegram_interactions')}
+            self.assertIn('context_json', interaction_columns)
             self.assertTrue({'bst_topics', 'bst_vendors', 'bst_events', 'bst_notices', 'bst_conversations', 'bst_messages'}.issubset(tables))
             run_indexes = {item['name'] for item in inspector.get_indexes('result_analysis_runs')}
             self.assertIn('ix_result_analysis_status_queue', run_indexes)

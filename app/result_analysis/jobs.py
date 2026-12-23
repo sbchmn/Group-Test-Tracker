@@ -6,7 +6,7 @@ from sqlalchemy import or_
 
 from .. import db
 from ..saas import subscription_access_allowed
-from ..models import ResultAnalysisRun
+from ..models import PublicResult, ResultAnalysisRun, ResultAttachment
 from .providers import build_provider
 from .providers.base import ProviderError
 from .diagnostics import append_provider_diagnostic
@@ -64,6 +64,9 @@ def _target_context(run):
 
 
 def _fail_run(run, code, message, transient=False):
+    if _discarded_draft_source(run):
+        _skip_removed_source(run)
+        return
     run.error_code = str(code or 'analysis_failed')[:60]
     run.error_message = str(message or 'Analysis failed.')[:500]
     run.lease_token = None
@@ -76,6 +79,33 @@ def _fail_run(run, code, message, transient=False):
         run.completed_at = datetime.utcnow()
         if run.public_result and run.public_result.submission_platform == 'telegram':
             run.public_result.publication_status = 'failed'
+    db.session.commit()
+
+
+def _refresh_draft(run):
+    if run.public_result and run.public_result.submission_platform == PublicResult.TELEGRAM_DRAFT:
+        try:
+            from ..telegram_coa_editor import refresh_for_analysis
+
+            refresh_for_analysis(run)
+        except Exception:
+            db.session.rollback()
+            current_app.logger.exception('Unable to refresh the Telegram draft card for run %s', run.id)
+
+
+def _discarded_draft_source(run):
+    if (run.attachment_id is None or not run.public_result
+            or run.public_result.submission_platform != PublicResult.TELEGRAM_DRAFT):
+        return False
+    attachment = db.session.get(ResultAttachment, run.attachment_id, with_for_update=True, populate_existing=True)
+    return attachment is None or attachment.removed_at is not None
+
+
+def _skip_removed_source(run):
+    run.status = 'superseded'
+    run.completed_at = datetime.utcnow()
+    run.lease_token = None
+    run.lease_expires_at = None
     db.session.commit()
 
 
@@ -113,8 +143,12 @@ def process_run(run):
                 run.lease_token = None
                 run.lease_expires_at = None
                 db.session.commit()
+                _refresh_draft(run)
                 return run
         extraction = provider.analyze(document, _target_context(run))
+        if _discarded_draft_source(run):
+            _skip_removed_source(run)
+            return run
         persist_extraction(run, extraction)
         if run.public_result and run.public_result.submission_platform == 'telegram':
             run.public_result.publication_status = 'needs_review'
@@ -151,6 +185,8 @@ def process_run(run):
         )
         current_app.logger.warning('Result analysis run %s failed with %s', run.id, exc.__class__.__name__)
         _fail_run(run, 'analysis_internal_error', 'The analysis worker encountered an internal error.')
+    if run.status in {'needs_review', 'failed'}:
+        _refresh_draft(run)
     return run
 
 

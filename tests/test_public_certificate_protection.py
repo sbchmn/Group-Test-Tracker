@@ -16,7 +16,6 @@ from werkzeug.datastructures import FileStorage
 
 from app import create_app, db
 from app.models import CertificateAccessGrant, CertificateDownloadAudit, GroupTest, NotificationConfig, PublicResult, User
-from app.public_certificates import _viewer_code, _watermark
 from app.result_analysis.service import enqueue_analysis
 from app.result_analysis.settings import get_analysis_settings
 from app.result_analysis.sources import acquire_run_source
@@ -94,6 +93,8 @@ def _grant(client, file_url):
 
 
 def test_admin_can_look_up_inactive_viewer_by_code_or_full_watermark(certificate_site):
+    from app.public_certificates import _viewer_code, _watermark
+
     app, _, (result_id, _, _), _, _ = certificate_site
     with app.app_context():
         viewer = User.query.filter_by(username='member-one').one()

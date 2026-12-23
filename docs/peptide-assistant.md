@@ -10,7 +10,7 @@ flask --app app peptide-catalog --details
 flask --app app peptide-catalog --backfill
 ```
 
-Restart the web app, Telegram worker and Discord gateway. Request Discord command synchronization in the existing bot configuration so that `/learn` appears. Review any existing custom command called `learn` before upgrading. The new built-in takes precedence. See the [bot setup instructions](../README.md#tag-pages-and-public-result-conversations) for provider keys, chat and thread scopes, private delivery and usage limits.
+Restart the web app, Telegram worker and Discord gateway. Request Discord command synchronization in the existing bot configuration so that `/learn` and the **Learn fact** message action appear. Review any existing custom command called `learn` before upgrading. The new built-in takes precedence. See the [bot setup instructions](../README.md#tag-pages-and-public-result-conversations) for provider keys, chat and thread scopes, private delivery and usage limits.
 
 Start with a staging chat. Mention the bot with “Any Tirz COAs?”, then “Just the 30s from Shed GB 3”, “What about R30?” and “How did it turn out?”. Verify the product, batch, reported values and result and tag links against the website. A new, independent question starts a new search. Replies select the original exchange. Follow-up mentions use the most recent turn for that user in that chat and thread for up to 15 minutes. Check with a second user and another thread. Try a withdrawn report and a hidden tag before testing callbacks. Verify Telegram private messages and Discord DMs with real accounts, then check normal sign-in, verification, watermark and download behavior.
 
@@ -18,7 +18,13 @@ Start with a staging chat. Mention the bot with “Any Tirz COAs?”, then “Ju
 
 Open **Admin → Settings → Result Analysis → Public bot facts**. Enter one public statement, including a group or batch name when applicable. Select **Publish fact**. Expand **Edit or delete** to save a correction or confirm deletion. This form saves independently of provider settings. Save pending provider edits first. Only active application admins may manage facts. Changes apply to both bots immediately. No example facts ship in the database.
 
-A linked application admin can also send the following commands in a Telegram private conversation. In Discord use the slash command's `fact` option. Discord replies to the command are ephemeral.
+In groups enabled for public results, **either a group admin or a linked, active GTM admin** can teach both bots. Telegram verifies the sender as a creator or administrator. Discord checks the Administrator permission. A GTM admin can teach without either platform role. Direct messages, listing and withdrawing facts require a linked, active GTM admin.
+
+**Review the public results allowlist before enabling group access.** If any group can use public results, an admin of any such group can publish facts across both bots. Limit access to trusted groups and servers.
+
+- On Telegram, type `/learn@BotName` followed by the fact, or reply with just `/learn@BotName` to a message. To teach a forward, forward it into the chat first and reply to that copy. The bot uses the text or caption. Text typed after the command takes precedence. Forwarding alone never teaches the bot. Anonymous admin commands are ignored.
+- In Discord, use the slash command’s `fact` option or open **Apps → Learn fact** on a message or forwarded copy.
+- The bot edits one group reply with the outcome and sends no private confirmation. Cleanup is scheduled after 30 seconds for the status and the Telegram command. Give the Telegram bot permission to delete messages and keep the worker running. Discord interactions have no separate command message. The source message stays in place.
 
 ```text
 /learn Shed GB#3 had M/P/E for the items that reached MOQ. Reta, Tirz, and GHK-Cu reached MOQ.

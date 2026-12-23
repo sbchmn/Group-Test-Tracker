@@ -155,3 +155,136 @@ def test_scoped_fact_followup_disambiguation_and_ai_topic(app):
         assert 'GHK-Cu' not in repr(call.call_args)
         assert ask('two', 'dc:3', 'Which ones qualified?', reply=5) is None
         assert 'Selank' in ask('one', 'dc:2', 'What about GB4?', reply=5).text
+
+
+def test_group_teaching_and_cleanup(app):
+    from datetime import datetime, timedelta, timezone
+
+    from app.telegram_interactions import cleanup_due_interactions
+    from tests.telegram_fixtures import TelegramWorkflowClient, telegram_update
+
+    link()
+    app.test_client_class = TelegramWorkflowClient
+    client = app.test_client()
+    db.session.add_all(
+        [
+            NotificationConfig(key='telegram_bot_username', value='BotName'),
+            NotificationConfig(key='telegram_bot_token', value='123:fixture'),
+            NotificationConfig(key='telegram_webhook_secret', value='test'),
+            NotificationConfig(key='builtin_publicresults_allowed_chat_ids', value='-100'),
+        ]
+    )
+    db.session.commit()
+    calls = []
+
+    def api(method, payload, **kwargs):
+        calls.append((method, payload))
+        return True, {'ok': True, 'result': {'message_id': 700 + len(calls)}}
+
+    def post(sender, mid, text='/learn@BotName', chat=-100, **extra):
+        message = {
+            'message_id': mid,
+            'text': text,
+            'chat': {'type': 'supergroup', 'id': chat},
+            'from': {'id': sender},
+            'message_thread_id': 12,
+            **extra,
+        }
+        assert (
+            client.post(
+                '/telegram/webhook',
+                json=telegram_update({'message': message}),
+                headers={'X-Telegram-Bot-Api-Secret-Token': 'test'},
+            ).status_code
+            == 200
+        )
+
+    forward = {'type': 'hidden_user', 'sender_user_name': 'Private', 'date': 1767225600}
+    with (
+        patch('app.notifications._telegram_api_post', side_effect=api),
+        patch('app.bst_service._telegram_api_post') as member,
+    ):
+        post(13, 20, '/learn@BotName ' + HISTORY)
+        member.assert_not_called()
+        assert PublicBotFact.query.one().body == HISTORY
+        assert [m for m, _ in calls] == ['sendMessage', 'editMessageText']
+        assert calls[0][1]['message_thread_id'] == 12
+        assert calls[1][1]['message_id'] == 701 and 'Published' in calls[1][1]['text']
+        cleanup_due_interactions(datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=31))
+        assert {p['message_id'] for m, p in calls if m == 'deleteMessage'} == {20, 701}
+        member.return_value = True, {'result': {'user': {'id': 42, 'is_bot': False}, 'status': 'administrator'}}
+        post(42, 21, reply_to_message={'message_id': 10, 'forward_origin': forward, 'caption': TESTING})
+        assert PublicBotFact.query.filter_by(body=TESTING).one().created_by is None
+        post(13, 22, reply_to_message={'message_id': 11, 'text': 'forget 1'})
+        assert PublicBotFact.query.filter_by(body='forget 1').count() == 1
+        post(42, 23, '/learn forget 1')
+        member.return_value = False, {}
+        post(44, 24, '/learn Denied')
+        post(13, 25, '/learn Forwarded command', forward_origin=forward)
+        post(13, 26, '/learn Wrong scope', chat=-200)
+        assert PublicBotFact.query.count() == 3
+        member.return_value = True, {'result': {'user': {'id': 44, 'is_bot': False}, 'status': 'member'}}
+        post(44, 27, reply_to_message={'message_id': 14, 'text': 'Denied'})
+        assert 'Only a group admin' in calls[-1][1]['text']
+        post(13, 28, '/learn Typed fact', reply_to_message={'message_id': 15, 'text': 'Ignored text'})
+        assert {row.body for row in PublicBotFact.query} == {TESTING, HISTORY, 'forget 1', 'Typed fact'}
+        post(13, 29, reply_to_message={'message_id': 16})
+        assert 'Please supply' in calls[-1][1]['text']
+        cleanup_due_interactions(datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(seconds=31))
+        assert all(p['chat_id'] == '-100' and 'ephemeral_message_parameters' not in p for _, p in calls)
+        assert {p['message_id'] for m, p in calls if m == 'deleteMessage' and p['message_id'] < 700} == {
+            20,
+            21,
+            22,
+            23,
+            24,
+            27,
+            28,
+            29,
+        }
+
+
+def test_discord_server_teaching(app):
+    import discord
+
+    from app import discord_bot
+
+    link()
+
+    async def run():
+        bot = discord_bot.DiscordBot(command_prefix='!', intents=discord.Intents.none())
+        bot._register_static_commands()
+        command = bot.tree.get_command('learn')
+        menu = bot.tree.get_command('Learn fact', type=discord.AppCommandType.message)
+        assert discord_bot._command_scope_owned([menu], {'Learn fact'}, set())
+        other = SimpleNamespace(type=discord.AppCommandType.message, name='Other', id=1)
+        assert not discord_bot._command_scope_owned([other], {'Other'}, set())
+        status = AsyncMock()
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=55),
+            guild_id=10,
+            channel_id=20,
+            permissions=SimpleNamespace(administrator=False),
+            original_response=AsyncMock(return_value=status),
+        )
+        with (
+            patch.object(discord_bot, '_defer', return_value=True) as defer,
+            patch.object(discord_bot, '_edit_response', return_value=True) as edit,
+        ):
+            await command.callback(interaction, 'Denied')
+            assert 'Only' in edit.call_args.kwargs['content']
+            interaction.permissions.administrator = True
+            await menu.callback(
+                interaction, SimpleNamespace(message_snapshots=[SimpleNamespace(content=TESTING)])
+            )
+            assert 'Published' in edit.call_args.kwargs['content']
+            interaction.permissions.administrator = False
+            interaction.user.id = 14
+            await command.callback(interaction, HISTORY)
+            assert 'Published' in edit.call_args.kwargs['content']
+            assert not defer.call_args.kwargs['ephemeral']
+            status.delete.assert_awaited_with(delay=30)
+
+    with patch.object(discord_bot, 'APP', app):
+        asyncio.run(run())
+    assert {row.body for row in PublicBotFact.query} == {TESTING, HISTORY}

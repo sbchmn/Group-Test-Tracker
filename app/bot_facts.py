@@ -11,19 +11,31 @@ from .peptides import BATCH, norm
 
 HELP = (
     'Use /learn followed by a fact safe to publish in every enabled chat on both platforms. '
+    'On Telegram, reply /learn to a message or forwarded copy. '
     'Use /learn list or /learn forget ID to review or withdraw a fact.'
 )
 DENIED = 'Only a linked, active application administrator can manage public bot facts.'
 
 
-def manage(platform, sender, instruction):
+def manage(platform, sender, instruction, *, source=False, check_group_admin=None):
     identity = {'tg': User.telegram_user_id, 'dc': User.discord_user_id}[platform]
     admin = User.query.filter(
         identity == str(sender), User.is_active.is_(True), User.is_admin.is_(True)
     ).first()
-    if not admin or not sender:
-        return DENIED
     body = ' '.join((instruction or '').split())
+    if not sender:
+        return DENIED
+    if not admin:
+        if check_group_admin is None:
+            return DENIED
+        if not check_group_admin():
+            return 'Only a group admin or a linked, active GTM admin can teach public facts.'
+        if not source and (not body or re.match(r'^(?:list|forget|help)\b', body, re.IGNORECASE)):
+            return ('Use /learn with public text or select a message to teach both bots. '
+                    'Listing and withdrawing facts requires a linked GTM admin.')
+    # Selected messages are literal data, never management instructions.
+    if source or not admin:
+        return _publish_authorized(admin, body)
     active = PublicBotFact.query
     if not body or body.casefold() == 'help':
         return HELP
@@ -52,19 +64,24 @@ def remove(row):
 
 
 def publish(admin, body, row=None):
-    body = ' '.join(body.split())
     if not admin.is_active or not admin.is_admin:
         return DENIED
+    return _publish_authorized(admin, body, row)
+
+
+def _publish_authorized(admin, body, row=None):
+    body = ' '.join(body.split())
+    author_id = admin.id if admin else None
     if not body or len(body) > 600 or re.search(r'https?://|www\.|@|<[#&!]|^/', body, re.I):
         return 'Please supply a public fact of up to 600 characters without links, commands or mentions.'
     digest = sha256(body.casefold().encode()).hexdigest()
     existing = PublicBotFact.query.filter_by(fingerprint=digest).first()
     if existing and (row is None or existing.id != row.id):
         return f'Fact #{existing.id} is already public.'
-    fact = row or PublicBotFact(created_by=admin.id)
+    fact = row or PublicBotFact(created_by=author_id)
     fact.body = body
     fact.fingerprint = digest
-    fact.updated_by = admin.id
+    fact.updated_by = author_id
     db.session.add(fact)
     try:
         db.session.flush()
@@ -77,7 +94,8 @@ def publish(admin, body, row=None):
     except IntegrityError:
         db.session.rollback()
         return 'That fact was already submitted.'
-    return f'Published fact #{fact.id} for both bots. To withdraw it, use /learn forget {fact.id}.'
+    confirmation = f'Published fact #{fact.id} for both bots.'
+    return confirmation + (f' To withdraw it, use /learn forget {fact.id}.' if admin else '')
 
 
 TOPICS = {

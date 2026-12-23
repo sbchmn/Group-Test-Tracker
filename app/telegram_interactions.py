@@ -101,7 +101,7 @@ def queue_message_cleanup(chat_id, message_id, *, commit=True, outcome=None, rec
 def cleanup_due_interactions(now=None):
     now = now or datetime.utcnow()
     due = TelegramInteraction.query.filter(
-        TelegramInteraction.kind.in_(['publicresults', 'coa_cleanup', 'coa_editor']),
+        TelegramInteraction.kind.in_(['publicresults', 'learn', 'coa_cleanup', 'coa_editor']),
         TelegramInteraction.cleanup_complete.is_(False),
         or_(TelegramInteraction.expires_at <= now, TelegramInteraction.closed_at.is_not(None)),
         or_(TelegramInteraction.next_attempt_at.is_(None), TelegramInteraction.next_attempt_at <= now),

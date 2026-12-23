@@ -3135,13 +3135,19 @@ def _handle_telegram_update(dispatched, config_map):
     normalized_command_text = f'{command} {command_args}'.strip() if command else text
     if command == '/learn':
         from .bot_facts import manage
-        if message.get('sender_chat') or not entitlement_enabled('result_analysis'):
+        from .telegram_learn import group_learn, learn_input
+
+        if (not telegram_user_id or message.get('sender_chat') or message.get('via_bot')
+                or message.get('forward_origin') or message.get('forward_date')
+                or message.get('is_automatic_forward') or not entitlement_enabled('result_analysis')):
             return jsonify({'ok': True})
-        if chat_type == 'private' and telegram_user_id and chat_id == telegram_user_id:
-            response = manage('tg', telegram_user_id, command_args)
-        else:
-            response = 'Send /learn to the bot privately to manage public facts.'
-        send_telegram_chat_message(chat_id, response, message_thread_id=message_thread_id)
+        instruction, source = learn_input(message, command_args)
+        if chat_type == 'private' and chat_id == telegram_user_id:
+            response = manage('tg', telegram_user_id, instruction, source=source)
+            send_telegram_chat_message(chat_id, response, message_thread_id=message_thread_id)
+        elif (chat_type in {'group', 'supergroup'} and _builtin_publicresults_enabled()
+              and _builtin_publicresults_scope_allowed(chat_id, chat_type, message_thread_id)):
+            group_learn(chat_id, message_thread_id, telegram_user_id, message['message_id'], instruction, source)
         return jsonify({'ok': True})
     if command == '/submitcoa' and _builtin_submitcoa_scope_allowed(chat_id, chat_type, message_thread_id):
         if potential_user is None:

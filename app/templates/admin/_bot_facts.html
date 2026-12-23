@@ -4,7 +4,7 @@
             <h5 class="mb-0" id="facts-heading">Public bot facts</h5>
             <span class="badge text-bg-secondary">{{ facts|length }} published</span>
         </div>
-        <p class="text-muted small">Telegram and Discord can quote these facts in any enabled chat. Include the group or batch name and leave out private test information. The bots only learn from admins.</p>
+        <p class="text-muted small">Telegram and Discord can quote these facts in any enabled chat. Include the group or batch name and leave out private test information. In groups enabled for public results, either a group admin or a linked GTM admin can publish facts with /learn. Limit group access to trusted chats.</p>
         <form method="post" action="{{ url_for('main.manage_bot_facts') }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <input type="hidden" name="action" value="add">

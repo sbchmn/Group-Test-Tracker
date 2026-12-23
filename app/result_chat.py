@@ -14,9 +14,11 @@ from .models import NotificationConfig, PublicResult, ResultAttachment, ResultCh
 from .peptides import AMOUNT, BATCH, amount, configured, contains, norm
 from .product_index import candidates, eligible, tags
 from .result_analysis.providers.registry import build_provider
-from .result_analysis.settings import provider_config
+from .result_analysis.diagnostics import append_provider_diagnostic
+from .result_analysis.settings import PROVIDERS, ProviderConfigurationError, provider_config
 from .result_attachments import public_certificate_contexts
 from .result_intent import (
+    IntentError,
     PROMPT,
     REPORTS,
     interpret,
@@ -457,7 +459,25 @@ def ask(scope, user, question='', reply=None, choice=None, mentioned=False):
         try:
             ai = _parse(question, config.get('qa_model'), hints=hints, settings=config)
         except Exception as exc:
-            current_app.logger.warning('Public result parser unavailable (%s)', type(exc).__name__)
+            provider = (config.get('result_analysis_provider') or 'openai').strip().lower()
+            if provider not in PROVIDERS:
+                provider = 'openai'
+            if isinstance(exc, ProviderConfigurationError):
+                reason = exc.reason
+            elif isinstance(exc, IntentError):
+                reason = str(exc)
+            elif isinstance(exc, TimeoutError):
+                reason = 'timeout'
+            else:
+                reason = 'provider_error'
+            # Never send the original exception, completion or chat text to diagnostics.
+            current_app.logger.warning(
+                'Public result parser fallback provider=%s reason=%s type=%s',
+                provider,
+                reason,
+                type(exc).__name__,
+            )
+            append_provider_diagnostic(provider, 'public_result_parser', None, reason)
             ai = {}
         query = bot_facts.lookup(text, cat, context, ai)
         if query is None:

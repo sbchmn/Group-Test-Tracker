@@ -420,3 +420,56 @@ def test_accepted_certificate_precision(app):
     answer = question('How did T30 from Shed GB3 turn out?')
     assert '<0.050 EU/mL' in answer.text and 'secret' not in answer.text
     assert 'https://example.org/public-results/1' in dict(answer.links).values()
+
+
+def test_provider_optional_fields_and_preserved_intent(app):
+    from app.result_intent import validate
+
+    parsed = validate(
+        '{"action":" Certificates ","strength":30,"batch":3,"terms":"T30",'
+        '"unit":null,"vendor":null,"tags":null,"subjects":null,'
+        '"compounds":[{"name":"tirzepatide","source_span":"T30"}]}'
+    )
+    assert parsed['strength'] == '30' and parsed['batch'] == '3'
+    assert parsed['terms'] == ['T30'] and parsed['tags'] == []
+    assert parsed['alias'] == 'T30' and parsed['candidate'] == 'tirzepatide'
+    answer = question('Shed GB3 T30', '{"action":"certificates","strength":30,"compounds":null,"vendor":null}')
+    assert '2 certificates' in answer.text and '99.1%' not in answer.text
+
+
+def test_parser_failure_reasons_are_safe(app, tmp_path, caplog):
+    from app.models import NotificationConfig
+
+    path = tmp_path / 'diagnostics.log'
+    app.config['RESULT_ANALYSIS_DIAGNOSTIC_LOG_PATH'] = str(path)
+    with patch.dict('os.environ', {'OPENAI_API_KEY': ''}):
+        for payload, reason in [
+            ('{"action":"private-marker"}', 'invalid_action'),
+            ('{"action":"search","terms":{"private-marker":1}}', 'invalid_terms'),
+            ('private-marker', 'invalid_json'),
+            ('{"action":"search","compounds":[false]}', 'invalid_compounds'),
+        ]:
+            answer = question('T30 from Shed GB3 private-marker', payload)
+            assert '99.1%' in answer.text
+            assert reason in caplog.text and reason in path.read_text()
+        NotificationConfig.query.filter_by(key='result_analysis_openai_api_key').one().value = ''
+        db.session.commit()
+        answer = question('Shed GB3 T30')
+        assert '99.1%' in answer.text
+        assert 'missing_api_key' in caplog.text and 'missing_api_key' in path.read_text()
+    assert 'private-marker' not in caplog.text + path.read_text()
+
+
+def test_provider_failure_is_not_a_validation_error(app, tmp_path, caplog):
+    from app.models import NotificationConfig
+
+    path = tmp_path / 'diagnostics.log'
+    app.config['RESULT_ANALYSIS_DIAGNOSTIC_LOG_PATH'] = str(path)
+    with patch('app.result_chat.build_provider', side_effect=ValueError('private-marker')):
+        assert '99.1%' in ask('scope', 'tg:1', 'Shed GB3 T30', mentioned=True).text
+    assert 'provider_error' in caplog.text
+    db.session.add(NotificationConfig(key='result_analysis_openai_enabled', value='false'))
+    db.session.commit()
+    assert '99.1%' in question('Shed GB3 T30').text
+    assert 'provider_disabled' in caplog.text
+    assert 'private-marker' not in caplog.text + path.read_text()

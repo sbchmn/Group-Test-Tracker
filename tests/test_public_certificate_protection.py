@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import subprocess
 from unittest.mock import Mock
 from urllib.parse import parse_qs
 from uuid import uuid4
@@ -234,7 +235,7 @@ def test_admin_originals_keep_exact_bytes_and_audit_access(certificate_site, mon
     assert member.get(f'/result-image/public/{result}').status_code == 404
 
 
-def test_replacement_bypasses_cached_version_and_failure_never_sends_original(certificate_site, monkeypatch):
+def test_replacement_bypasses_cached_version_and_failure_never_sends_original(certificate_site, monkeypatch, caplog):
     app, _, (result, _, _), objects, storage = certificate_site
     cover = f'/result-image/public/{result}'
     client = app.test_client()
@@ -254,6 +255,54 @@ def test_replacement_bypasses_cached_version_and_failure_never_sends_original(ce
     assert response.headers['Cache-Control'] == 'private, no-store'
     assert storage.call_args.args[0] == 'replacement.pdf'
     assert not sign.called
+    assert 'reason=renderer_failed renderer_status=1' in caplog.text
+
+
+def test_unwritable_default_cache_uses_private_temporary_directory(certificate_site, monkeypatch, tmp_path):
+    app, _, (result, _, _), _, storage = certificate_site
+    instance = tmp_path / 'read-only-instance'
+    instance.write_bytes(b'')
+    monkeypatch.setattr(app, 'instance_path', str(instance))
+    monkeypatch.setattr('app.public_certificates.tempfile.gettempdir', lambda: str(tmp_path))
+    app.config['CERTIFICATE_CACHE_DIR'] = ''
+    client = app.test_client()
+    cover = f'/result-image/public/{result}'
+    _grant(client, cover)
+    response = client.get(cover)
+    assert response.status_code == 200
+    fallback, = tmp_path.glob('gtm-certificates-*')
+    assert fallback.stat().st_mode & 0o777 == 0o700
+    assert client.get(cover).data == response.data
+    storage.assert_called_once()
+
+
+def test_explicit_nonprivate_cache_is_reported(certificate_site, tmp_path, caplog):
+    app, _, (result, _, file_id), _, storage = certificate_site
+    directory = tmp_path / 'nonprivate'
+    directory.mkdir()
+    directory.chmod(0o755)
+    app.config['CERTIFICATE_CACHE_DIR'] = str(directory)
+    client = app.test_client()
+    path = f'/result-attachments/{file_id}'
+    _grant(client, path)
+    assert client.get(path).status_code == 503
+    assert f'Public Result {result} attachment={file_id} reason=cache_not_private' in caplog.text
+    storage.assert_not_called()
+
+
+def test_renderer_dependency_error_is_logged_without_stderr(certificate_site, monkeypatch, caplog):
+    app, _, (_, _, file_id), _, _ = certificate_site
+    error_text = b'ImportError: internal deployment pathname'
+    run = Mock(side_effect=subprocess.CalledProcessError(1, 'renderer', stderr=error_text))
+    monkeypatch.setattr('app.public_certificates.subprocess.run', run)
+    monkeypatch.setenv('LD_LIBRARY_PATH', '/opt/runtime')
+    client = app.test_client()
+    path = f'/result-attachments/{file_id}'
+    _grant(client, path)
+    assert client.get(path).status_code == 503
+    assert 'reason=renderer_dependency_unavailable renderer_status=1' in caplog.text
+    assert error_text.decode() not in caplog.text
+    assert run.call_args.kwargs['env']['LD_LIBRARY_PATH'] == '/opt/runtime'
 
 
 def test_public_storage_opt_out_is_explicit_and_admin_only(certificate_site, monkeypatch):
@@ -318,7 +367,7 @@ def test_preflight_flags_an_original_readable_without_credentials(certificate_si
     app, _, (result, _, _), _, _ = certificate_site
     monkeypatch.setattr('app.public_certificates.rendered_certificate', lambda *args: ('pdf', b'derivative'))
     monkeypatch.setattr('app.public_certificates.result_file_is_public', lambda key: key == 'legacy.pdf')
-    report = app.test_cli_runner().invoke(args=['check-public-certificates'])
+    report = app.test_cli_runner().invoke(args=['check-public-certificates', '--result-id', str(result)])
     assert report.exit_code == 1
     assert f'Original is publicly readable for Public Result #{result}' in report.output
     assert 'Checked 2 certificates. 1 failed.' in report.output

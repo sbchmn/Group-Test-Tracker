@@ -3493,7 +3493,8 @@ def serve_result_attachment(attachment_id):
             challenge = _certificate_verification_redirect()
             if challenge is not None:
                 return challenge
-            return deliver_watermarked(target, attachment.storage_key, filename, download=download)
+            return deliver_watermarked(target, attachment.storage_key, filename, download=download,
+                                       attachment_id=attachment.id)
     if not current_user.is_authenticated:
         return login_manager.unauthorized()
     if not _can_user_view_group_test_results(target, current_user):

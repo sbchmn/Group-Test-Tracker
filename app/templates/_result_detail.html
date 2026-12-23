@@ -1,0 +1,62 @@
+{% if not tag_page %}<div class="card result-content">{% endif %}
+    <div class="card-body">
+        <div class="page-header mb-3">
+            <div>
+                <h3 class="h4 mb-1">
+                    {% if tag_page %}
+                    <a href="{{ url_for('main.public_result_detail', result_id=result.id) }}">{{ result.title }}</a>
+                    {% else %}
+                    {{ result.title }}
+                    {% endif %}
+                </h3>
+                {% if tag_page %}<small class="text-muted">Posted {{ result.posted_at.strftime('%b %d, %Y') }}</small>{% endif %}
+            </div>
+            {% if current_user.is_authenticated and not tag_page %}<a href="{{ url_for('main.my_results') }}" class="btn btn-outline-secondary btn-sm">Back to My Results</a>{% endif %}
+        </div>
+        {% if result.tags and result.publication_status == 'published' %}
+        <div class="d-flex flex-wrap gap-2 mb-2">
+            {% for item in result.tags if not tag_page or item.id != tag.id %}
+            <a class="badge rounded-pill text-bg-light border" href="{{ url_for('main.tag_results', tag_id=item.id) }}">{{ item.name }}</a>
+            {% endfor %}
+        </div>
+        {% endif %}
+        {% if result.summary %}<p>{{ result.summary }}</p>{% endif %}
+        {% if result.item_results %}
+        <dl class="row mb-0">
+            {% for item in result.item_results %}<dt class="col-sm-4{% if tag_page %} col-lg-5{% endif %}">{{ item.name }}</dt><dd class="col-sm-8{% if tag_page %} col-lg-7{% endif %}">{{ item.result or '' }}</dd>{% endfor %}
+        </dl>
+        {% endif %}
+        {% if result.results_link | http_link %}<a class="btn btn-primary" href="{{ result.results_link | http_link }}" rel="noopener noreferrer">Open Source</a>{% endif %}
+    </div>
+{% if tag_page %}<div class="px-3 pb-2 report-files">{% else %}</div>{% endif %}
+{% set show_cover = result.results_image_key not in certificate_files|map(attribute='storage_key')|list %}
+{% if result_file_url and show_cover %}
+<div class="card mt-4">
+    <div class="card-header">Attached Report</div>
+    <div class="card-body">
+        {% set preview_allowed = not public_certificate or certificate_granted() %}
+        {% if preview_allowed and result_file_kind == 'pdf' %}
+            <iframe src="{{ result_file_url }}" title="{{ result.title }} report" class="w-100 border rounded" style="height: 720px;"></iframe>
+        {% elif preview_allowed %}
+            <img src="{{ result_file_url }}" alt="{{ result.title }} report" class="img-fluid d-block mx-auto" style="max-height: 720px;">
+        {% endif %}
+        <div class="mt-3">
+            <a class="btn btn-outline-primary" href="{{ result_file_url }}" target="_blank" rel="noopener noreferrer">Open Attached Report</a>
+            {% if public_certificate %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.serve_public_result_image', result_id=result.id, download=1) }}">Download</a>
+                {% if current_user.is_admin and not result.is_telegram_draft %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.download_public_certificate_original', result_id=result.id) }}">Download original</a>
+                {% endif %}
+            {% else %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.serve_group_test_result_image', test_id=result.id, download=1) }}">Download</a>
+                {% if current_user.is_admin %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.download_group_test_certificate_original', test_id=result.id) }}">Download original</a>
+                {% endif %}
+            {% endif %}
+        </div>
+    </div>
+</div>
+{% endif %}
+{% if not public_certificate %}{% set group_certificate_test_id = result.id %}{% endif %}
+{% include '_certificate_links.html' %}
+{% if tag_page %}</div>{% endif %}

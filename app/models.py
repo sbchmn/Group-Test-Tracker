@@ -502,6 +502,15 @@ class NotificationConfig(db.Model):
     value = db.Column(db.Text, nullable=True)
 
 
+class ResultChatState(db.Model):
+    __tablename__ = 'result_chat_state'
+
+    key = db.Column(db.String(250), primary_key=True)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    requests = db.Column(db.Integer, nullable=False, default=0)
+    context = db.Column(db.JSON)
+
+
 class BotLinkToken(db.Model):
     """Single-use token that links a chat-platform account to a User.
 

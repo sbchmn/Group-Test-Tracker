@@ -101,6 +101,9 @@
                             <td class="text-nowrap" data-label="Used in">
                                 {% if row.total %}
                                     {{ row.tests }} test{{ 's' if row.tests != 1 }} &middot; {{ row.results }} result{{ 's' if row.results != 1 }}
+                                    {% if row.results_url %}
+                                    <button type="button" class="btn btn-outline-primary btn-sm" data-copy-results="{{ row.results_url }}">Copy results link</button>
+                                    {% endif %}
                                 {% else %}
                                     <span class="badge bg-secondary">Unused</span>
                                 {% endif %}
@@ -180,6 +183,9 @@
                             <td class="text-nowrap" data-label="Used in">
                                 {% if row.total %}
                                     {{ row.tests }} test{{ 's' if row.tests != 1 }} &middot; {{ row.results }} result{{ 's' if row.results != 1 }}
+                                    {% if row.results_url %}
+                                    <button type="button" class="btn btn-outline-primary btn-sm" data-copy-results="{{ row.results_url }}">Copy results link</button>
+                                    {% endif %}
                                 {% else %}
                                     <span class="text-muted">nothing</span>
                                 {% endif %}
@@ -213,4 +219,20 @@
     A tag that is in use cannot be deleted &mdash; rename it, merge it into the spelling you want to keep, or retire it to take it out of the picker.
     <strong>Retire</strong> and <strong>Hide from bots</strong> are separate on purpose: retiring stops a spelling being offered to admins while leaving public menus untouched, and hiding trims the bot menu while leaving the results published. The bot list only ever shows tags that have at least one published result, so retiring junk does not shorten it.
 </p>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.querySelectorAll('[data-copy-results]').forEach(button => {
+    button.addEventListener('click', async () => {
+        try {
+            await navigator.clipboard.writeText(button.dataset.copyResults);
+            button.textContent = 'Copied!';
+            setTimeout(() => { button.textContent = 'Copy results link'; }, 2000);
+        } catch {
+            window.prompt('Automatic copy failed. Copy this results link manually.', button.dataset.copyResults);
+        }
+    });
+});
+</script>
 {% endblock %}

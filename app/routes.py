@@ -545,6 +545,18 @@ class TelegramCommandTemplateForm(FlaskForm):
 
 
 class BuiltinCommandConfigForm(FlaskForm):
+    qa_enabled = BooleanField('Enable public result conversations')
+    qa_private = BooleanField('Send replies privately')
+    qa_model = StringField('Conversation model (blank uses active analysis model)', validators=[Length(max=120)])
+    qa_aliases = TextAreaField('Additional aliases (one abbreviation = full name per line)', validators=[Length(max=4000)])
+    qa_minute = IntegerField('Questions per user per minute', default=5, validators=[NumberRange(1, 1000)])
+    qa_daily = IntegerField('Total questions per UTC day', default=500, validators=[NumberRange(1, 1000000)])
+
+    def validate_qa_aliases(self, field):
+        for line in (field.data or '').splitlines():
+            if line.strip() and (line.count('=') != 1 or not all(part.strip() for part in line.split('='))):
+                raise ValidationError('Enter one pair per line, e.g. tirz = tirzepatide.')
+
     tests_enabled = BooleanField('Enable /tests', default=True)
     mytests_enabled = BooleanField('Enable /mytests', default=True)
     status_enabled = BooleanField('Enable /status', default=True)
@@ -2999,7 +3011,12 @@ def _handle_telegram_update(dispatched, config_map):
         handled = False
         callback_notice = None
         try:
-            if callback_data.startswith('bs:'):
+            if callback_data.startswith('qa:'):
+                from .telegram_result_chat import handle
+                handled = handle(callback_message, callback_from, config_map, callback_user, callback_data[3:])
+                if not handled:
+                    callback_notice = 'This selection is unavailable. Please ask again.'
+            elif callback_data.startswith('bs:'):
                 from .bst_bot import handle_callback
                 callback_notice = handle_callback(callback_query)
                 handled = True
@@ -3157,6 +3174,11 @@ def _handle_telegram_update(dispatched, config_map):
                 prompt.next_attempt_at = None
         db.session.commit()
         return jsonify({'ok': True})
+    if text and not command and config_map.get('qa_enabled') == 'true':
+        from .telegram_result_chat import handle
+        if handle(message, from_user, config_map, potential_user):
+            db.session.commit()
+            return jsonify({'ok': True})
     if not command and not message.get('ephemeral_message_id') and _telegram_coa_watch_allowed(chat_id, chat_type, message_thread_id):
         document, attachment, link = _telegram_coa_source(message)
         supported_document = (not document or str(document.get('mime_type') or '').startswith('image/')
@@ -3557,14 +3579,40 @@ def public_result_detail(result_id):
         return login_redirect
     result = PublicResult.query.get_or_404(result_id)
     _check_public_result_publication(result)
-    return private_response(render_template(
-        'result_detail.html',
+    return private_response(render_template('result_detail.html', **_public_result_context(result)))
+
+
+def _public_result_context(result, certificates=None):
+    return dict(
         result=result,
         public_certificate=True,
-        **certificate_report_context(result),
+        **(certificates or certificate_report_context(result)),
         result_file_kind=_result_file_kind(result.results_image_key),
         result_file_url=url_for('main.serve_public_result_image', result_id=result.id) if result.results_image_key else None,
-    ))
+    )
+
+
+@main_bp.route('/public-results/tag/<int:tag_id>')
+@public_results_limit
+def tag_results(tag_id):
+    login_redirect = _public_result_login_redirect()
+    if login_redirect is not None:
+        return login_redirect
+    tag = _resolve_tag(Tag.query.get_or_404(tag_id))
+    if tag.merged_into_id:
+        abort(404)
+    results = (PublicResult.query.options(selectinload(PublicResult.tags))
+               .filter_by(publication_status='published')
+               .filter(PublicResult.tags.any(Tag.id == tag.id))
+               .order_by(PublicResult.posted_at.desc(), PublicResult.id.desc()).all())
+    if not results:
+        abort(404)
+    if tag.id != tag_id:
+        return redirect(url_for('main.tag_results', tag_id=tag.id))
+    from .result_attachments import public_certificate_contexts
+    certificates = public_certificate_contexts(results)
+    cards = [_public_result_context(row, certificates[row.id]) for row in results]
+    return private_response(render_template('tag_results.html', tag=tag, cards=cards, public_certificate=True))
 
 
 @main_bp.route('/test/<int:test_id>/results')
@@ -3758,7 +3806,7 @@ def my_results():
             ]),
         })
 
-    public_results = (PublicResult.query.options(selectinload(PublicResult.result_attachments))
+    public_results = (PublicResult.query.options(selectinload(PublicResult.result_attachments), selectinload(PublicResult.tags))
                       .filter_by(publication_status='published').order_by(PublicResult.posted_at.desc()).all())
     for result in public_results:
         group_results.append({
@@ -3781,6 +3829,7 @@ def my_results():
                 if item.get('name')
             ],
             'tags': [tag.name for tag in result.tags],
+            'tag_ids': {tag.name: tag.id for tag in result.tags},
             'tag_text': result.tag_names(),
             'search_text': ' '.join([
                 result.title or '',
@@ -5438,6 +5487,17 @@ def bot_commands():
 @admin_required
 def builtin_command_settings():
     form = BuiltinCommandConfigForm()
+    settings = get_analysis_settings()
+    provider = settings['provider']
+    active = settings['providers'][provider]
+    form.provider_label = f"{provider} · {active['model']}"
+    form.setup_warnings = []
+    if not entitlement_enabled('result_analysis'):
+        form.setup_warnings.append('Result Analysis is unavailable on this plan.')
+    elif not active['enabled'] or not active['api_key']:
+        form.setup_warnings.append('Enable the active provider and configure its key in Result Analysis.')
+    if not public_base_url(fallback=False):
+        form.setup_warnings.append('Configure the public service URL to include result links.')
     if form.validate_on_submit():
         testing_threads = _normalize_allowed_thread_ids(form.testing_allowed_thread_ids.data)
         allowed_threads = _normalize_allowed_thread_ids(form.publicresults_allowed_thread_ids.data)
@@ -5452,6 +5512,12 @@ def builtin_command_settings():
             flash('Allowed thread IDs must be integers separated by commas.', 'danger')
             return render_template('admin/builtin_command_settings.html', form=form)
         _save_notification_config_values({
+            'qa_enabled': 'true' if form.qa_enabled.data else 'false',
+            'qa_private': 'true' if form.qa_private.data else 'false',
+            'qa_model': (form.qa_model.data or '').strip(),
+            'qa_aliases': form.qa_aliases.data,
+            'qa_minute': str(form.qa_minute.data),
+            'qa_daily': str(form.qa_daily.data),
             'builtin_tests_enabled': 'true' if form.tests_enabled.data else 'false',
             'builtin_mytests_enabled': 'true' if form.mytests_enabled.data else 'false',
             'builtin_status_enabled': 'true' if form.status_enabled.data else 'false',
@@ -5482,6 +5548,12 @@ def builtin_command_settings():
         return redirect(url_for('main.builtin_command_settings'))
 
     if not form.is_submitted():
+        form.qa_enabled.data = _builtin_config_value('qa_enabled') == 'true'
+        form.qa_private.data = _builtin_config_value('qa_private') == 'true'
+        form.qa_model.data = _builtin_config_value('qa_model')
+        form.qa_aliases.data = _builtin_config_value('qa_aliases')
+        form.qa_minute.data = _clamp_int(_builtin_config_value('qa_minute'), 5, 1, 1000)
+        form.qa_daily.data = _clamp_int(_builtin_config_value('qa_daily'), 500, 1, 1000000)
         form.tests_enabled.data = _builtin_enabled('tests')
         form.mytests_enabled.data = _builtin_enabled('mytests')
         form.status_enabled.data = _builtin_enabled('status')
@@ -6149,11 +6221,18 @@ def tags():
     all_tags = Tag.query.order_by(Tag.name.asc()).all()
     usage = _tag_usage([tag.id for tag in all_tags])
 
+    published_ids = set(db.session.scalars(
+        db.select(public_result_tags.c.tag_id).join(PublicResult).filter_by(publication_status='published').distinct()
+    ))
+    link_config = _config_values_map()
+
     def as_row(tag):
         return {
             'tag': tag,
             'tests': usage[tag.id]['tests'],
             'results': usage[tag.id]['results'],
+            'results_url': public_url('main.tag_results', config=link_config, tag_id=tag.id)
+                           if tag.id in published_ids else None,
             'total': usage[tag.id]['tests'] + usage[tag.id]['results'],
             'merged_into': _resolve_tag(tag) if tag.merged_into_id else None,
         }

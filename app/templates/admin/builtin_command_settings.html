@@ -41,6 +41,27 @@
             </div>
             <p class="small text-muted">/publicresults lists Public Result tags and links to result pages. It never exposes Group Test results.</p>
             <div class="rounded border p-3 mb-3">
+                <div class="fw-semibold mb-2">Public result conversations</div>
+                <p class="small mb-2"><a href="{{ url_for('main.result_analysis_config') }}">Result Analysis provider</a> · {{ form.provider_label }}</p>
+                {% for warning in form.setup_warnings %}
+                <p class="alert alert-warning py-2 small">{{ warning }}</p>
+                {% endfor %}
+                <p class="small text-muted">Enable /publicresults and allow the desired chats below. Mention the bot to ask a question, then reply within 15 minutes. Answers can quote published values even when links require sign-in.</p>
+                {% for field in [form.qa_enabled, form.qa_private] %}
+                <div class="form-check">{{ field(class="form-check-input") }} {{ field.label(class="form-check-label") }}</div>
+                {% endfor %}
+                <div class="form-text">Private answers require Telegram administrator access or open Discord DMs.</div>
+                <div class="row g-2 mt-1">
+                {% for field in [form.qa_model, form.qa_aliases, form.qa_minute, form.qa_daily] %}
+                    <div class="col-md-6">
+                        {{ field.label(class="form-label") }}{{ field(class="form-control") }}
+                        {% if field == form.qa_aliases %}<div class="form-text">Built in · Tirz, Sema, Reta. Example entry · tz = tirzepatide</div>{% endif %}
+                        {% for error in field.errors %}<div class="text-danger">{{ error }}</div>{% endfor %}
+                    </div>
+                {% endfor %}
+                </div>
+            </div>
+            <div class="rounded border p-3 mb-3">
                 <div class="fw-semibold mb-2">Telegram privacy and cleanup</div>
                 <div class="form-check mb-2">{{ form.publicresults_ephemeral(class="form-check-input") }} {{ form.publicresults_ephemeral.label(class="form-check-label") }}</div>
                 <div class="form-text mb-3">Ephemeral group replies are visible only to the requester and require bot administrator access and a current Telegram Bot API. If unavailable, the bot posts a public menu in the same group/topic with the same timeout and cleanup.</div>

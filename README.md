@@ -913,6 +913,16 @@ Check Admin -> Storage Config:
    run status shown on the edit page.
 4. Confirm object storage credentials can read uploaded reports; the web preview alone does not prove worker read access.
 
+### Find AI errors in runtime logs
+
+Search for `AI operation=` in the runtime logs of the component that handled the request. Provider tests usually run on the web service. Telegram, Discord and report analysis normally run on the worker. No debug flag is required.
+
+- A warning with `operation=public_result_parser outcome=local_fallback` indicates the assistant switched to local matching. Check `reason` for a response field, timeout or configuration error.
+- A warning with `outcome=retry_scheduled` indicates the worker will try again. Follow the same `run_id` across attempts.
+- An error with `outcome=failed` identifies a failed operation. Check `provider`, `reason`, exception type and any HTTP status. A delivery error concerns the notification and does not imply the analysis failed.
+
+These runtime entries omit message text, certificate contents, secrets and raw exception messages. The existing Recent Provider Diagnostics panel remains available.
+
 ### Result Analysis Provider Test Fails
 
 1. Open Admin Settings -> Result Analysis and review Recent Provider Diagnostics.

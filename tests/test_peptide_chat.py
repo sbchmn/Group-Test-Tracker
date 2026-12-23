@@ -473,3 +473,17 @@ def test_provider_failure_is_not_a_validation_error(app, tmp_path, caplog):
     assert '99.1%' in question('Shed GB3 T30').text
     assert 'provider_disabled' in caplog.text
     assert 'private-marker' not in caplog.text + path.read_text()
+
+
+def test_parser_runtime_rate_limit_is_safe(app, tmp_path, caplog):
+    app.config['RESULT_ANALYSIS_DIAGNOSTIC_LOG_PATH'] = str(tmp_path / 'diagnostics.log')
+    failure = RuntimeError('private-provider-body')
+    failure.status_code = 429
+    with patch('app.result_chat.build_provider', side_effect=failure):
+        answer = ask('scope', 'tg:1', 'Shed GB3 T30 private-question', mentioned=True)
+    assert '99.1%' in answer.text
+    entries = [r for r in caplog.records if 'operation=public_result_parser' in r.getMessage()]
+    assert len(entries) == 1 and entries[0].levelname == 'WARNING'
+    line = entries[0].getMessage()
+    assert 'outcome=local_fallback' in line and 'reason=rate_limited' in line and 'http_status=429' in line
+    assert 'private-' not in line and '99.1%' not in line

@@ -156,7 +156,7 @@ from .version import (
 )
 from .result_analysis.providers import build_provider
 from .result_analysis.providers.base import ProviderError
-from .result_analysis.diagnostics import append_provider_diagnostic, read_provider_diagnostics
+from .result_analysis.diagnostics import append_provider_diagnostic, log_ai_failure, read_provider_diagnostics
 from .result_analysis.service import AnalysisConflict, apply_analysis_run, enqueue_analysis, latest_run_for_target
 from .result_attachments import (
     MAX_ATTACHMENTS, active_attachments, add_attachment, add_attachment_batch, certificate_report_context,
@@ -1496,9 +1496,9 @@ def _queue_uploaded_result_analysis(target, requested_by_id, attachment=None):
         if attachment is None:
             return enqueue_analysis(target, 'upload', requested_by_id=requested_by_id, automatic=True)
         return enqueue_analysis(target, 'upload', requested_by_id=requested_by_id, automatic=True, attachment=attachment)
-    except (ValueError, RuntimeError, PermissionError, SQLAlchemyError):
+    except (ValueError, RuntimeError, PermissionError, SQLAlchemyError) as exc:
         db.session.rollback()
-        current_app.logger.exception('Unable to queue result analysis for %s %s', type(target).__name__, target.id)
+        log_ai_failure('automatic_queue', None, exc, reason='queue_error')
         return None
 
 
@@ -4368,6 +4368,7 @@ def queue_result_analysis(target_type, target_id, source_kind):
         )
         flash(f'Result analysis run {run.id} queued with {provider}.', 'success')
     except (ValueError, RuntimeError, PermissionError) as exc:
+        log_ai_failure('manual_queue', provider, exc, reason='queue_error')
         flash(str(exc), 'danger')
     if isinstance(target, GroupTest):
         return redirect(url_for('main.edit_test', test_id=target.id))
@@ -5218,6 +5219,7 @@ def test_result_analysis_provider(provider):
         flash(f'{provider.title()}: {health.message}', 'success')
     except (ValueError, RuntimeError, ProviderError) as exc:
         model = config['model'] if config else get_analysis_settings()['providers'][provider]['model']
+        log_ai_failure('connection_test', provider, exc)
         append_provider_diagnostic(provider, 'connection_test', model, 'failed', exception=exc)
         safe_message = getattr(exc, 'safe_message', str(exc))
         flash(f'{provider.title()} connection test failed: {safe_message}', 'danger')

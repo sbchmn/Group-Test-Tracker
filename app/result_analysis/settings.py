@@ -62,15 +62,21 @@ def get_analysis_settings(*, configs=None):
     }
 
 
+class ProviderConfigurationError(ValueError):
+    def __init__(self, reason, message):
+        self.reason = reason
+        super().__init__(message)
+
+
 def provider_config(provider=None, *, configs=None):
     settings = get_analysis_settings(configs=configs)
     selected = provider or settings['provider']
     if selected not in PROVIDERS:
-        raise ValueError('Unsupported result analysis provider.')
+        raise ProviderConfigurationError('unsupported_provider', 'Unsupported result analysis provider.')
     config = dict(settings['providers'][selected])
     config['name'] = selected
     if not config['enabled']:
-        raise ValueError(f'{selected} result analysis is disabled.')
+        raise ProviderConfigurationError('provider_disabled', f'{selected} result analysis is disabled.')
     if not config['api_key']:
-        raise ValueError(f'{selected} API credentials are not configured.')
+        raise ProviderConfigurationError('missing_api_key', f'{selected} API credentials are not configured.')
     return config

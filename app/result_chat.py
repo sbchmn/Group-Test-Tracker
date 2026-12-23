@@ -5,7 +5,6 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from flask import current_app
 from sqlalchemy import case
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 
@@ -14,9 +13,11 @@ from .models import NotificationConfig, PublicResult, ResultAttachment, ResultCh
 from .peptides import AMOUNT, BATCH, amount, configured, contains, norm
 from .product_index import candidates, eligible, tags
 from .result_analysis.providers.registry import build_provider
-from .result_analysis.settings import provider_config
+from .result_analysis.diagnostics import append_provider_diagnostic, log_ai_failure
+from .result_analysis.settings import PROVIDERS, provider_config
 from .result_attachments import public_certificate_contexts
 from .result_intent import (
+    IntentError,
     PROMPT,
     REPORTS,
     interpret,
@@ -457,7 +458,14 @@ def ask(scope, user, question='', reply=None, choice=None, mentioned=False):
         try:
             ai = _parse(question, config.get('qa_model'), hints=hints, settings=config)
         except Exception as exc:
-            current_app.logger.warning('Public result parser unavailable (%s)', type(exc).__name__)
+            provider = (config.get('result_analysis_provider') or 'openai').strip().lower()
+            if provider not in PROVIDERS:
+                provider = 'openai'
+            reason = log_ai_failure(
+                'public_result_parser', provider, exc, outcome='local_fallback',
+                reason=str(exc) if isinstance(exc, IntentError) else None,
+            )
+            append_provider_diagnostic(provider, 'public_result_parser', None, reason)
             ai = {}
         query = bot_facts.lookup(text, cat, context, ai)
         if query is None:

@@ -1,7 +1,6 @@
 import secrets
 from datetime import datetime, timedelta
 
-from flask import current_app
 from sqlalchemy import or_
 
 from .. import db
@@ -9,9 +8,9 @@ from ..saas import subscription_access_allowed
 from ..models import PublicResult, ResultAnalysisRun, ResultAttachment
 from .providers import build_provider
 from .providers.base import ProviderError
-from .diagnostics import append_provider_diagnostic
+from .diagnostics import append_provider_diagnostic, log_ai_failure
 from .service import persist_extraction
-from .settings import get_analysis_settings, provider_config
+from .settings import ProviderConfigurationError, get_analysis_settings, provider_config
 from .sources import SourceError, acquire_run_source
 from .types import AnalysisContext
 
@@ -76,7 +75,7 @@ def _set_telegram_submission_status(run, status):
     return True
 
 
-def _fail_run(run, code, message, transient=False):
+def _fail_run(run, code, message, exc, transient=False):
     if _discarded_draft_source(run):
         _skip_removed_source(run)
         return
@@ -91,6 +90,11 @@ def _fail_run(run, code, message, transient=False):
         run.status = 'failed'
         run.completed_at = datetime.utcnow()
         _set_telegram_submission_status(run, 'failed')
+    log_ai_failure(
+        'report_source' if isinstance(exc, SourceError) else 'report_analysis',
+        run.provider, exc, reason=code, run_id=run.id, attempt=run.attempt_count,
+        outcome='retry_scheduled' if run.status == 'queued' else 'failed',
+    )
     db.session.commit()
 
 
@@ -100,9 +104,9 @@ def _refresh_draft(run):
             from ..telegram_coa_editor import refresh_for_analysis
 
             refresh_for_analysis(run)
-        except Exception:
+        except Exception as exc:
             db.session.rollback()
-            current_app.logger.exception('Unable to refresh the Telegram draft card for run %s', run.id)
+            log_ai_failure('telegram_draft_refresh', run.provider, exc, reason='delivery_error', run_id=run.id)
 
 
 def _discarded_draft_source(run):
@@ -172,30 +176,28 @@ def process_run(run):
                 notify_review_ready(run)
             except Exception as exc:
                 db.session.rollback()
-                current_app.logger.exception(
-                    'Unable to send Telegram review for analysis run %s: %s',
-                    run.id,
-                    exc,
-                )
+                log_ai_failure('telegram_review_notice', run.provider, exc, reason='delivery_error', run_id=run.id)
     except SourceError as exc:
-        _fail_run(run, exc.code, exc.safe_message, transient=exc.transient)
+        _fail_run(run, exc.code, exc.safe_message, exc, transient=exc.transient)
     except ProviderError as exc:
         append_provider_diagnostic(
             run.provider, 'report_analysis', run.provider_model, 'failed', exception=exc, run_id=run.id,
         )
-        _fail_run(run, exc.code, exc.safe_message, transient=exc.transient)
+        _fail_run(run, exc.code, exc.safe_message, exc, transient=exc.transient)
     except ValueError as exc:
         append_provider_diagnostic(
             run.provider, 'report_analysis', run.provider_model, 'failed', exception=exc, run_id=run.id,
         )
-        _fail_run(run, 'invalid_provider_response', 'The provider returned an invalid structured response.')
+        if isinstance(exc, ProviderConfigurationError):
+            _fail_run(run, exc.reason, 'Check the result analysis provider configuration.', exc)
+        else:
+            _fail_run(run, 'invalid_provider_response', 'The provider returned an invalid structured response.', exc)
     except Exception as exc:
         append_provider_diagnostic(
             run.provider, 'report_analysis', run.provider_model, 'failed', exception=exc, run_id=run.id,
             include_detail=False,
         )
-        current_app.logger.warning('Result analysis run %s failed with %s', run.id, exc.__class__.__name__)
-        _fail_run(run, 'analysis_internal_error', 'The analysis worker encountered an internal error.')
+        _fail_run(run, 'analysis_internal_error', 'The analysis worker encountered an internal error.', exc)
     if run.status in {'needs_review', 'failed'}:
         _refresh_draft(run)
     return run

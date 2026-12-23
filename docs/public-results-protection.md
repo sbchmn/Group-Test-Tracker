@@ -27,7 +27,7 @@ externally hosted files follow their existing access paths.
 | `TRUSTED_PROXY_HOPS` | Exact number of trusted proxies that set forwarded headers. Use `0` for direct connections. Defaults to the previous one-proxy deployment behavior. |
 | `PUBLIC_RESULTS_RATE_LIMIT` | Shared rate for My Results and Public Result detail per account or guest IP. Default `60 per minute`. |
 | `PUBLIC_CERTIFICATE_RATE_LIMIT` | Shared rate for cover files, named attachments, and original downloads. Default `120 per minute`. |
-| `CERTIFICATE_CACHE_DIR` | Dedicated private directory owned by the app user with mode `0700`. Defaults to `instance/certificate-cache`. |
+| `CERTIFICATE_CACHE_DIR` | Dedicated private directory owned by the app user with mode `0700`. Defaults to `instance/certificate-cache`, with a private directory under the system temporary directory when the default cannot be opened safely. |
 
 Restrict direct traffic to proxied origins. Configure the outer proxy to discard
 client-supplied forwarding headers. Use the same Flask session secret across workers
@@ -35,7 +35,8 @@ for one site and a different secret per site. Certificate verification lasts 15 
 and is bound to the current browser session and account. Signing in or out revokes the
 current grant. A valid grant still counts toward the rate limit.
 
-The private derivative cache is disposable, expires entries after one hour, and limits
+The private derivative cache uses local disk and SQLite. Redis stores shared
+rate-limit counters. The derivative cache expires entries after one hour and limits
 storage to approximately 512 MiB per replica. Workers on the same replica share its
 directory. Applications check the current attachment and publication status before
 consulting the cache, so replaced or removed files lose access immediately and
@@ -66,6 +67,12 @@ to verify signatures, since rendering produces a derivative.
 4. Configure the Turnstile widget and shared Redis, then enable Turnstile. Verify
    signup, login, password-reset requests, guest and signed-in PDF previews, and an
    explicit admin original download on the deployed instance.
+
+For a single failing result, run `check-public-certificates --result-id 27` with
+the same Flask application and deployment environment. A certificate request that
+returns 503 logs the result, attachment, and a reason such as `cache_not_private`,
+`storage_read_failed`, or `renderer_timeout`. Renderer exit status is logged
+when available.
 
 An admin can explicitly set certificate protection to **Disabled** to restore the
 previous delivery behavior. While disabled, uploads honor the existing storage

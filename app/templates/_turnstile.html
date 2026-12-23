@@ -1,0 +1,4 @@
+{% if config.TURNSTILE_ENABLED %}
+<div class="cf-turnstile my-3" data-sitekey="{{ config.TURNSTILE_SITE_KEY }}" data-action="{{ turnstile_action }}"></div>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+{% endif %}

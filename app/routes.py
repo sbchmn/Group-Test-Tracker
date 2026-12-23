@@ -38,6 +38,14 @@ import re
 
 from .branding import brand_text, bot_credit
 from . import db, csrf, limiter, login_manager
+from .abuse_protection import (
+    certificate_granted, grant_certificate_access, public_certificate_protection_enabled, rate_identity,
+    revoke_certificate_grant, verify_challenge,
+)
+from .public_certificates import (
+    certificate_limit, certificate_return_path, deliver_original, deliver_watermarked, private_response,
+    public_results_limit,
+)
 import os
 import json
 
@@ -174,6 +182,7 @@ def enforce_managed_tenant_contract():
         'main.logout',
         'main.login',
         'main.password_reset',
+        'main.verify_certificate_access',
         'main.request_managed_support',
         'main.emergency_disable_managed_support',
     }
@@ -563,6 +572,9 @@ class BuiltinCommandConfigForm(FlaskForm):
 
 class PublicResultAccessForm(FlaskForm):
     allow_anonymous = BooleanField('Allow viewing published Public Results without login')
+    certificate_protection = SelectField('Certificate protection', choices=[
+        ('enabled', 'Enabled'), ('disabled', 'Disabled'),
+    ], default='enabled')
     submit = SubmitField('Save Access Settings')
 
 
@@ -1509,6 +1521,7 @@ def index():
 
 
 @main_bp.route('/register', methods=['GET', 'POST'])
+@limiter.limit('5 per hour', methods=['POST'], key_func=rate_identity)
 def register():
     if current_user.is_authenticated:
         return redirect(url_for('main.dashboard'))
@@ -1518,7 +1531,7 @@ def register():
         (name, label) for name, label in form.notification_channel.choices
         if name == 'email' or channel_link_available(name, _config_values_map())
     ]
-    if form.validate_on_submit():
+    if form.is_submitted() and verify_challenge('signup') and form.validate():
         if is_reserved_identity(form.username.data, form.email.data):
             flash('That username or email is reserved.', 'warning')
             return render_template('register.html', form=form)
@@ -1568,16 +1581,17 @@ def register():
 
 
 @main_bp.route('/login', methods=['GET', 'POST'])
-@limiter.limit('10 per minute', methods=['POST'])
+@limiter.limit('10 per minute', methods=['POST'], key_func=rate_identity)
 def login():
     if current_user.is_authenticated:
         return redirect(url_for('main.dashboard'))
     form = LoginForm()
-    if form.validate_on_submit():
+    if form.is_submitted() and verify_challenge('login') and form.validate():
         user = User.query.filter_by(username=form.username.data).first()
         if user and user.check_password(form.password.data) and user.is_active and (
             not user.is_reserved_support_account or user.support_access_active
         ):
+            revoke_certificate_grant()
             login_user(user, remember=form.remember.data)
             flash(f'Welcome back, {user.username}!', 'success')
             pending = resolve_setup(user)
@@ -1593,6 +1607,7 @@ def login():
 @main_bp.route('/logout')
 @login_required
 def logout():
+    revoke_certificate_grant()
     logout_user()
     flash('Logged out successfully.', 'info')
     return redirect(url_for('main.index'))
@@ -1622,13 +1637,13 @@ def _require_link_channel(channel):
 
 
 @main_bp.route('/password-reset', methods=['GET', 'POST'])
-@limiter.limit('3 per hour', methods=['POST'])
+@limiter.limit('3 per hour', methods=['POST'], key_func=rate_identity)
 def password_reset():
     if current_user.is_authenticated:
         return redirect(url_for('main.dashboard'))
     form = PasswordResetForm()
     _apply_available_channels(form)
-    if form.validate_on_submit():
+    if form.is_submitted() and verify_challenge('password_reset') and form.validate():
         user = User.query.filter_by(username=form.username.data).first()
         if user and not user.is_reserved_support_account and user.is_active:
             selected_channel = form.notification_channel.data or user.notification_channel or 'email'
@@ -1806,6 +1821,7 @@ def profile():
         if changing_password:
             # The epoch rotation already killed other sessions; end this one cleanly
             # rather than depending on the stale cookie being rejected downstream.
+            revoke_certificate_grant()
             logout_user()
             flash('Profile updated. Please sign in again.', 'success')
             return redirect(url_for('main.login'))
@@ -3405,21 +3421,56 @@ def _check_public_result_publication(result):
         abort(404)
 
 
-@main_bp.route('/result-image/public/<int:result_id>')
-def serve_public_result_image(result_id):
+def _certificate_verification_redirect():
+    if certificate_granted():
+        return None
+    return private_response(redirect(url_for('main.verify_certificate_access', next=request.full_path)))
+
+
+@main_bp.route('/public-results/verify', methods=['GET', 'POST'])
+@limiter.limit('12 per minute', key_func=rate_identity)
+def verify_certificate_access():
+    destination = certificate_return_path(request.args.get('next'))
+    if destination is None:
+        abort(400)
     login_redirect = _public_result_login_redirect()
     if login_redirect is not None:
-        return login_redirect
-    result = PublicResult.query.get_or_404(result_id)
-    _check_public_result_publication(result)
-    if not result.results_image_key:
-        abort(404)
+        return private_response(login_redirect)
+    if request.method == 'POST' and not certificate_granted() and verify_challenge('certificate'):
+        grant_certificate_access()
+    if certificate_granted():
+        return private_response(redirect(destination, code=303))
+    return private_response(render_template('verify_certificate_access.html'))
 
+
+def _redirect_to_stored_certificate(storage_key, filename=None):
     try:
-        secure_url = generate_result_image_presigned_url(result.results_image_key)
+        url = (generate_result_image_presigned_url(storage_key, download_name=filename)
+               if filename else generate_result_image_presigned_url(storage_key))
+        return redirect(url)
     except (StorageConfigurationError, StorageUploadError):
         abort(503)
-    return redirect(secure_url)
+
+
+@main_bp.route('/result-image/public/<int:result_id>')
+def serve_public_result_image(result_id):
+    with certificate_limit:
+        login_redirect = _public_result_login_redirect()
+        if login_redirect is not None:
+            return private_response(login_redirect)
+        result = PublicResult.query.get_or_404(result_id)
+        _check_public_result_publication(result)
+        if not result.results_image_key:
+            abort(404)
+        if not public_certificate_protection_enabled():
+            filename = 'certificate' + PurePosixPath(result.results_image_key).suffix
+            return _redirect_to_stored_certificate(result.results_image_key,
+                                                   filename if request.args.get('download') == '1' else None)
+        challenge = _certificate_verification_redirect()
+        if challenge is not None:
+            return challenge
+        return deliver_watermarked(result, result.results_image_key, 'certificate',
+                                   download=request.args.get('download') == '1')
 
 
 @main_bp.route('/result-attachments/<int:attachment_id>')
@@ -3427,38 +3478,69 @@ def serve_result_attachment(attachment_id):
     login_redirect = _public_result_login_redirect()
     if login_redirect is not None:
         return login_redirect
-    attachment = ResultAttachment.query.filter_by(id=attachment_id, removed_at=None).first_or_404()
+    attachment = ResultAttachment.query.filter_by(id=attachment_id, removed_at=None).first()
+    if attachment is None:
+        with certificate_limit:
+            abort(404)
     target = attachment.target
-    if isinstance(target, GroupTest):
-        if not current_user.is_authenticated:
-            return login_manager.unauthorized()
-        if not _can_user_view_group_test_results(target, current_user):
+    filename = attachment.original_filename or f'certificate{PurePosixPath(attachment.storage_key).suffix}'
+    download = request.args.get('download') == '1'
+    if isinstance(target, PublicResult):
+        with certificate_limit:
+            _check_public_result_publication(target)
+            if not public_certificate_protection_enabled():
+                return _redirect_to_stored_certificate(attachment.storage_key, filename if download else None)
+            challenge = _certificate_verification_redirect()
+            if challenge is not None:
+                return challenge
+            return deliver_watermarked(target, attachment.storage_key, filename, download=download)
+    if not current_user.is_authenticated:
+        return login_manager.unauthorized()
+    if not _can_user_view_group_test_results(target, current_user):
+        abort(403)
+    return _redirect_to_stored_certificate(attachment.storage_key, filename if download else None)
+
+
+@main_bp.route('/admin/public-results/<int:result_id>/certificate-original')
+@main_bp.route('/admin/public-results/<int:result_id>/certificate-original/<int:attachment_id>')
+def download_public_certificate_original(result_id, attachment_id=None):
+    with certificate_limit:
+        if not current_user.is_authenticated or not current_user.is_active or not current_user.is_admin:
             abort(403)
-    else:
-        _check_public_result_publication(target)
-    try:
-        if request.args.get('download') == '1':
-            filename = attachment.original_filename or f'certificate{PurePosixPath(attachment.storage_key).suffix}'
-            return redirect(generate_result_image_presigned_url(attachment.storage_key, download_name=filename))
-        return redirect(generate_result_image_presigned_url(attachment.storage_key))
-    except (StorageConfigurationError, StorageUploadError):
-        abort(503)
+        result = PublicResult.query.filter(PublicResult.outside_telegram_editor()).filter_by(id=result_id).first_or_404()
+        if attachment_id is not None:
+            attachment = ResultAttachment.query.filter_by(
+                id=attachment_id, public_result_id=result.id, removed_at=None,
+            ).first_or_404()
+            storage_key = attachment.storage_key
+        else:
+            storage_key = result.results_image_key
+            if not storage_key:
+                abort(404)
+            attachment = ResultAttachment.query.filter_by(public_result_id=result.id, storage_key=storage_key,
+                                                          removed_at=None).first()
+        filename = (attachment.original_filename if attachment else None) or f'certificate{PurePosixPath(storage_key).suffix}'
+        challenge = _certificate_verification_redirect()
+        if challenge is not None:
+            return challenge
+        return deliver_original(result, storage_key, filename, attachment.id if attachment else None)
 
 
 @main_bp.route('/public-results/<int:result_id>')
+@public_results_limit
 def public_result_detail(result_id):
     login_redirect = _public_result_login_redirect()
     if login_redirect is not None:
         return login_redirect
     result = PublicResult.query.get_or_404(result_id)
     _check_public_result_publication(result)
-    return render_template(
+    return private_response(render_template(
         'result_detail.html',
         result=result,
         **certificate_report_context(result),
         result_file_kind=_result_file_kind(result.results_image_key),
         result_file_url=url_for('main.serve_public_result_image', result_id=result.id) if result.results_image_key else None,
-    )
+    ))
 
 
 @main_bp.route('/test/<int:test_id>/results')
@@ -3575,6 +3657,7 @@ def _listed_certificates(target):
 
 @main_bp.route('/my-results')
 @login_required
+@public_results_limit
 def my_results():
     group_by = request.args.get('group_by', 'none')
     sort_by = request.args.get('sort_by', 'posted_at')
@@ -6706,11 +6789,14 @@ def public_result_access_settings():
     form = PublicResultAccessForm()
     if form.validate_on_submit():
         _save_config_value('public_results_allow_anonymous', 'true' if form.allow_anonymous.data else 'false')
+        if 'certificate_protection' in request.form:
+            _save_config_value('public_results_certificate_protection', form.certificate_protection.data)
         db.session.commit()
         flash('Public Results access settings saved.', 'success')
         return redirect(url_for('main.public_result_access_settings'))
     if not form.is_submitted():
         form.allow_anonymous.data = _public_results_allow_anonymous()
+        form.certificate_protection.data = 'enabled' if public_certificate_protection_enabled() else 'disabled'
     return render_template('admin/public_result_access.html', form=form)
 
 

@@ -113,7 +113,9 @@ window.addEventListener('DOMContentLoaded', function() {
                         <input type="file" name="results_image" class="form-control" accept="image/jpeg,image/png,image/webp,image/gif,application/pdf,.pdf">
                         {% if editing_result_image_url %}
                             <div class="mt-2 d-flex align-items-center gap-3">
-                                {% if editing_result and editing_result.results_image_key and (editing_result.results_image_key|lower)[-4:] == '.pdf' %}
+                                {% if not certificate_granted() %}
+                                    <a href="{{ editing_result_image_url }}">Open certificate</a>
+                                {% elif editing_result and editing_result.results_image_key and (editing_result.results_image_key|lower)[-4:] == '.pdf' %}
                                     <div class="d-flex align-items-center justify-content-center" style="width: 88px; height: 88px; border-radius: 8px; border: 1px solid var(--bs-border-color); background: var(--bs-tertiary-bg);">
                                         <i class="bi bi-file-earmark-pdf text-danger fs-2" aria-hidden="true"></i>
                                     </div>
@@ -125,6 +127,9 @@ window.addEventListener('DOMContentLoaded', function() {
                                     <label class="form-check-label" for="clearPublicResultImage">Remove existing file</label>
                                 </div>
                             </div>
+                            {% if editing_result.results_image_key not in certificate_files|map(attribute='storage_key')|list %}
+                            <a class="btn btn-outline-secondary btn-sm mt-2" href="{{ url_for('main.download_public_certificate_original', result_id=editing_result.id) }}">Download original</a>
+                            {% endif %}
                         {% endif %}
                         {% if storage_settings.enabled %}
                             <small class="text-muted">Image and PDF uploads are enabled and appear beside result links.</small>
@@ -218,7 +223,9 @@ window.addEventListener('DOMContentLoaded', function() {
                                         {% endif %}
                                         <div class="small text-muted">Posted {{ result.posted_at }}</div>
                                         {% set result_image_url = url_for('main.serve_public_result_image', result_id=result.id) if result.results_image_key else None %}
-                                        {% if result_image_url %}
+                                        {% if result_image_url and not certificate_granted() %}
+                                            <a href="{{ result_image_url }}">Open certificate</a>
+                                        {% elif result_image_url %}
                                             <div class="mt-2 mb-2">
                                                 <button type="button"
                                                         class="btn btn-link p-0 border-0"

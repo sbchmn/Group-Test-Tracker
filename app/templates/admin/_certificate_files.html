@@ -17,6 +17,9 @@
             </div>
             <div class="col-auto">
                 <a class="btn btn-outline-secondary" href="{{ url_for('main.serve_result_attachment', attachment_id=file.id) }}" target="_blank" rel="noopener">Open</a>
+                {% if analysis_target_type == 'public-result' %}
+                <a class="btn btn-outline-secondary" href="{{ url_for('main.download_public_certificate_original', result_id=analysis_target.id, attachment_id=file.id) }}">Download original</a>
+                {% endif %}
                 <button class="btn btn-outline-primary" name="action" value="update">Save name and order</button>
                 <button class="btn btn-outline-danger" name="action" value="remove" formnovalidate>Remove</button>
             </div>

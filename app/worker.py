@@ -54,10 +54,12 @@ def _analysis_tick():
 
 
 def _storage_tick():
+    from .abuse_protection import purge_expired_grants
     from .result_attachments import purge_removed_attachments
 
     if subscription_access_allowed() and not subscription_is_readonly():
         purge_removed_attachments()
+        purge_expired_grants()
     return False
 
 

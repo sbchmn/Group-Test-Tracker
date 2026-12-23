@@ -1,0 +1,324 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+import io
+import json
+import os
+import re
+from unittest.mock import Mock
+from urllib.parse import parse_qs
+from uuid import uuid4
+
+import pymupdf
+import pytest
+from PIL import Image
+from werkzeug.datastructures import FileStorage
+
+from app import create_app, db
+from app.models import CertificateAccessGrant, CertificateDownloadAudit, NotificationConfig, PublicResult, User
+from app.result_analysis.service import enqueue_analysis
+from app.result_analysis.settings import get_analysis_settings
+from app.result_analysis.sources import acquire_run_source
+from app.result_analysis.types import ProviderCapabilities
+from app.result_attachments import add_attachment, remove_attachment
+from app.storage import upload_result_image
+
+
+@pytest.fixture
+def certificate_site(tmp_path, monkeypatch):
+    config = {
+        'TESTING': True, 'SECRET_KEY': 'certificate-integration-secret',
+        'SQLALCHEMY_DATABASE_URI': f'sqlite:///{tmp_path / "site.db"}',
+        'WTF_CSRF_ENABLED': False, 'TRUSTED_PROXY_HOPS': 0,
+        'TURNSTILE_ENABLED': True, 'TURNSTILE_SITE_KEY': 'widget-key',
+        'TURNSTILE_SECRET_KEY': 'test-secret', 'TURNSTILE_HOSTNAME': 'localhost',
+        'CERTIFICATE_CACHE_DIR': str(tmp_path / 'private-certificate-cache'),
+    }
+    app = create_app(config)
+    with app.app_context():
+        db.create_all()
+        users = []
+        for name in ('admin', 'member-one', 'member-two'):
+            user = User(username=name, email=f'{name}@example.net', is_admin=name == 'admin')
+            user.set_password('test-password')
+            db.session.add(user)
+            users.append(user)
+        db.session.flush()
+        first = PublicResult(title='Public report', created_by=users[0].id, results_image_key='legacy.pdf')
+        other = PublicResult(title='Other public report', created_by=users[0].id)
+        db.session.add_all([first, other])
+        db.session.flush()
+        attachment = add_attachment(first, 'named.png', 'Lab image.png', users[0].id)
+        db.session.add_all(NotificationConfig(key=key, value=value) for key, value in (
+            ('public_results_allow_anonymous', 'true'),
+            ('result_analysis_openai_enabled', 'true'),
+            ('result_analysis_openai_api_key', 'fixture'),
+        ))
+        db.session.commit()
+        ids = (first.id, other.id, attachment.id)
+
+    with pymupdf.open() as document:
+        document.new_page().insert_text((40, 40), 'Mass 16 mg')
+        document.new_page().insert_text((40, 40), 'Purity 99.4%')
+        pdf = document.tobytes()
+    image = io.BytesIO()
+    Image.new('RGB', (640, 480), 'white').save(image, 'PNG')
+    objects = {'legacy.pdf': (pdf, 'application/pdf'), 'named.png': (image.getvalue(), 'image/png')}
+    read = Mock(side_effect=lambda key, max_bytes: objects[key])
+    monkeypatch.setattr('app.public_certificates.read_result_file', read)
+
+    def verify(request, timeout):
+        fields = parse_qs(request.data.decode())
+        assert fields['secret'] == ['test-secret']
+        assert timeout <= 5
+        action = fields['response'][0]
+        return io.BytesIO(json.dumps({'success': True, 'action': action, 'hostname': 'localhost'}).encode())
+
+    monkeypatch.setattr('app.abuse_protection.urlopen', verify)
+    return app, config, ids, objects, read
+
+
+def _login(client, name):
+    response = client.post('/login', data={
+        'username': name, 'password': 'test-password', 'cf-turnstile-response': 'login',
+    })
+    assert response.status_code == 302
+
+
+def _grant(client, file_url):
+    blocked = client.get(file_url)
+    assert blocked.status_code == 302 and '/public-results/verify?' in blocked.location
+    assert blocked.headers['Cache-Control'] == 'private, no-store'
+    assert client.post(blocked.location, data={'cf-turnstile-response': 'certificate'}).status_code == 303
+
+
+def test_account_forms_verify_before_side_effects(certificate_site, monkeypatch):
+    app, *_ = certificate_site
+    welcome, reset = Mock(), Mock()
+    monkeypatch.setattr('app.routes.send_notification_message', welcome)
+    monkeypatch.setattr('app.routes._send_account_reset_link', reset)
+    client = app.test_client()
+    signup = {'username': 'new-user', 'email': 'new@example.net', 'password': 'test-password',
+              'confirm_password': 'test-password', 'notification_channel': 'email'}
+    assert 'data-action="signup"' in client.post('/register', data=signup).get_data(as_text=True)
+    assert not welcome.called
+    assert client.post('/register', data=dict(signup, **{'cf-turnstile-response': 'signup'})).status_code == 302
+    welcome.assert_called_once()
+    login = {'username': 'member-one', 'password': 'test-password'}
+    assert client.post('/login', data=dict(login, **{'cf-turnstile-response': 'signup'})).status_code == 200
+    with client.session_transaction() as session:
+        assert '_user_id' not in session
+    assert client.post('/password-reset', data={'username': 'member-one'}).status_code == 200
+    assert not reset.called
+    for name in ('member-one', 'unknown-user'):
+        response = client.post('/password-reset', follow_redirects=True,
+                               data={'username': name, 'cf-turnstile-response': 'password_reset'})
+        assert 'If an account matches' in response.get_data(as_text=True)
+    reset.assert_called_once()
+
+    def unavailable(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr('app.abuse_protection.urlopen', unavailable)
+    response = client.post('/login', data=dict(login, **{'cf-turnstile-response': 'login'}))
+    assert 'Verification is temporarily unavailable' in response.get_data(as_text=True)
+    with client.session_transaction() as session:
+        assert '_user_id' not in session
+
+
+def test_certificate_grants_expire_and_are_revoked_on_identity_change(certificate_site):
+    app, _, (result, _, file_id), _, storage = certificate_site
+    cover = f'/result-image/public/{result}'
+    download = f'/result-attachments/{file_id}?download=1'
+    client = app.test_client()
+    assert client.get('/public-results/verify?next=//example.net').status_code == 400
+    assert client.head(cover).status_code == 302
+    blocked = client.get(download)
+    assert client.post(blocked.location, data={'cf-turnstile-response': 'login'}).status_code == 200
+    assert not storage.called
+    assert client.post(blocked.location, data={'cf-turnstile-response': 'certificate'}).location == download
+    assert client.get(download).status_code == 200
+    assert client.get(cover, headers={'Range': 'bytes=0-10'}).status_code == 206
+
+    _login(client, 'member-one')
+    _grant(client, cover)
+    cookie = client.get_cookie('session').value
+    assert client.get('/logout').status_code == 302
+    # A session cookie copied before logout cannot recover the revoked certificate grant.
+    replay = app.test_client()
+    replay.set_cookie('session', cookie)
+    assert '/public-results/verify?' in replay.get(cover).location
+
+    _grant(client, cover)
+    with app.app_context():
+        CertificateAccessGrant.query.update({'expires_at': datetime.utcnow() - timedelta(seconds=1)})
+        db.session.commit()
+    assert '/public-results/verify?' in client.get(cover).location
+
+
+def test_rendering_is_viewer_specific_and_private_for_concurrent_pdf_reads(certificate_site):
+    app, _, (result, _, file_id), objects, storage = certificate_site
+    cover = f'/result-image/public/{result}'
+    clients = [app.test_client() for _ in range(3)]
+    for client, name in zip(clients[1:], ('member-one', 'member-two'), strict=True):
+        _login(client, name)
+    for client in clients:
+        _grant(client, cover)
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        responses = list(workers.map(lambda client: client.get(cover), clients))
+    # If two different variants contend for the same renderer, the request can safely be retried.
+    responses = [client.get(cover) if response.status_code == 503 else response
+                 for client, response in zip(clients, responses, strict=True)]
+    codes = []
+    for position, response in enumerate(responses):
+        assert response.status_code == 200
+        assert response.headers['Cache-Control'] == 'private, no-store'
+        assert 'Location' not in response.headers
+        assert response.data != objects['legacy.pdf'][0]
+        with pymupdf.open(stream=response.data, filetype='pdf') as document:
+            assert len(document) == 2
+            pages = [page.get_text() for page in document]
+            assert 'Mass 16 mg' in pages[0] and 'Purity 99.4%' in pages[1]
+            assert all(page.count(f'Public Result #{result}') > 2 for page in pages)
+            page_codes = [set(re.findall(r'\b[0-9a-f]{20}\b', page)) for page in pages]
+            assert page_codes[0] == page_codes[1]
+            assert len(page_codes[0]) == int(position > 0)
+            codes.extend(page_codes[0])
+    assert len(set(codes)) == 2
+    assert storage.call_count == 3
+    assert clients[1].get(cover).data == responses[1].data
+    assert storage.call_count == 3
+
+    filename = clients[2].get(f'/result-attachments/{file_id}?download=1')
+    assert filename.status_code == 200 and 'attachment;' in filename.headers['Content-Disposition']
+    with Image.open(io.BytesIO(filename.data)) as marked:
+        assert marked.size == (640, 480)
+        assert marked.getpixel((0, 0)) == (255, 255, 255, 255)
+        assert any(low < 255 for low, _ in marked.getextrema()[:3])
+
+
+def test_admin_originals_keep_exact_bytes_and_audit_access(certificate_site, monkeypatch):
+    app, _, (result, other, file_id), objects, _ = certificate_site
+    legacy = f'/admin/public-results/{result}/certificate-original'
+    named = f'{legacy}/{file_id}'
+    member = app.test_client()
+    _login(member, 'member-one')
+    assert member.get(named).status_code == 403
+    admin = app.test_client()
+    _login(admin, 'admin')
+    for path in (f'/public-results/{result}', f'/admin/public-results/{result}/edit'):
+        page = admin.get(path).get_data(as_text=True)
+        assert 'Download original' in page
+        assert legacy in page and named in page
+    _grant(admin, legacy)
+    for path, key in ((legacy, 'legacy.pdf'), (named, 'named.png')):
+        response = admin.get(path)
+        assert response.status_code == 200
+        assert response.headers['Cache-Control'] == 'private, no-store'
+        assert response.data == objects[key][0]
+    assert admin.get(f'/admin/public-results/{other}/certificate-original/{file_id}').status_code == 404
+    with app.app_context():
+        audits = CertificateDownloadAudit.query.order_by(CertificateDownloadAudit.id).all()
+        assert [row.attachment_id for row in audits] == [None, file_id]
+        assert all(row.admin_id == User.query.filter_by(username='admin').one().id for row in audits)
+        target = db.session.get(PublicResult, result)
+        run = enqueue_analysis(target, 'upload')
+        assert run.source_reference == 'legacy.pdf'
+        monkeypatch.setattr('app.result_analysis.sources.read_result_file', lambda key, limit: objects[key])
+        document = acquire_run_source(run, ProviderCapabilities(direct_pdf=True, image_media_types=()),
+                                      get_analysis_settings())
+        assert document.raw_bytes == objects['legacy.pdf'][0]
+        remove_attachment(target.result_attachments[0])
+        target.publication_status = 'unpublished'
+        db.session.commit()
+    assert admin.get(named).status_code == 404
+    assert member.get(f'/result-image/public/{result}').status_code == 404
+
+
+def test_replacement_bypasses_cached_version_and_failure_never_sends_original(certificate_site, monkeypatch):
+    app, _, (result, _, _), objects, storage = certificate_site
+    cover = f'/result-image/public/{result}'
+    client = app.test_client()
+    _grant(client, cover)
+    assert client.get(cover).status_code == 200
+    with app.app_context():
+        target = db.session.get(PublicResult, result)
+        target.results_image_key = 'replacement.pdf'
+        db.session.commit()
+    objects['replacement.pdf'] = (b'%PDF-invalid', 'application/pdf')
+    sign = Mock()
+    monkeypatch.setattr('app.routes.generate_result_image_presigned_url', sign)
+    response = client.get(cover)
+    assert response.status_code == 503
+    assert 'Try again' in response.get_data(as_text=True)
+    assert 'Location' not in response.headers
+    assert response.headers['Cache-Control'] == 'private, no-store'
+    assert storage.call_args.args[0] == 'replacement.pdf'
+    assert not sign.called
+
+
+def test_public_storage_opt_out_is_explicit_and_admin_only(certificate_site, monkeypatch):
+    app, _, (result, _, _), objects, _ = certificate_site
+    client = app.test_client()
+    _login(client, 'admin')
+    sign = Mock(return_value='https://storage.example/signed')
+    monkeypatch.setattr('app.routes.generate_result_image_presigned_url', sign)
+    storage_client = Mock()
+    monkeypatch.setattr('app.storage._build_client', Mock(return_value=storage_client))
+    with app.app_context():
+        db.session.add_all(NotificationConfig(key=key, value=value) for key, value in (
+            ('storage_enabled', 'true'), ('storage_bucket', 'fixture'),
+            ('storage_access_key_id', 'fixture'), ('storage_secret_access_key', 'fixture'),
+            ('storage_make_public', 'true'),
+        ))
+        db.session.commit()
+
+    def uploaded(category):
+        with app.app_context():
+            upload_result_image(FileStorage(io.BytesIO(objects['named.png'][0]), filename='report.png'), category)
+        return storage_client.put_object.call_args.kwargs
+
+    assert 'ACL' not in uploaded('public-results')
+    assert uploaded('group-tests')['ACL'] == 'public-read'
+    member = app.test_client()
+    _login(member, 'member-one')
+    settings = '/admin/public-results/access'
+    assert member.post(settings, data={'certificate_protection': 'disabled'}).location.endswith('/dashboard')
+    assert 'ACL' not in uploaded('public-results')
+    assert client.post(settings, data={'certificate_protection': 'disabled', 'allow_anonymous': 'y'}).status_code == 302
+    assert uploaded('public-results')['ACL'] == 'public-read'
+    assert app.test_client().get(f'/result-image/public/{result}').location == sign.return_value
+    assert client.post(settings, data={'certificate_protection': 'enabled', 'allow_anonymous': 'y'}).status_code == 302
+    assert 'ACL' not in uploaded('public-results')
+    assert '/public-results/verify?' in app.test_client().get(f'/result-image/public/{result}').location
+
+
+def test_redis_limiter_and_grant_apply_across_app_instances(certificate_site):
+    uri = os.environ.get('TEST_CERTIFICATE_REDIS_URI')
+    if not uri:
+        pytest.skip('Set TEST_CERTIFICATE_REDIS_URI to a disposable Redis instance.')
+    _, config, (result, _, file_id), _, _ = certificate_site
+    settings = dict(config, RATELIMIT_ENABLED=True, RATELIMIT_STORAGE_URI=uri,
+                    RATELIMIT_KEY_PREFIX=f'test:{uuid4()}', PUBLIC_CERTIFICATE_RATE_LIMIT='2 per minute',
+                    PUBLIC_RESULTS_RATE_LIMIT='1 per minute')
+    first, second = [create_app(settings).test_client() for _ in range(2)]
+    cover = f'/result-image/public/{result}'
+    _grant(first, cover)
+    second.set_cookie('session', first.get_cookie('session').value)
+    assert second.get(f'/result-attachments/{file_id}').status_code == 200
+    response = first.get(cover, headers={'X-Forwarded-For': '198.51.100.9'})
+    assert response.status_code == 429
+    assert response.headers.get('Retry-After')
+    _login(first, 'member-one')
+    assert first.get('/my-results').status_code == 200
+    second.set_cookie('session', first.get_cookie('session').value)
+    assert second.get(f'/public-results/{result}').status_code == 429
+
+
+def test_preflight_flags_an_original_readable_without_credentials(certificate_site, monkeypatch):
+    app, _, (result, _, _), _, _ = certificate_site
+    monkeypatch.setattr('app.public_certificates.rendered_certificate', lambda *args: ('pdf', b'derivative'))
+    monkeypatch.setattr('app.public_certificates.result_file_is_public', lambda key: key == 'legacy.pdf')
+    report = app.test_cli_runner().invoke(args=['check-public-certificates'])
+    assert report.exit_code == 1
+    assert f'Original is publicly readable for Public Result #{result}' in report.output
+    assert 'Checked 2 certificates. 1 failed.' in report.output

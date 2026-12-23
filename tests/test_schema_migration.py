@@ -72,6 +72,8 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertIn("discord_command_invocations", table_names)
             self.assertIn("result_analysis_runs", table_names)
             self.assertIn("result_analysis_findings", table_names)
+            self.assertIn("certificate_access_grants", table_names)
+            self.assertIn("certificate_download_audits", table_names)
             analysis_columns = [column["name"] for column in inspector.get_columns("result_analysis_runs")]
             self.assertIn("source_sha256", analysis_columns)
             self.assertIn("lease_expires_at", analysis_columns)

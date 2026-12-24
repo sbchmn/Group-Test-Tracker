@@ -99,6 +99,36 @@ def test_combined_notes(app):
         assert 'Sunday' not in str(call.call_args.kwargs)
 
 
+def test_a_report_no_match_does_not_discard_the_notes_answer(app):
+    from app.telegram_result_chat import current
+
+    admin = User.query.one()
+    publish(admin, 'Registration for Shed GB#3 closed on Friday.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            together(search(), response('openai', 'admin_facts', {'action': 'fact'})),
+            response('openai', text='{"answer":"Registration closed on Friday.","sources":[1]}'),
+        ]
+        question = 'Do we have R30 results and when did registration close for Shed GB#3?'
+        answer = ask('s', 'tg:1', question, mentioned=True)
+
+    assert 'Registration closed on Friday.' in answer.text
+    assert 'no published results' in answer.text
+    workflow = {
+        'chat': '-100', 'chat_type': 'group', 'thread': None, 'user': '1', 'private': False,
+        'lookup': answer.lookup, 'context': answer.context, 'text': answer.text, 'links': [],
+    }
+    assert current(workflow)
+    db.session.add(PublicResult(
+        title='Retatrutide 30mg', created_by=admin.id, publication_status='published',
+        tags=PublicResult.query.filter_by(title='Tirz 300').one().tags[:],
+        item_results=[{'name': 'Reading', 'result': 'Published finding'}],
+    ))
+    db.session.commit()
+    assert not current(workflow)
+
+
 @pytest.mark.parametrize('include_report', [False, True])
 def test_synthesis_can_use_all_six_relevant_notes(app, include_report):
     admin = User.query.one()
@@ -354,7 +384,7 @@ def test_telegram_explains_qualified_report_reading_and_followup(app, planner_av
         call = build.return_value.client.with_options.return_value.responses.create
         call.side_effect = [
             *first_turn,
-            response('openai', text='{"action":"general","topic":"meaning"}'),
+            search(result_scope='displayed', interpret_results=True),
             compose('This is an upper bound.\n{report_1.measurement_1.meaning}'),
         ]
         assert handle({
@@ -693,17 +723,16 @@ def test_explaining_how_to_read_tests_can_continue_after_a_note_only_reply(app, 
             response('openai', 'admin_facts', {'action': 'fact', 'fact_scope': 'general'}),
             response('openai', text=json.dumps({'answer': note, 'sources': [1]})),
             response('openai', 'admin_facts', {'action': action, 'fact_scope': 'general', 'topic': 'coverage'}),
-            response('openai', text='{"answer":"","sources":[]}'),
-            response('openai', text=json.dumps({'answer': explanation})),
+            response('openai', text=json.dumps({'answer': '', 'sources': [], 'background': explanation})),
         ]
         overview = ask('s', 'tg:1', 'What is M/P/E?', mentioned=True)
         remember('s', 17, overview)
         answer = ask('s', 'tg:1', 'How should I interpret M/P/E test results?', reply=17)
 
     assert answer.text == explanation and not answer.links
-    assert answer.context['query']['action'] == 'general'
-    assert note in str(call.call_args_list[-2].kwargs['input'])
-    assert note not in call.call_args.kwargs['input']
+    assert answer.context['query']['cited'] == []
+    assert note in str(call.call_args.kwargs['input'])
+    assert call.call_count == 4
 
 
 def test_batch_questions_cannot_use_the_general_explanation_fallback(app):
@@ -718,6 +747,52 @@ def test_batch_questions_cannot_use_the_general_explanation_fallback(app):
 
     assert 'enough information in the public notes' in answer.text
     assert call.call_count == 2
+
+
+@pytest.mark.parametrize('available_notes', [True, False])
+def test_practical_conversation_can_answer_with_or_without_a_matching_note(app, available_notes):
+    note = 'For ETH payments, double-check the recipient’s address.'
+    if available_notes:
+        publish(User.query.one(), note)
+    guidance = (
+        'Check whether Cash App offers ETH withdrawals on the recipient’s network for your account. '
+        'Availability can vary. If it only offers Bitcoin, use a service that supports sending ETH.'
+    )
+    answer_text = 'The group’s payment note says to double-check the recipient’s address.' if available_notes else ''
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'fact', 'topic': 'ETH transfers'}),
+            response('openai', text=json.dumps({
+                'answer': answer_text,
+                'sources': [1] if available_notes else [],
+                'support': {'1': [1]} if available_notes else {},
+                'background': guidance,
+            })),
+        ]
+        answer = ask('s', 'tg:1', 'How do I use Cash App to send ETH to an ETH address?', mentioned=True)
+
+    assert answer.text == '\n\n'.join(filter(None, (answer_text, guidance)))
+    assert answer.context['query']['cited'] == ([1] if available_notes else [])
+    assert answer.context['query']['goal'] == 'ETH transfers'
+    assert call.call_count == 2
+
+
+def test_rejected_background_preserves_the_sourced_part_of_the_reply(app):
+    note = 'For ETH payments, double-check the recipient’s address.'
+    publish(User.query.one(), note)
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'fact'}),
+            response('openai', text=json.dumps({
+                'answer': note, 'sources': [1], 'background': 'Send it to 0x123abc.',
+            })),
+        ]
+        answer = ask('s', 'tg:1', 'What should I know about ETH payments?', mentioned=True)
+
+    assert answer.text == note
+    assert answer.context['query']['cited'] == [1]
 
 
 def test_no_inflections_for_product_codes():

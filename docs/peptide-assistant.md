@@ -40,7 +40,7 @@ Facts are public across every enabled chat, including when the admin used a DM. 
 
 ## How the assistant answers
 
-- The assistant checks local terminology and relevant public notes before giving a general explanation. M/P/E means mass, purity and endotoxin testing. For general questions such as “What does endotoxin testing measure?” the conversation model can give a brief explanation from its training. This is general education and may be inaccurate or out of date.
+- The assistant can answer practical questions, explain concepts and ask clarifying questions. It checks public notes for local claims and can combine relevant notes with general guidance in one reply. When current features of a third-party app matter, it explains what the user needs to verify.
 - For group questions, the app ranks relevant public notes locally and sends up to six to the configured provider with the question and limited follow-up context. The model combines relevant details and returns source IDs. The app checks citations and numeric claims against the selected notes and checks again for edits or withdrawals. These checks cannot verify every statement. If generation fails, the bot can use relevant details from up to two matching notes and logs the failure under `public_fact_answer`.
 - For published results, local code selects records, displays measurements and builds links. For an interpretation, the model receives the selected public readings, report references, labels, batch names, available calculations and any requested matching public notes. A single unambiguous net content in mg can be compared with the labeled mg amount. Purity and fill cannot establish sterility or safety. The app rechecks the data after generation and before queued Telegram delivery. Failed interpretations fall back to the published readings and log under `public_report_answer`.
 
@@ -76,8 +76,8 @@ For a general explanation, GTM also checks the question against the public fact 
 The search includes common English singular and plural forms and gives exact words
 more weight. Existing notes need no reindexing. In the conversation tester, check
 **Public vocabulary check** for the candidate count and **Retrieved public notes**
-for the evidence supplied to the model. If the model explicitly finds no support
-in those candidates, a separate general explanation can use the remaining call budget.
+for the evidence supplied to the model. The model can answer the general part of a
+question after a partial or empty note lookup. Claims about GTM still require evidence.
 
 Each native tool request has its own parameters and results. A second call can
 write an answer after lookup. For interpreted reports the model can select a

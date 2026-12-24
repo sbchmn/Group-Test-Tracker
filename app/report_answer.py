@@ -79,6 +79,8 @@ def openai_format(notes, kind='report'):
             'additionalProperties': False,
         },
     }
+    if kind == 'fact':
+        fields['background'] = {'type': 'string'}
     return {
         'type': 'json_schema',
         'name': f'public_{kind}_answer',

@@ -5175,6 +5175,60 @@ def result_analysis_config():
     )
 
 
+@main_bp.route('/admin/settings/result-analysis/assistant', methods=['GET', 'POST'])
+@login_required
+@admin_required
+def assistant_console():
+    from .assistant_runtime import LIMITS, limits, usage_summary
+    from .result_chat import ask
+
+    if not current_user.is_active or not entitlement_enabled('result_analysis'):
+        abort(404)
+    settings = dict(db.session.query(NotificationConfig.key, NotificationConfig.value).filter(
+        NotificationConfig.key.startswith('qa_', autoescape=True)).all())
+    trace = {}
+    answer = None
+    checks = []
+    if request.method == 'POST':
+        action = request.form.get('action')
+        if action == 'save':
+            guidance = request.form.get('guidance', '').strip()
+            if len(guidance) > 1200:
+                abort(400)
+            values = {'qa_instructions': guidance}
+            for side in ('input', 'output'):
+                price = request.form.get('price_' + side, '').strip()
+                if price and not re.fullmatch(r'[0-9]{1,5}(?:[.][0-9]{1,6})?', price):
+                    abort(400)
+                values['qa_price_' + side] = price
+            try:
+                values.update({'qa_limit_' + k: str(int(request.form[k])) for k in LIMITS})
+                limits(values)
+            except ValueError:
+                abort(400)
+            _save_notification_config_values(values)
+            db.session.commit()
+            flash('Assistant settings saved.', 'success')
+            return redirect(url_for('main.assistant_console'))
+        question = request.form.get('question', '').strip()
+        if action != 'test' or not 1 <= len(question) <= 1200:
+            abort(400)
+        user = f'preview:{current_user.id}'
+        answer = ask(user, user, question, mentioned=True, trace=trace)
+        if answer:
+            for field, expected in [('include', True), ('exclude', False)]:
+                for phrase in request.form.get(field, '')[:500].splitlines():
+                    phrase = phrase.strip()
+                    if phrase:
+                        checks.append((field, phrase, (phrase.casefold() in answer.text.casefold()) == expected))
+        else:
+            flash('Enable public result conversations to test the assistant.', 'warning')
+    return private_response(render_template(
+        'admin/assistant_console.html', settings=settings, fields=LIMITS, values=limits(settings),
+        usage=usage_summary(), trace=trace, answer=answer, checks=checks,
+    ))
+
+
 @main_bp.route('/admin/settings/result-analysis/facts', methods=['POST'])
 @login_required
 @admin_required

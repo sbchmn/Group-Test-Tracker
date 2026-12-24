@@ -97,7 +97,69 @@ Synthetic evaluation in `tests/test_peptide_chat.py` covers 34 named inputs, sev
 
 Disable conversations, pause workers and back up the facts and local catalog. To revert both migrations, run `flask --app app db downgrade d27829bbc312` using the upgraded code, then restore the prior application version and restart. This drops the product index and all bot facts. The original records and attachment tables remain in place. Resynchronize Discord commands after rollback.
 
+## Assistant settings and evaluation
+
+Open **Admin → Settings → Result Analysis → Assistant settings, usage and testing**.
+The preview uses the configured conversation model, normal publication filters and
+a separate administrator minute allowance. It consumes daily question quota and
+can incur provider charges. It sends no chat message, stores no reply state and
+creates no alias suggestion. The trace is returned only on this admin request.
+It shows the instructions, tool requests, validated filters, evidence used for
+generation, fallback reasons and reply. The trace excludes provider credentials
+and hidden model reasoning.
+
+Try a published product with multiple certificates and a batch with a public policy.
+Enter one phrase per line under **Must include** and **Must exclude**. Check for
+the correct readings, the absence of unrelated products, and the distinction
+between a testing condition and a vendor guarantee. Checks ignore case and apply
+to the reply text. Inspect the links separately. Preview starts fresh, so test
+replies and interactive menus in a staging chat.
+
+Style guidance is included with the model instructions on both platforms. Keep
+it public and free of secrets. Use the facts editor for knowledge. The planner
+can suggest related terms for indexed note retrieval. Literal words, topic,
+batch, product, prior context and synonyms contribute to selection. GTM checks
+explicit product and batch filters locally. This deployment does not need an
+embedding service or a second copy of the notes.
+
+The default budget allows three provider requests, six tool requests, six notes
+(three with a report), four reports per interpretation and 500 output tokens per
+call. It allows 25 seconds for AI work. A model can ask for a complementary
+source during synthesis. GTM retrieves the combined evidence again and disables
+further requests on the last call. An explicit unsupported-tools rejection can
+use a JSON plan within the same budget. Shorter budgets can cause local fallback.
+Provider timeouts limit network operations and elapsed time is checked between
+calls. This is not a hard deadline for database or chat delivery.
+
+Enter both USD rates per million tokens to enable estimates. Update rates after
+switching models. Estimates use reported input and output totals and do not
+account for special pricing or cache discounts. Calls with incomplete usage leave
+the question unpriced. The dashboard reads up to the last 500 AI turns from a
+512 KiB rotating file in the Flask instance directory. It records timing, model,
+counts and estimates. It omits user identifiers, questions, tool arguments,
+evidence and replies. The web process can only display worker usage when both
+share the file. An ephemeral filesystem loses these statistics on replacement.
+
+This upgrade from PR #72 needs no migration. To roll back just this upgrade,
+redeploy that version and restart the bot workers. Existing facts and result
+records are unchanged.
+
 ## Conversation storage and query cost
+
+The planner can refer to the last four question and response pairs using
+structured subjects and action summaries. It must retrieve measurements and
+notes again. The window defaults to eight messages over 15 minutes. Lowering
+the duration or setting recent messages to zero restricts what the planner can
+use. Existing button authorization still expires after 15 minutes. SQL stores
+one delivery state per reply. The default mention path reads recent states in
+one query. Explicit replies look back only from their referenced message.
+
+Optionally set `ASSISTANT_REDIS_URL` and a unique `ASSISTANT_CACHE_NAMESPACE`
+on all components to cache the last four summaries per user and chat or topic.
+Use an isolated database with authenticated TLS in production. Cache lists
+expire after 15 minutes of inactivity. The time filter applies to each entry.
+SQL remains authoritative for the current reply and is used when the cache is
+missing, stale or unavailable. No conversation is automatically published.
 
 Run the standard `flask --app app run-worker` service, including on installations using only Discord. Its inbox maintenance pass removes expired conversation state, counters and alias proposals once per minute, in the existing maintenance transaction. Timed-out replies are ignored even if the worker is offline. Cleanup resumes on the next maintenance pass. A reply stores structured search filters, a few identifiers, privacy status and available button choices for 15 minutes. The chat state table does not keep a transcript. The separate delivery queues retain their existing retry and expiry policies.
 

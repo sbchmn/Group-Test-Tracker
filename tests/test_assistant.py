@@ -1,0 +1,213 @@
+# ruff: noqa: F811  (shared pytest application fixture)
+import json
+import os
+from types import SimpleNamespace as Obj
+from unittest.mock import patch
+from uuid import uuid4
+
+import pytest
+
+from app import db
+from app.assistant_runtime import LIMITS, active
+from app.bot_facts import publish
+from app.models import NotificationConfig, ResultChatState, User
+from app.result_chat import ask, remember
+from tests.test_result_chat import app  # noqa: F401
+
+
+def response(provider, name=None, args=None, text=''):
+    usage = Obj(input_tokens=120, output_tokens=30)
+    if provider == 'anthropic':
+        block = Obj(type='tool_use', id='id1', name=name, input=args) if name else Obj(type='text', text=text)
+        return Obj(content=[block], usage=usage)
+    if provider == 'xai':
+        calls = [Obj(id='id1', function=Obj(name=name, arguments=json.dumps(args)))] if name else []
+        return Obj(choices=[Obj(message=Obj(content=text, tool_calls=calls))], usage=usage)
+    calls = [Obj(type='function_call', call_id='id1', name=name, arguments=json.dumps(args))] if name else []
+    return Obj(output=calls, output_text=text, usage=usage)
+
+
+@pytest.mark.parametrize('provider', ['openai', 'anthropic', 'xai'])
+def test_native_round_trip(app, provider):
+    publish(User.query.one(), 'Shed GB#3 registration closed on Friday.')
+    trace = {}
+    with (
+        patch('app.result_chat.provider_config', return_value={'name': provider, 'model': 'test'}),
+        patch('app.result_chat.build_provider') as build,
+    ):
+        client = build.return_value.client.with_options.return_value
+        call = {
+            'openai': client.responses.create,
+            'anthropic': client.messages.create,
+            'xai': client.chat.completions.create,
+        }[provider]
+        call.side_effect = [
+            response(provider, 'public_results', {'action': 'search', 'interpret_results': True}),
+            response(provider, 'admin_facts', {'action': 'fact'}),
+            response(
+                provider,
+                text='{"answer":"The reports show different readings. Registration closed on Friday.","sources":[1],"support":{"1":[1]}}',
+            ),
+        ]
+        answer = ask(
+            'a',
+            'u',
+            'How do the T30 results from Shed GB3 look and when did registration close?',
+            mentioned=True,
+            trace=trace,
+        )
+        assert 'Friday' in answer.text and '99.1%' in answer.text
+        assert trace['usage']['tools'] == 2 and trace['usage']['calls'] == 3
+        assert trace['usage']['input'] == 360 and trace['usage']['fallbacks'] == 0
+        assert 'tools' not in call.call_args.kwargs
+        assert '99.1%' in str(call.call_args_list[1].kwargs)
+        assert 'Friday' in str(call.call_args.kwargs)
+        assert 'id1' in str(call.call_args.kwargs)
+        assert not any(word in str(call.call_args_list) for word in ['secret', 'Other value', 'Hidden'])
+        assert active.get() is None
+
+
+def test_semantic_lookup_and_no_persisted_prompt(app, tmp_path):
+    path = tmp_path / 'usage'
+    app.config['ASSISTANT_USAGE_PATH'] = str(path)
+    publish(User.query.one(), 'Parcels travel by courier.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'fact', 'semantic_terms': ['courier', 'parcels']}),
+            response('openai', text='{"answer":"They travel by courier.","sources":[1],"support":{"1":[1]}}'),
+        ]
+        answer = ask('a', 'u', 'What shipping method is used?', mentioned=True)
+        assert answer.text == 'They travel by courier.'
+        assert 'shipping' not in path.read_text() and 'courier' not in path.read_text()
+        assert ResultChatState.query.filter(ResultChatState.key.startswith('reply:')).count() == 0
+
+
+def test_admin_preview(app, tmp_path):
+    app.config['ASSISTANT_USAGE_PATH'] = str(tmp_path / 'usage')
+    url = '/admin/settings/result-analysis/assistant'
+    c = app.test_client()
+    assert c.get(url).status_code == 302
+    c.post('/login', data={'username': 'owner', 'password': 'secret'})
+    assert url in c.get('/admin/settings/result-analysis').text
+    fields = {key: val[1] for key, val in LIMITS.items()}
+    values = dict(action='save', guidance='Speak plainly.', price_input='2', price_output='5', **fields)
+    assert c.post(url, data={**values, 'tools': 7}).status_code == 400
+    assert c.post(url, data=values).status_code == 302
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.return_value = response('openai', 'public_results', {'action': 'search'})
+        result = c.post(
+            url,
+            data={
+                'action': 'test',
+                'question': 'T30 from Shed GB3',
+                'include': '99.1%',
+                'exclude': '0.1 EU/mL',
+            },
+        )
+        assert 'no-store' in result.headers['Cache-Control']
+        assert 'Speak plainly.' in call.call_args.kwargs['instructions']
+        assert '99.1%' in result.text and 'Pass' in result.text and 'Fail' in result.text
+        assert '$0.00039' in result.text and 'secret' not in result.text
+        assert not ResultChatState.query.filter(ResultChatState.key.startswith('reply:')).count()
+
+
+def test_invalid_tools_and_limits(app):
+    db.session.add(NotificationConfig(key='qa_limit_calls', value='1'))
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.return_value = response('openai', 'private_groups', {'action': 'search'})
+        trace = {}
+        ask('a', 'u', 'T30 from Shed GB3', mentioned=True, trace=trace)
+        assert trace['usage']['fallbacks'] == 1 and not trace['usage']['tools']
+        call.return_value = response(
+            'openai', 'public_results', {'action': 'search', 'interpret_results': True}
+        )
+        result = ask('a', 'u', 'How do the T30 results from Shed GB3 look?', mentioned=True, trace={})
+        assert call.call_count == 2 and '99.1%' in result.text
+
+
+@pytest.mark.parametrize('cache', ['sql', 'offline', 'redis'])
+def test_bounded_history(app, cache):
+    if cache == 'redis':
+        if not os.getenv('TEST_CERTIFICATE_REDIS_URI'):
+            pytest.skip('Needs Redis')
+        app.config.update(
+            ASSISTANT_REDIS_URL=os.environ['TEST_CERTIFICATE_REDIS_URI'], ASSISTANT_CACHE_NAMESPACE=uuid4().hex
+        )
+    if cache == 'offline':
+        app.config['ASSISTANT_REDIS_URL'] = 'redis://127.0.0.1:1'
+    with patch('app.result_chat._parse') as parse:
+        parse.return_value = {'action': 'search'}
+        for i, q in enumerate(['T30 from Shed GB3', 'Tirz 300']):
+            answer = ask('tg:1:2:3', 'u', q, mentioned=True)
+            remember('tg:1:2:3', i + 1, answer)
+        parse.return_value = {'action': 'search', 'history_index': 2}
+        answer = ask('tg:1:2:3', 'u', 'Back to the earlier one, what were the readings?', mentioned=True)
+        history = parse.call_args.kwargs['hints']['recent_newest_first']
+        assert len(history) == 2 and '99.1%' not in str(history)
+        assert '99.1%' in answer.text and '300mg result' not in answer.text
+        ask('tg:1:2:4', 'u', 'What about that?', mentioned=True)
+        assert not parse.call_args.kwargs['hints']['recent_newest_first']
+
+
+def test_text_only_provider_retries_only_explicit_rejection(app):
+    class NoTools(Exception):
+        status_code = 400
+
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [NoTools('Tools unsupported'), response('openai', text='{"action":"search"}')]
+        trace = {}
+        answer = ask('a', 'u', 'T30 from Shed GB3', mentioned=True, trace=trace)
+        assert '99.1%' in answer.text and call.call_count == 2
+        assert 'tools' not in call.call_args.kwargs
+        assert trace['usage']['missing_usage'] == 1
+
+
+def test_expiry_disable_and_tool_cap(app):
+    db.session.add_all(
+        [
+            NotificationConfig(key='qa_limit_messages', value='0'),
+            NotificationConfig(key='qa_limit_tools', value='1'),
+        ]
+    )
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.return_value = response('openai', 'public_results', {'action': 'search'})
+        answer = ask('a', 'u', 'T30 from Shed GB3', mentioned=True)
+        remember('a', 1, answer)
+        assert ask('a', 'u', 'what about that?', reply=1) is None
+        call.return_value.output.extend(response('openai', 'admin_facts', {'action': 'fact'}).output)
+        trace = {}
+        ask('a', 'u', 'T30 from Shed GB3', mentioned=True, trace=trace)
+        assert trace['usage']['tools'] == 0 and trace['usage']['fallbacks'] == 1
+        assert 'tool_budget' in str(trace)
+
+
+def test_admin_trace_fact_and_report(app, tmp_path):
+    app.config['ASSISTANT_USAGE_PATH'] = str(tmp_path / 'usage')
+    publish(User.query.one(), 'Shed GB#3 registration closed on Friday.')
+    c = app.test_client()
+    c.post('/login', data={'username': 'owner', 'password': 'secret'})
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        plan = response('openai', 'public_results', {'action': 'search'})
+        other = response('openai', 'admin_facts', {'action': 'fact'})
+        other.output[0].call_id = 'id2'
+        plan.output.extend(other.output)
+        call.side_effect = [
+            plan,
+            response(
+                'openai', text='{"answer":"Registration closed on Friday.","sources":[1],"support":{"1":[1]}}'
+            ),
+        ]
+        page = c.post(
+            '/admin/settings/result-analysis/assistant',
+            data={'action': 'test', 'question': 'How do T30 results from Shed GB3 look?'},
+        )
+        assert 'Retrieved published reports' in page.text and 'Friday' in page.text and '99.1%' in page.text
+        assert 'Other value' not in page.text

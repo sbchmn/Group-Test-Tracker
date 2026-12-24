@@ -503,7 +503,7 @@ def test_report_before_quality_answer(market):
     with patch('app.result_chat._complete') as model:
         model.side_effect = [
             '{"action":"general","explanation":"Please provide the report details."}',
-            '{"answer":"Purity was 99.90%. Net content was 1.51 mg (5.03%) above the label. These readings cannot establish safety.","sources":[1]}',
+            '{"answer":"Purity was 99.90%. Net content was 1.51 mg (5.03%) above the label. These readings cannot establish safety.","sources":[1],"support":{"1":[1]}}',
         ]
         result = ask('s', 'tg:1', prompt, mentioned=True)
         assert '5.03%' in result.text and 'provide' not in result.text
@@ -571,18 +571,18 @@ def test_guarantees_and_followup_use_distinct_evidence(market):
             '{"action":"fact"}',
             json.dumps({'answer': note, 'sources': [1]}),
             '{"action":"fact","continuation":true}',
-            '{"answer":"Yes. Purity was 99.90% and fill was 105.03% of label, both above the guarantees.","sources":[1]}',
+            '{"answer":"Yes. Purity was 99.90% and fill was 105.03% of label, both above the guarantees.","sources":[1],"support":{"1":[1,2]}}',
         ]
         first = ask('s', 'tg:1', question_text, mentioned=True)
         assert '98%' in first.text and '90%' in first.text and 'minimum order quantity' in first.text
         assert 'R30' not in first.text and 'testing' not in first.text and 'Admin note' not in first.text
-        assert '5-Amino' not in model.call_args.args[0]
+        assert '5-Amino' in model.call_args.args[0]
         assert first.context['query']['cited'] == [1]
         remember('s', 7, first)
         second = ask('s', 'tg:1', 'Did R30 meet those guarantees?', reply=7)
         assert second.text.startswith('Yes.') and '105.03%' in second.text and '31.51 mg' in second.text
         assert 'Admin note' not in second.text and second.context['report_sources'] == [1]
-        assert 'R30' in json.loads(model.call_args.args[0])['notes']['1']
+        assert 'R30' in ' '.join(json.loads(model.call_args.args[0])['notes']['1'])
     with patch('app.result_chat._parse', side_effect=TimeoutError):
         fallback = ask('other', 'dc:1', question_text, mentioned=True)
         assert '98%' in fallback.text and '90%' in fallback.text and 'minimum order quantity' in fallback.text
@@ -607,19 +607,22 @@ def test_moq_condition_does_not_cross_from_testing_to_guarantee(market):
             'The vendor guaranteed at least 90% purity and at least 98% fill.',
             'The vendor guaranteed at least 98% purity and at least 90% fill. — Admin note #1',
         ]:
-            model.side_effect = ['{"action":"fact"}', json.dumps({'answer': bad, 'sources': [1]})]
+            model.side_effect = [
+                '{"action":"fact"}',
+                json.dumps({'answer': bad, 'sources': [1], 'support': {'1': [3]}}),
+            ]
             first = ask('s', 'tg:1', question_text, mentioned=True)
             assert first.text == 'The vendor guaranteed at least 98% purity and at least 90% fill.'
-            assert 'MOQ' not in model.call_args.args[0] and 'R30' not in model.call_args.args[0]
+            assert len(json.loads(model.call_args.args[0])['notes']['1']) == 3
             assert first.context['query']['cited'] == [1]
         remember('s', 9, first)
         model.side_effect = [
-            '{"action":"search"}',
-            '{"answer":"Yes. Purity was 99.90% and fill was 105.03% of label.","sources":[1]}',
+            '{"action":"search","lookups":["public_results","admin_facts"]}',
+            '{"answer":"Yes. Purity was 99.90% and fill was 105.03% of label.","sources":[1],"support":{"1":[3]}}',
         ]
         follow = ask('s', 'tg:1', 'Did R30 meet those guarantees?', reply=9)
         assert follow.text.startswith('Yes.') and '31.51 mg' in follow.text
-        assert 'MOQ' not in model.call_args.args[0] and '98%' in model.call_args.args[0]
+        assert 'MOQ' in model.call_args.args[0] and '98%' in model.call_args.args[0]
     with patch('app.result_chat._parse', side_effect=TimeoutError):
         fallback = ask('other', 'dc:1', question_text, mentioned=True)
         assert fallback.text == first.text

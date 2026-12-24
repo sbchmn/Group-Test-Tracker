@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from . import db
 from .models import BotFactTerm, PublicBotFact, User
 from .peptides import BATCH, norm
+from .result_intent import IntentError
 
 HELP = (
     'Use /learn followed by a fact safe to publish in every enabled chat on both platforms. '
@@ -231,6 +232,7 @@ def lookup(text, cat, context, ai):
             batch.update(BATCH.findall(tag))
             inherited_group = tag.partition('gb ')[0].strip()
     terms = tokens(text)
+    hints = {norm(t) for t in ai.get('terms', []) if len(norm(t)) >= 3 and norm(t) in text}
 
     def group_name(value):
         match = re.search(r'(\w+) gb \d+\b', value)
@@ -280,8 +282,6 @@ def lookup(text, cat, context, ai):
         )
     for row in candidates:
         body = MPE.sub('m/p/e', norm(row.body))
-        if guarantee_only and not GUARANTEE.search(body):
-            continue
         if group and group_name(body) and group != group_name(body):
             continue
         if batch and not batch.issubset(BATCH.findall(body)):
@@ -322,6 +322,10 @@ def lookup(text, cat, context, ai):
         ):
             continue
         score = 4 * len(matched) + len(overlap) + int(row.id in previous)
+        if guarantee_only and GUARANTEE.search(body):
+            score += 4
+        # Model-proposed search terms can boost matches, never broaden the candidate set.
+        score += sum(1 for term in hints if term in body)
         if MPE.search(text) and MPE.search(body) and not BATCH.search(body):
             score += 8
         if 'what else' in text and row.id in cited:
@@ -331,6 +335,9 @@ def lookup(text, cat, context, ai):
         del ranked[6:]
     if not ranked:
         return ({'action': 'fact', 'facts': []}, {}) if topics or policy or action == 'fact' else None
+    if guarantee_only:
+        specific = [row for row in ranked if GUARANTEE.search(row[2])]
+        ranked = specific or ranked
     notes = {key: body for _, key, body in ranked}
     return {
         'action': 'fact',
@@ -352,14 +359,38 @@ def digest(notes):
     return sha256(json.dumps(notes, sort_keys=True).encode()).hexdigest()
 
 
+def sentences(notes):
+    return {key: re.split(r'(?<=[.!?])\s+', body) for key, body in notes.items()}
+
+
+def supported_text(result, notes):
+    """Resolve model references against local sentences. No model-supplied evidence text is trusted."""
+    refs = result.get('support', {})
+    sources = result.get('sources', [])
+    if not isinstance(refs, dict) or set(refs) - {str(key) for key in sources}:
+        raise IntentError('invalid_note_support')
+    parts = sentences(notes)
+    cited = []
+    for key in sources:
+        statements = parts[key]
+        indexes = refs.get(str(key), [1] if len(statements) == 1 else [])
+        if (
+            not isinstance(indexes, list)
+            or not indexes
+            or len(indexes) > len(statements)
+            or any(type(i) is not int or not 1 <= i <= len(statements) for i in indexes)
+        ):
+            raise IntentError('invalid_note_support')
+        cited.extend(statements[i - 1] for i in sorted(set(indexes)))
+    return ' '.join(cited)
+
+
 def focused_notes(notes, query):
-    """Keep qualifications and exceptions while omitting unrelated follow-on sentences."""
+    """Select statements for local validation and fallback. Generation sees complete notes."""
     focused = {}
-    for key, body in notes.items():
-        statements = re.split(r'(?<=[.!?])\s+', body)
+    for key, statements in sentences(notes).items():
+        topics = query.get('topics', [])
         if query.get('focus') == 'guarantee':
-            # Keep the guarantee and explicit qualifications. Testing eligibility
-            # in another sentence does not establish a condition of sale.
             relevant = [
                 s
                 for s in statements
@@ -369,43 +400,31 @@ def focused_notes(notes, query):
                     s,
                     re.I,
                 )
-                and not re.search(r'\b(?:testing|tests?|tested|m/p/e)\b', s, re.I)
             ]
-            if relevant:
-                statements = relevant
-        elif query.get('topics') == ['moq']:
-            qualified = [
+            if not relevant:
+                continue
+        elif topics == ['moq']:
+            relevant = [
                 s
                 for s in statements
-                if re.search(r'\b(?:reached|met) (?:the )?(?:MOQ|minimum order quantity)[.!?]?$', s, re.I)
-                and not re.search(r'\b(?:that|which) (?:reached|met)\b', s, re.I)
+                if re.search(TOPICS['moq'], norm(s)) and not re.search(TOPICS['coverage'], norm(s))
             ]
-            if qualified:
-                statements = qualified
-        elif query.get('topics') == ['coverage']:
-            coverage = [s for s in statements if re.search(TOPICS['coverage'], MPE.sub('m/p/e', norm(s)))]
-            if coverage:
-                statements = coverage
-        focused[key] = ' '.join(statements) or body
+        elif topics:
+            relevant = [
+                s
+                for s in statements
+                if any(re.search(TOPICS[t], MPE.sub('m/p/e', norm(s))) for t in topics if t in TOPICS)
+            ]
+        else:
+            relevant = []
+        focused[key] = ' '.join(relevant or statements)
     return focused
 
 
 def render_notes(rows, query):
     answers = []
     for body in focused_notes(rows, query).values():
-        body = re.sub(r'(\d+(?:\.\d+)?%) or greater (purity|fill)\b', r'at least \1 \2', body, flags=re.I)
-        body = re.sub(
-            r'^(.{1,60}?GB\s*#?\s*\d+) included a vendor guarantee of ',
-            r'For \1, the vendor guaranteed ',
-            body,
-            flags=re.I,
-        )
-        body = re.sub(
-            r'\bfor items that (?:met|reached) MOQ\b',
-            'for items that met the minimum order quantity',
-            body,
-            flags=re.I,
-        )
+        body = re.sub(r'(\d+(?:\.\d+)?%) or (?:greater|higher)\b', r'at least \1', body, flags=re.I)
         body = re.sub(
             r'\bM\s*/?\s*P\s*/?\s*E\b(?: testing)?', 'mass, purity and endotoxin testing', body, flags=re.I
         )

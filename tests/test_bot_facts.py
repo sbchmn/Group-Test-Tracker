@@ -474,4 +474,46 @@ def test_general_question_gets_standalone_admin_definition(app):
         answer = ask('s', 'dc:1', 'What does M/P/E mean?', mentioned=True)
         assert 'mass, purity and endotoxin' in answer.text and '#1' not in answer.text
         assert answer.context['query']['cited'] == [1]
-        assert json.loads(call.call_args.args[0])['notes'] == {'1': definition}
+        assert json.loads(call.call_args.args[0])['notes'] == {'1': [definition]}
+
+
+def test_planner_can_select_public_sources_and_reject_unsupported_lookups(app):
+    from app.result_intent import IntentError, validate
+    import pytest
+
+    link()
+    for plan in [['private_groups'], ['public_results', 'sql'], 'admin_facts', [{'tool': 'delete'}]]:
+        with pytest.raises(IntentError, match='invalid_lookups'):
+            validate(json.dumps({'action': 'search', 'lookups': plan}))
+    manage('tg', 13, 'Shed GB#3 shipped by courier. Registration closed on Friday.')
+    with patch('app.result_chat._complete') as call:
+        call.side_effect = [
+            '{"action":"fact","lookups":["admin_facts"],"terms":["registration"]}',
+            '{"answer":"Registration closed on Friday.","sources":[1],"support":{"1":[2]}}',
+            '{"action":"search","interpret_results":true,"lookups":["public_results"]}',
+            '{"answer":"The two reports show different readings.","sources":[],"support":{}}',
+            '{"action":"certificates","lookups":["public_certificates","admin_facts"]}',
+            '{"answer":"The reports have attachments and registration closed on Friday.","sources":[1],"support":{"1":[2]}}',
+        ]
+        fact = ask('a', 'tg:13', 'When did registration close for Shed GB3?', mentioned=True)
+        assert fact.text == 'Registration closed on Friday.'
+        assert 'courier' not in fact.text and fact.context['query']['cited'] == [1]
+        assert all(
+            key in call.call_args_list[0].args[2]
+            for key in ('admin_facts', 'public_results', 'public_certificates')
+        )
+        ask('b', 'tg:13', 'How do the T30 results from Shed GB3 look?', mentioned=True)
+        data = json.loads(call.call_args.args[0])
+        assert data['notes'] == {} and '99.1%' in str(data) and '0.1 EU/mL' in str(data)
+        assert 'secret' not in str(data) and 'private' not in str(data)
+        answer = ask(
+            'c',
+            'tg:13',
+            'Are there T30 certificates for Shed GB3 and when did registration close?',
+            mentioned=True,
+        )
+        data = json.loads(call.call_args.args[0])
+        assert 'Friday' in answer.text and 'Friday' in str(data['notes'])
+        assert '99.1%' not in str(data) and '0.1 EU/mL' not in str(data)
+        assert all(row['certificates']['attachments'] == 1 for row in data['reports'])
+        assert call.call_count == 6

@@ -161,11 +161,10 @@ def lookup(text, cat, context, ai):
     action = ai.get('action')
     topics = {key for key, pattern in TOPICS.items() if re.search(pattern, text)}
     policy = re.search(r'\b(?:guarantees?|guaranteed|thresholds?|policy|policies|promised)\b', text)
-    if (
-        not topics
-        and not policy
-        and action in {'availability', 'certificates', 'links', 'search', 'compare', 'list'}
-    ):
+    # A guarantee or testing policy is never evidence of a measured result.
+    if re.search(r'\b(?:measured|readings?|findings|results?|certificates?|coas?|links?)\b', text):
+        return None
+    if action in {'availability', 'certificates', 'links', 'search', 'compare', 'list', 'latest', 'previous'}:
         return None
     if LAB.search(text) and not topics and not policy:
         return None
@@ -324,7 +323,10 @@ def digest(notes):
 
 
 def render(ids, topics):
-    rows = notes_for(ids[:2])
+    return render_notes(notes_for(ids[:2]), topics)
+
+
+def render_notes(rows, topics):
     answers = []
     for key, body in rows.items():
         if topics == ['moq']:

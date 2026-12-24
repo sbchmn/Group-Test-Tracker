@@ -189,7 +189,8 @@ def _fact_answer(question, query, notes, prior, config):
         text, cited = _compose_fact(question, query, notes, prior, config)
     except Exception as exc:
         _ai_fallback(config, 'public_fact_answer', exc)
-        return _answer(query, config)
+        cited = query['facts'][:2]
+        text = bot_facts.render_notes({key: notes[key] for key in cited}, query['topics'])
     # A note may have been edited or withdrawn during the network call.
     if bot_facts.notes_for(query['facts']) != notes:
         return Answer('The public notes changed while I was answering. Please ask again.')

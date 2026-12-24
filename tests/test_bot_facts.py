@@ -388,3 +388,42 @@ def test_general_and_mixed_questions(app):
         assert '87%' not in ask('scope', 'tg:2', 'What is purity?', mentioned=True).text
         call.return_value.output_text = json.dumps(dict(action='general', explanation='Try this.'))
         assert 'Try this' not in ask('scope', 'tg:2', 'How do I dose it?', mentioned=True).text
+
+
+def test_measured_result_takes_priority_over_guarantee(app):
+    link()
+    report = PublicResult.query.filter_by(title='Tirz 30 M/P').one()
+    report.item_results = [{'name': 'Purity', 'result': '99.1%'}]
+    db.session.commit()
+    manage('tg', 13, 'Shed GB#3 Tirz 30 had a 98% purity guarantee.')
+    with (
+        patch('app.result_chat._parse', return_value={'action': 'search'}),
+        patch('app.result_chat._complete') as compose,
+    ):
+        answer = ask(
+            'scope',
+            'tg:2',
+            'What was the measured purity of Shed GB3 Tirz 30 vs the guarantee?',
+            mentioned=True,
+        )
+        assert '99.1%' in answer.text and answer.links
+        compose.assert_not_called()
+
+
+def test_edit_during_generation_suppresses_stale_fallback(app):
+    from app.bot_facts import publish
+
+    admin = link()
+    manage('tg', 13, HISTORY)
+
+    def edit_then_timeout(*args):
+        publish(admin, 'Unrelated replacement.', PublicBotFact.query.one())
+        raise TimeoutError()
+
+    with (
+        patch('app.result_chat._parse', return_value={'action': 'fact'}),
+        patch('app.result_chat._complete', side_effect=edit_then_timeout),
+    ):
+        answer = ask('scope', 'tg:2', 'How did The Shed start?', mentioned=True)
+        assert 'notes changed' in answer.text
+        assert 'replacement' not in answer.text and HISTORY not in answer.text

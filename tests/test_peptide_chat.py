@@ -541,7 +541,7 @@ def test_quality_invalid_answer_and_withdrawal(market):
         remember('s', 1, result)
 
         def withdraw(question, *args):
-            if question.startswith('{'):
+            if '"reports"' in question:
                 PublicResult.query.filter_by(
                     title='R30 Flash Buy (08/2026)'
                 ).one().publication_status = 'pending'
@@ -844,10 +844,11 @@ def test_model_scope_with_implicit_batch(app):
     ]:
         with patch('app.result_chat.build_provider') as build:
             call = build.return_value.client.with_options.return_value.responses.create
-            call.return_value = response(
-                'openai', 'public_results', {'action': 'search', 'continuation': True, 'result_scope': scope}
-            )
+            call.side_effect = [
+                response('openai', 'public_results', {'action': 'search', 'continuation': True, 'result_scope': scope}),
+                response('openai', text='{"answer":"Here are the requested readings.","sources":[],"support":{}}'),
+            ]
             answer = ask('s', 'tg:1', 'Can you walk me through it?', reply=1)
             assert set(answer.context.get('ids', [])) == expected, (scope, answer)
             assert 'Other value' not in answer.text and 'secret' not in answer.text
-            assert 'result_scope' in call.call_args.kwargs['tools'][0]['parameters']['properties']
+            assert 'result_scope' in call.call_args_list[0].kwargs['tools'][0]['parameters']['properties']

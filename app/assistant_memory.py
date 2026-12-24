@@ -40,7 +40,19 @@ def compact(context):
     query = context.get('query', {})
     subject = {
         k: query[k]
-        for k in ('name', 'discovery', 'strength', 'form', 'tags', 'topics', 'report', 'finding')
+        for k in (
+            'name',
+            'discovery',
+            'strength',
+            'strength_options',
+            'form',
+            'tags',
+            'topics',
+            'report',
+            'finding',
+            'pending',
+            'goal',
+        )
         if query.get(k)
     }
     if len(json.dumps(subject)) > 320:
@@ -49,6 +61,7 @@ def compact(context):
         'subject': subject,
         'action': query.get('action'),
         'matches': len(context.get('ids', [])),
+        '_ids': context.get('ids', [])[:8],
         'notes': len(query.get('facts', [])),
     }
 

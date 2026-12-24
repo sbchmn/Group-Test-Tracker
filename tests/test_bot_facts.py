@@ -369,25 +369,31 @@ def test_general_and_mixed_questions(app):
     explanation = 'Purity describes the proportion of a sample attributed to the target substance.'
     with patch('app.result_chat.build_provider') as provider:
         call = provider.return_value.client.with_options.return_value.responses.create
-        call.return_value.output_text = json.dumps(
-            dict(action='general', topic='purity', explanation=explanation)
-        )
+        call.side_effect = [
+            SimpleNamespace(output_text='{"action":"general","topic":"purity"}'),
+            SimpleNamespace(output_text=json.dumps({'answer': explanation})),
+            SimpleNamespace(output_text='{"action":"search","interpret_results":true}'),
+            SimpleNamespace(output_text=json.dumps({'answer': explanation})),
+            SimpleNamespace(output_text='{"action":"general"}'),
+            SimpleNamespace(output_text='{"answer":"Our test showed 87%."}'),
+            SimpleNamespace(output_text='{"action":"general"}'),
+        ]
         general = ask('scope', 'tg:2', 'What is purity?', mentioned=True)
         assert general.text == explanation and not general.links
-        assert HISTORY not in str(call.call_args) and call.call_count == 1
+        assert HISTORY not in str(call.call_args_list) and call.call_count == 2
         remember('scope', 3, general)
-        call.return_value.output_text = json.dumps(dict(action='search', explanation=explanation))
         mixed = ask(
             'scope', 'tg:2', 'What was the purity of Shed GB3 Tirz 30 and what does purity mean?', reply=3
         )
         assert '99.1%' in mixed.text and explanation in mixed.text and mixed.links
-        assert '99.1%' not in str(call.call_args)
+        assert '99.1%' not in str(call.call_args_list[2])
+        assert '99.1%' in call.call_args.kwargs['input']
+        assert 'private secret' not in str(call.call_args_list)
         assert explanation not in repr(mixed.context)
-        assert call.call_count == 2
-        call.return_value.output_text = json.dumps(dict(action='general', explanation='Our test showed 87%.'))
+        assert call.call_count == 4
         assert '87%' not in ask('scope', 'tg:2', 'What is purity?', mentioned=True).text
-        call.return_value.output_text = json.dumps(dict(action='general', explanation='Try this.'))
         assert 'Try this' not in ask('scope', 'tg:2', 'How do I dose it?', mentioned=True).text
+        assert call.call_count == 7
 
 
 def test_measured_result_takes_priority_over_guarantee(app):
@@ -427,3 +433,38 @@ def test_edit_during_generation_suppresses_stale_fallback(app):
         answer = ask('scope', 'tg:2', 'How did The Shed start?', mentioned=True)
         assert 'notes changed' in answer.text
         assert 'replacement' not in answer.text and HISTORY not in answer.text
+
+
+def test_mpe_uses_notes_before_general_and_rejects_wrong_definition(app):
+    link()
+    manage('tg', 13, 'Shed GB#3 had M/P/E testing for items that reached MOQ.')
+    manage('tg', 13, 'Other GB#3 had M/P/E for Selank.')
+    with patch('app.result_chat._complete') as call:
+        call.side_effect = [
+            '{"action":"fact","topic":"coverage"}',
+            '{"answer":"Mass, purity and endotoxin testing applied to qualifying items.","sources":[1]}',
+            '{"action":"general","continuation":true}',
+            '{"answer":"M/P/E refers to microbial, potency and endotoxin testing.","sources":[1]}',
+        ]
+        first = ask('s', 'tg:13', 'What testing was performed on Shed GB3?', mentioned=True)
+        remember('s', 1, first)
+        follow = ask('s', 'tg:13', 'What does M/P/E mean?', reply=1)
+        assert 'mass, purity and endotoxin' in follow.text
+        assert 'potency' not in follow.text
+        assert set(json.loads(call.call_args.args[0])['notes']) == {'1'}
+    with patch('app.result_chat._parse', side_effect=TimeoutError):
+        assert 'mass, purity and endotoxin' in ask('other', 'dc:2', 'What is MPE?', mentioned=True).text
+
+
+def test_general_question_gets_standalone_admin_definition(app):
+    link()
+    definition = 'MPE means mass, purity and endotoxin testing.'
+    manage('tg', 13, definition)
+    with patch('app.result_chat._complete') as call:
+        call.side_effect = [
+            '{"action":"general","topic":"testing"}',
+            '{"answer":"M/P/E means mass, purity and endotoxin testing.","sources":[1]}',
+        ]
+        answer = ask('s', 'dc:1', 'What does M/P/E mean?', mentioned=True)
+        assert 'mass, purity and endotoxin' in answer.text and '#1' in answer.text
+        assert json.loads(call.call_args.args[0])['notes'] == {'1': definition}

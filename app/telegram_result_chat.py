@@ -33,7 +33,15 @@ def current(workflow):
 
         query = workflow['lookup']['query']
         return digest(notes_for(query['facts'])) == workflow['lookup']['fact_digest']
-    fresh = _answer(config=config, **workflow['lookup'])
+    lookup = dict(workflow['lookup'])
+    report_digest = lookup.pop('report_digest', None)
+    fresh = _answer(config=config, **lookup)
+    if report_digest:
+        from .report_answer import digest, evidence
+
+        return (workflow['text'].endswith('\n\n' + fresh.text) and fresh.context == workflow['context']
+                and [list(link) for link in fresh.links] == workflow['links']
+                and digest(evidence(fresh)) == report_digest)
     return (fresh.text == workflow['text'] and fresh.context == workflow['context']
             and [list(link) for link in fresh.links] == workflow['links'])
 

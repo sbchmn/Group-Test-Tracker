@@ -487,3 +487,67 @@ def test_parser_runtime_rate_limit_is_safe(app, tmp_path, caplog):
     line = entries[0].getMessage()
     assert 'outcome=local_fallback' in line and 'reason=rate_limited' in line and 'http_status=429' in line
     assert 'private-' not in line and '99.1%' not in line
+
+
+def test_report_before_quality_answer(market):
+    import json
+    from app.bot_facts import publish
+    from app.models import User
+    from app.telegram_result_chat import current
+
+    admin = User.query.one()
+    publish(admin, 'GB#3 had 98% purity and 90% fill guarantees. Tirz and Reta met MOQ.')
+    publish(admin, 'Other GB#3 guaranteed 87% purity.')
+    publish(admin, 'Shed GB#30 guaranteed 82% purity.')
+    prompt = 'How do the R30 results from Shed GB#3 look, are they quality?'
+    with patch('app.result_chat._complete') as model:
+        model.side_effect = [
+            '{"action":"general","explanation":"Please provide the report details."}',
+            '{"answer":"Purity was 99.90%. Net content was 1.51 mg (5.03%) above the label. These readings cannot establish safety.","sources":[1]}',
+        ]
+        result = ask('s', 'tg:1', prompt, mentioned=True)
+        assert '5.03%' in result.text and 'provide' not in result.text
+        assert 'R30 Flash Buy' in result.text and '31.51 mg' in result.text and len(result.links) == 2
+        data = json.loads(model.call_args.args[0])
+        assert '99.90%' in data['reports'][0]['published']
+        assert '1.51 mg' in data['reports'][0]['calculation']
+        assert set(data['notes']) == {'1'}
+        assert 'secret' not in str(data) and 'https://' not in str(data)
+        assert '99.90%' not in str(result.context)
+        workflow = dict(
+            chat='-100',
+            chat_type='group',
+            thread=None,
+            user='2',
+            private=False,
+            lookup=result.lookup,
+            text=result.text,
+            context=result.context,
+            links=[list(l) for l in result.links],
+        )
+        assert current(workflow)
+        PublicResult.query.filter_by(title='R30 Flash Buy (08/2026)').one().publication_status = 'pending'
+        db.session.commit()
+        assert not current(workflow)
+        assert model.call_count == 2
+
+
+def test_quality_invalid_answer_and_withdrawal(market):
+    with patch('app.result_chat._complete') as model:
+        model.side_effect = ['{"action":"search"}', '{"answer":"The purity is 97%."}']
+        result = ask('s', 'tg:1', 'Are the R30 results good quality?', mentioned=True)
+        assert '97%' not in result.text and '99.90%' in result.text
+        remember('s', 1, result)
+
+        def withdraw(question, *args):
+            if question.startswith('{'):
+                PublicResult.query.filter_by(
+                    title='R30 Flash Buy (08/2026)'
+                ).one().publication_status = 'pending'
+                db.session.commit()
+                return '{"answer":"Measured net content was 31.51 mg."}'
+            return '{"action":"general","continuation":true}'
+
+        model.side_effect = withdraw
+        changed = ask('s', 'tg:1', 'Is that good?', reply=1)
+        assert 'changed' in changed.text and '31.51' not in changed.text and not changed.links

@@ -101,6 +101,8 @@ def _publish_authorized(admin, body, row=None):
     return confirmation + (f' To withdraw it, use /learn forget {fact.id}.' if admin else '')
 
 
+MPE = re.compile(r'\bm\s*/?\s*p\s*/?\s*e\b')
+MPE_DEFINITION = 'M/P/E means mass, purity and endotoxin testing.'
 TOPICS = {
     'origin': r'\b(?:start(?:ed)?|founded|founding|history|origins?|began|begin|originally|created|formed)\b',
     'moq': r'\b(?:qualif(?:ied|y)|moq|minimum order(?: quantity)?|met the minimum|reached the minimum)\b',
@@ -122,6 +124,7 @@ def tokens(text):
 
 def _index_terms(text):
     keys = {'word:' + token[:70] for token in tokens(text)}
+    text = MPE.sub('m/p/e', text)
     keys.update('gb:' + batch[:70] for batch in BATCH.findall(text))
     keys.update('topic:' + topic for topic, pattern in TOPICS.items() if re.search(pattern, text))
     # Literal first letters survive alias changes without reindexing every note.
@@ -135,6 +138,9 @@ def _candidates(batch, topics, terms, requested, cat):
         keys = {'gb:' + min(batch)[:70]}
     elif topics:
         keys = {'topic:' + t for t in topics}
+        if 'coverage' in topics:
+            # Also find notes indexed before compact MPE was normalized.
+            keys.add('word:mpe')
     elif requested:
         names = set(requested[0]['names'])
         keys = {
@@ -159,6 +165,13 @@ def _candidates(batch, topics, terms, requested, cat):
 def lookup(text, cat, context, ai):
     """Return compact state and transient, locally matched public evidence separately."""
     action = ai.get('action')
+    text = MPE.sub('m/p/e', text)
+    if MPE.search(text) and not re.search(
+        r'\b(?:results?|certificates?|coas?|reports?|links?|show|measured)\b', text
+    ):
+        action = 'fact'
+    if action == 'general':
+        action = 'fact'
     topics = {key for key, pattern in TOPICS.items() if re.search(pattern, text)}
     policy = re.search(r'\b(?:guarantees?|guaranteed|thresholds?|policy|policies|promised)\b', text)
     # A guarantee or testing policy is never evidence of a measured result.
@@ -201,6 +214,7 @@ def lookup(text, cat, context, ai):
     if not batch and (
         re.search(r'\b(?:those|that|it|there|they|them|which items|which ones|qualified|same)\b', text)
         or continuing
+        or (MPE.search(text) and ai.get('continuation'))
     ):
         for tag in context.get('query', {}).get('tags', []):
             batch.update(BATCH.findall(tag))
@@ -249,12 +263,12 @@ def lookup(text, cat, context, ai):
     # A topic is a ranking signal within a batch. Coverage and qualifying
     # products, for example, can be published in separate notes.
     candidates = _candidates(batch, topics, terms, requested, cat)
-    if previous and not batch and not requested and not topics:
+    if previous and not batch and not requested and not topics and not (terms - {'else', 'more'}):
         candidates = db.session.query(PublicBotFact.id, PublicBotFact.body).filter(
             PublicBotFact.id.in_(previous)
         )
     for row in candidates:
-        body = norm(row.body)
+        body = MPE.sub('m/p/e', norm(row.body))
         if group and group_name(body) and group != group_name(body):
             continue
         if batch and not batch.issubset(BATCH.findall(body)):
@@ -295,6 +309,8 @@ def lookup(text, cat, context, ai):
         ):
             continue
         score = 4 * len(matched) + len(overlap) + int(row.id in previous)
+        if MPE.search(text) and MPE.search(body) and not BATCH.search(body):
+            score += 8
         if 'what else' in text and row.id in cited:
             score -= 10
         ranked.append((score, row.id, row.body))

@@ -33,6 +33,8 @@ Use semantic_terms on admin_facts to include synonyms for the question's key con
 - public_certificates: certificate availability for matching published reports, no file contents.
 - admin_facts: relevant published background, local terminology, events, policies and expectations.
 For interpreting whether a result meets a stated requirement request BOTH public_results and admin_facts.
+For definitions and unfamiliar community vocabulary, check admin_facts using the user's own
+terms even if a familiar meaning exists elsewhere. Do not assume an unrelated domain.
 For explanations requiring no local evidence return a general action. Do not use general knowledge for local claims.
 GTM executes the validated action, applies visibility rules and supplies the evidence to an answer step.
 Choose one action from this catalog:

@@ -626,3 +626,148 @@ def test_moq_condition_does_not_cross_from_testing_to_guarantee(market):
     with patch('app.result_chat._parse', side_effect=TimeoutError):
         fallback = ask('other', 'dc:1', question_text, mentioned=True)
         assert fallback.text == first.text
+
+
+def test_five_amino_public_result(app):
+    from app.models import NotificationConfig, ResultAttachment, ResultChatState
+
+    db.session.add(NotificationConfig(key='qa_minute', value='20'))
+    title = '5-Amino-1MQ Shed GB#1'
+    row = PublicResult(
+        title=title,
+        created_by=1,
+        item_results=[
+            {'name': 'Purity', 'result': '99.91%'},
+            {'name': 'Net Content', 'result': '53.49 mg'},
+            {'name': 'Identity', 'result': 'Confirmed'},
+        ],
+    )
+    db.session.add(row)
+    apply_tags_to_record(row, '5Amino, M/P, Shed GB#1')
+    db.session.flush()
+    db.session.add(ResultAttachment(public_result_id=row.id, label='Original certificate', storage_key='5.pdf'))
+    db.session.commit()
+
+    for payload in ('{"action":"list"}', '{"action":"search","lookups":["public_results"]}', 'bad'):
+        answer = question('do you have any 5 amino results?', payload)
+        assert title in answer.text and answer.context['ids'] == [row.id]
+        assert title in dict(answer.links)
+        assert not answer.context['query'].get('strength')
+
+    result = question('What were the results for 5Amino in Shed GB#1?', '{"action":"search"}')
+    assert all(value in result.text for value in ('99.91%', '53.49 mg', 'Confirmed'))
+    assert not question('Any 5 amino 53.49 mg results?').links
+
+    # A plausible, unfamiliar numeric alias needs confirmation, never auto-learning.
+    payload = '{"action":"list","alias":"5AM1","candidate":"5-Amino-1MQ"}'
+    menu = question('Any 5AM1 results?', payload)
+    assert not menu.links and '5 amino 1 mq' in dict(menu.choices)
+    assert not ResultChatState.query.filter(ResultChatState.key.startswith('suggest:')).count()
+    assert not question('Any 5AM2 results?', payload.replace('5AM1', '5AM2')).choices
+    row.publication_status = 'pending'
+    db.session.commit()
+    assert not question('Any 5AM1 results?', payload).choices
+    assert not question('Any 5 amino results?').links
+
+
+def test_unlisted_product_discovery(app):
+    from app.peptides import catalog
+
+    assert not catalog().parse('5 amino')['hits']
+    for title, tag in [
+        ('42-Nova-7Q 50 mg', '42Nova'),
+        ('142-Nova-7Q', '142Nova'),
+        ('Other test', '42NovaHidden'),
+        ('42-Nova-7Q hidden', 'Hidden GB#3'),
+    ]:
+        row = PublicResult(title=title, created_by=1)
+        db.session.add(row)
+        apply_tags_to_record(row, tag)
+    db.session.commit()
+    result = question('Do you have any 42 nova results?', '{"action":"list","terms":["42 nova"]}')
+    assert [name for name, _ in result.links] == ['42-Nova-7Q 50 mg']
+    assert not question('Any 42 nova 5 mg results?').links
+    assert not question('Any 42 nova 8q results?').links
+    assert not question('Any 42 nova hidden results?').links
+    unrelated = question('Any 42 nova results?', '{"action":"list","terms":["Tirz"]}')
+    assert unrelated.links == result.links
+
+
+def test_result_availability_and_reply_use_findings(app):
+    from app.models import ResultAttachment
+
+    readings = {
+        'Identity': 'Tesamorelin',
+        'Purity': '99.87%',
+        'Net Content': '20.60 mg',
+        'Appearance': 'White Lyophilized Powder',
+    }
+    row = PublicResult(
+        title='Tesa 20mg', created_by=1, item_results=[{'name': k, 'result': v} for k, v in readings.items()]
+    )
+    db.session.add(row)
+    db.session.flush()
+    db.session.add(
+        ResultAttachment(public_result_id=row.id, label='Original certificate', storage_key='20.pdf')
+    )
+    db.session.commit()
+    listing = '{"action":"availability","lookups":["public_certificates"]}'
+    first = question('Are there any results available for Tesamorelin?', listing)
+    assert all(value in first.text for value in readings.values())
+    assert row.title in dict(first.links)
+    documents = question('Any certificates for Tesamorelin?', listing)
+    assert 'Original certificate' in documents.text and '99.87%' not in documents.text
+    remember('s', 1, documents)
+    # A new publication must not change the subject of a reply to the listing.
+    db.session.add(PublicResult(title='Tesa 10mg', created_by=1))
+    db.session.commit()
+    follow = question(
+        'Thanks, what were the results?', '{"action":"previous","lookups":["public_results"]}', reply=1
+    )
+    assert all(value in follow.text for value in readings.values())
+    assert follow.links == first.links
+
+
+def test_report_reference_and_navigation_are_distinct(app):
+    latest = question('Latest T30 in Shed GB3?', '{"action":"latest"}')
+    assert '0.1 EU/mL' in latest.text
+    remember('s', 1, latest)
+    follow = question('Show me the readings', '{"action":"previous"}', reply=1)
+    assert '0.1 EU/mL' in follow.text and '99.1%' not in follow.text
+    older = question('Show me the older report', '{"action":"search"}', reply=1)
+    assert '99.1%' in older.text and '0.1 EU/mL' not in older.text
+    remember('s', 2, older)
+    assert question('What were its findings?', 'bad', reply=2).links == older.links
+
+
+def test_findings_followup_preserves_complementary_reports(app):
+    menu = question('List links for T30 from Shed GB3')
+    remember('s', 1, menu)
+    details = question(
+        'What are the measurements?', '{"action":"certificates","lookups":["public_certificates"]}', reply=1
+    )
+    assert '99.1%' in details.text and '0.1 EU/mL' in details.text
+    assert details.links == menu.links
+
+
+@pytest.mark.parametrize(
+    'payload', ['{"action":"search","terms":["Delta 42"]}', '{"action":"search","continuation":true}', 'bad']
+)
+def test_new_result_subject_replaces_displayed_report(app, payload):
+    first = question('T30 from Shed GB3')
+    remember('s', 1, first)
+    row = PublicResult(
+        title='Delta-42 20mg', created_by=1, item_results=[{'name': 'Identity', 'result': 'Confirmed'}]
+    )
+    db.session.add(row)
+    apply_tags_to_record(row, 'Shed GB#3')
+    db.session.commit()
+    for prompt in (
+        'Any results available for Delta 42?',
+        'Any Delta 42 20mg results?',
+        'Any Delta 42 results from Shed GB3?',
+    ):
+        answer = question(prompt, payload, reply=1)
+        assert 'Confirmed' in answer.text and 'Tirz' not in answer.text
+    miss = question('Any Delta 42 30mg results from Shed GB3?', payload, reply=1)
+    assert not miss.links and not miss.context

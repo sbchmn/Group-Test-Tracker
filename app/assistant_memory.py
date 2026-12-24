@@ -39,7 +39,9 @@ def _cache(scope):
 def compact(context):
     query = context.get('query', {})
     subject = {
-        k: query[k] for k in ('name', 'strength', 'form', 'tags', 'topics', 'report', 'finding') if query.get(k)
+        k: query[k]
+        for k in ('name', 'discovery', 'strength', 'form', 'tags', 'topics', 'report', 'finding')
+        if query.get(k)
     }
     if len(json.dumps(subject)) > 320:
         subject = {}

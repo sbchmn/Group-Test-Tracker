@@ -11,9 +11,9 @@ from sqlalchemy.dialects import mysql, postgresql, sqlite
 from . import assistant_memory, assistant_tools
 from .assistant_runtime import Turn, active, limits
 from . import bot_facts, db, report_answer
-from .models import NotificationConfig, PublicResult, ResultAttachment, ResultChatState
+from .models import NotificationConfig, PublicResult, ResultAttachment, ResultChatState, Tag
 from .peptides import AMOUNT, BATCH, amount, configured, contains, norm
-from .product_index import candidates, eligible, tags
+from .product_index import VISIBLE, candidates, eligible, tags
 from .result_analysis.providers.registry import build_provider
 from .result_analysis.diagnostics import append_provider_diagnostic, log_ai_failure
 from .result_analysis.settings import PROVIDERS, provider_config
@@ -24,8 +24,10 @@ from .result_intent import (
     PROMPT,
     REPORTS,
     interpret,
+    product_words,
     select,
     validate,
+    wants_findings,
 )
 from .saas import entitlement_enabled
 from .service_urls import public_url
@@ -268,7 +270,8 @@ def _fact_answer(question, query, notes, prior, config):
 
 def _description(q):
     parts = [
-        q.get(k) for k in ('brand', 'name', 'form', 'strength', 'vendor', 'title', 'lot', 'date', 'report')
+        q.get(k)
+        for k in ('brand', 'name', 'form', 'strength', 'vendor', 'title', 'discovery', 'lot', 'date', 'report')
     ]
     parts.extend(q.get('tags', []))
     if q.get('pack'):
@@ -314,11 +317,34 @@ def _matches(q, product, row, names):
 
 def _lookup(q, cat):
     names = [q['name']] if q.get('name') and not q.get('contains') else []
-    rows = candidates(cat, names, [q['selection']] if q.get('selection') else None)
+    ids = [q['selection']] if q.get('selection') else q.get('displayed')
+    rows = candidates(cat, names, ids)
+    phrase = q.get('discovery')
+    if phrase:
+        # A bound literal narrows the public query. Recheck whole tokens in
+        # Python to keep punctuation and boundaries consistent across dialects.
+        token = max(phrase.split(), key=len)
+        rows = rows.filter(
+            db.or_(
+                PublicResult.title.ilike(f'%{token}%'),
+                PublicResult.tags.any(db.and_(VISIBLE, Tag.name.ilike(f'%{token}%'))),
+            )
+        )
     results = []
     for row in rows:
         labels = tags(row)
         product = cat.record(row.title, list(labels.values()), row.id)
+        if phrase:
+            title = product_words(row.title)
+            title_hit = contains(title, phrase)
+            tag_hit = any(product_words(label) == phrase for label in labels.values())
+            if not title_hit and (not tag_hit or product['name']):
+                continue
+            if product['status'] == 'unknown':
+                # Only explicit, unambiguous label units in the title count.
+                amounts = {amount(m) for m in AMOUNT.finditer(norm(row.title))}
+                if len(amounts) == 1:
+                    product['strength'] = amounts.pop()
         if _matches(q, product, row, labels):
             results.append((row, product))
     if q.get('report'):
@@ -375,6 +401,9 @@ def _missing(q, cat):
                 broader.pop('tag_id', None)
             if _lookup(broader, cat):
                 return _choices(q, 'drop', {key: labels[key]}, prompt)
+    # An unmatched free-text phrase is not a verified product to remember.
+    if q.get('discovery'):
+        return Answer(prompt)
     return Answer(prompt, context={'query': q})
 
 
@@ -425,7 +454,8 @@ def _search(q, config, cat):
     if 'ask' in q:
         return Answer(q['ask'])
     if not any(
-        q.get(k) for k in ('all', 'tags', 'name', 'components', 'options', 'title', 'selection', 'subjects')
+        q.get(k)
+        for k in ('all', 'tags', 'name', 'components', 'options', 'title', 'discovery', 'selection', 'subjects')
     ):
         return Answer('Which published result, compound or batch do you mean?')
     for option_field, key in [('options', 'name'), ('vendor_options', 'vendor')]:
@@ -455,7 +485,10 @@ def _search(q, config, cat):
     else:
         matches = _lookup(q, cat)
     if not matches:
-        if q.get('tag_id') or q.get('selection'):
+        proposal = q.pop('proposal', None)
+        if proposal and _lookup({**q, 'discovery': proposal}, cat):
+            return _choices(q, 'discovery', {0: proposal})
+        if q.get('tag_id') or q.get('selection') or q.get('displayed'):
             return Answer('That selection is no longer available. Please ask again.')
         return _missing(q, cat)
     batches = {
@@ -480,7 +513,7 @@ def _search(q, config, cat):
     forms = sorted({p['form'] for _, p in matches if p['form']})
     if len(forms) > 1 and q.get('name') and not q.get('form') and action != 'compare':
         return _choices(q, 'form', dict(enumerate(forms)), 'Which formulation?')
-    if action == 'search' and not q.get('strength'):
+    if action == 'search' and not q.get('strength') and not q.get('displayed'):
         strengths = sorted({p['strength'] for _, p in matches if p['strength']})
         if len(strengths) > 1:
             return _choices(q, 'strength', dict(enumerate(strengths)), 'Which strength?')
@@ -573,6 +606,8 @@ def _search(q, config, cat):
         source = 'the report shows' if len(shown) == 1 else 'the reports show'
         lines.insert(0, f"Here's what {source} for {subject}.")
     saved = {**q, 'anchor': shown[-1][0].id}
+    if offset + limit >= len(matches):
+        saved.pop('displayed', None)
     answer = Answer('\n\n'.join(lines), links=links, context={'query': saved, 'ids': [r.id for r, _ in shown]})
     answer.reports = evidence
     if offset + limit < len(matches):
@@ -768,7 +803,7 @@ def _ask(scope, user, question, reply, choice, mentioned):
         index = ai.get('history_index', 1)
         if 1 < index <= len(history) and not parsed['hits'] and not BATCH.search(text):
             prior = {**history[index - 1]['subject'], 'action': history[index - 1]['action']}
-            context = {'query': prior, 'private': context.get('private')}
+            context = {'query': prior, 'private': context.get('private'), 'restored_topic': True}
             ai['continuation'] = True
         turn.event('Validated intent', plan=ai)
         try:
@@ -796,8 +831,8 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
         ai = {**ai, 'action': 'fact'}
     if (
         ai.get('action') == 'general'
-        and parsed['hits']
-        and re.search(r'\b(?:results?|reports?|certificates?|coas?)\b', text)
+        and (parsed['hits'] or context.get('ids'))
+        and re.search(r'\b(?:results?|reports?|certificates?|coas?|readings?|measurements?|findings?)\b', text)
     ):
         ai = {**ai, 'action': 'search'}
     if ai and assess and (parsed['hits'] or BATCH.search(text) or context.get('ids')):
@@ -816,8 +851,18 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
     if match:
         return _answer(match[0], config)
     query = interpret(text, parsed, ai, cat, context)
-    if reports == {'public_certificates'} and query and 'ask' not in query:
+    if reports == {'public_certificates'} and query and 'ask' not in query and not wants_findings(text):
         query['action'] = 'list'
+    # For an unfamiliar product, return public tool evidence to the model
+    # before composing its answer. Plain menus still render locally.
+    if (
+        query.get('discovery')
+        and 'public_results' in reports
+        and active.get()
+        and active.get().pending
+        and not blocked
+    ):
+        assess = True
     if assess and query and 'ask' not in query:
         if reports != {'public_certificates'} and query.get('action') == 'list':
             query['action'] = 'search'
@@ -833,7 +878,9 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
     if (
         query.get('action') == 'list'
         and not query.get('all')
-        and not any(query.get(k) for k in ('name', 'tags', 'title', 'options', 'components', 'selection'))
+        and not any(
+            query.get(k) for k in ('name', 'tags', 'title', 'discovery', 'options', 'components', 'selection')
+        )
     ):
         query = {}
     if not query and not ai:

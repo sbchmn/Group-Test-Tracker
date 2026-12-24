@@ -44,6 +44,12 @@ Facts are public across every enabled chat, including when the admin used a DM. 
 - For group questions, the app ranks relevant public notes locally and sends up to six to the configured provider with the question and limited follow-up context. The model combines relevant details and returns source IDs. The app checks citations and numeric claims against the selected notes and checks again for edits or withdrawals. These checks cannot verify every statement. If generation fails, the bot can use relevant details from up to two matching notes and logs the failure under `public_fact_answer`.
 - For published results, local code selects records, displays measurements and builds links. For an interpretation, the model receives the selected public text, labels, batch names, available calculations and up to three matching batch notes. A single unambiguous net content in mg can be compared with the labeled mg amount. Purity and fill cannot establish sterility or safety. The app rechecks the data after generation and before queued Telegram delivery. Failed interpretations fall back to the published readings and log under `public_report_answer`.
 
+Questions about available results request the published findings. Explicit requests for a list,
+links or certificate availability keep the compact listing. Replying to a listing for readings
+rechecks the displayed records against current publication and visibility rules. A request for
+an older report moves through publication dates. A reference to an earlier conversation topic
+restores that subject without also stepping back through its reports.
+
 An ordinary question never creates a fact. The first AI call selects read-only GTM lookups from a fixed list. It can combine `public_results` for measurements, `public_certificates` for availability and `admin_facts` for local knowledge. GTM validates the plan, applies visibility rules and resolves ambiguous products and batches before the answer step. The model cannot execute SQL or access private tests or files. Unknown lookup names trigger the local fallback.
 
 A second call can write an answer after lookup. The model receives complete matching notes split into sentences. GTM validates the internal note IDs and sentence references, which helps keep qualifications tied to the statements they modify. Simple report listings and clarification menus use local formatting. Selecting a menu option that requests interpretation consumes a question allowance. Only selected public details are sent for interpretation. Certificate files, storage keys, private test records and access links are excluded. Review the provider’s data policies before publishing notes. The 15-minute follow-up state stores compact topic, filter and ID references rather than a conversation transcript.
@@ -86,6 +92,15 @@ Imports and suggestion decisions are dry runs until applied. Inspect conflict me
 Suggestions are proposed shorthand and candidate names, never whole questions. They expire after 30 days. Review the alias against vendor documentation. User confirmation only selects a product in that conversation. Rejection discards the proposal. A future question may propose it again.
 
 Applying changes rebuilds the SQL index. Run the idempotent backfill again after a large publication, a seed update or changing the text aliases. Newly published and changed titles, missing index rows and changed catalog versions receive live matching until backfill. Tag scope, publication, attachments and accepted findings are checked live. Unindexed, tag-only, ambiguous and blend queries can cost more. A provider outage still allows local matching and refinement. Use `/publicresults` for browsing. Diagnose failures by exception class and aggregate inventory counts. Avoid logging questions, provider payloads, credentials or certificate data.
+
+## Products outside the catalog
+
+When a product is missing from the catalog, the assistant can search published titles and
+bot-visible tags for the requested phrase. Spacing, punctuation and boundaries between
+letters and digits are normalized. Numeric identifiers must match as whole numbers.
+A model-proposed expansion must have a corresponding public match and requires confirmation
+when the wording differs. The choice is scoped to the conversation. It never adds an alias.
+Explicit labeled strengths and batch filters still apply. A measured reading is never a label.
 
 ## Seed provenance and limits
 

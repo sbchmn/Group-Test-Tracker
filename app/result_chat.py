@@ -27,6 +27,7 @@ from .result_intent import (
     product_words,
     select,
     validate,
+    wants_findings,
 )
 from .saas import entitlement_enabled
 from .service_urls import public_url
@@ -316,7 +317,8 @@ def _matches(q, product, row, names):
 
 def _lookup(q, cat):
     names = [q['name']] if q.get('name') and not q.get('contains') else []
-    rows = candidates(cat, names, [q['selection']] if q.get('selection') else None)
+    ids = [q['selection']] if q.get('selection') else q.get('displayed')
+    rows = candidates(cat, names, ids)
     phrase = q.get('discovery')
     if phrase:
         # A bound literal narrows the public query. Recheck whole tokens in
@@ -483,7 +485,7 @@ def _search(q, config, cat):
         proposal = q.pop('proposal', None)
         if proposal and _lookup({**q, 'discovery': proposal}, cat):
             return _choices(q, 'discovery', {0: proposal})
-        if q.get('tag_id') or q.get('selection'):
+        if q.get('tag_id') or q.get('selection') or q.get('displayed'):
             return Answer('That selection is no longer available. Please ask again.')
         return _missing(q, cat)
     batches = {
@@ -508,7 +510,7 @@ def _search(q, config, cat):
     forms = sorted({p['form'] for _, p in matches if p['form']})
     if len(forms) > 1 and q.get('name') and not q.get('form') and action != 'compare':
         return _choices(q, 'form', dict(enumerate(forms)), 'Which formulation?')
-    if action == 'search' and not q.get('strength'):
+    if action == 'search' and not q.get('strength') and not q.get('displayed'):
         strengths = sorted({p['strength'] for _, p in matches if p['strength']})
         if len(strengths) > 1:
             return _choices(q, 'strength', dict(enumerate(strengths)), 'Which strength?')
@@ -601,6 +603,8 @@ def _search(q, config, cat):
         source = 'the report shows' if len(shown) == 1 else 'the reports show'
         lines.insert(0, f"Here's what {source} for {subject}.")
     saved = {**q, 'anchor': shown[-1][0].id}
+    if offset + limit >= len(matches):
+        saved.pop('displayed', None)
     answer = Answer('\n\n'.join(lines), links=links, context={'query': saved, 'ids': [r.id for r, _ in shown]})
     answer.reports = evidence
     if offset + limit < len(matches):
@@ -796,7 +800,7 @@ def _ask(scope, user, question, reply, choice, mentioned):
         index = ai.get('history_index', 1)
         if 1 < index <= len(history) and not parsed['hits'] and not BATCH.search(text):
             prior = {**history[index - 1]['subject'], 'action': history[index - 1]['action']}
-            context = {'query': prior, 'private': context.get('private')}
+            context = {'query': prior, 'private': context.get('private'), 'restored_topic': True}
             ai['continuation'] = True
         turn.event('Validated intent', plan=ai)
         try:
@@ -824,8 +828,8 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
         ai = {**ai, 'action': 'fact'}
     if (
         ai.get('action') == 'general'
-        and parsed['hits']
-        and re.search(r'\b(?:results?|reports?|certificates?|coas?)\b', text)
+        and (parsed['hits'] or context.get('ids'))
+        and re.search(r'\b(?:results?|reports?|certificates?|coas?|readings?|measurements?|findings?)\b', text)
     ):
         ai = {**ai, 'action': 'search'}
     if ai and assess and (parsed['hits'] or BATCH.search(text) or context.get('ids')):
@@ -844,7 +848,7 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
     if match:
         return _answer(match[0], config)
     query = interpret(text, parsed, ai, cat, context)
-    if reports == {'public_certificates'} and query and 'ask' not in query:
+    if reports == {'public_certificates'} and query and 'ask' not in query and not wants_findings(text):
         query['action'] = 'list'
     # For an unfamiliar product, return public tool evidence to the model
     # before composing its answer. Plain menus still render locally.

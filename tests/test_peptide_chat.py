@@ -691,3 +691,73 @@ def test_unlisted_product_discovery(app):
     assert not question('Any 42 nova hidden results?').links
     unrelated = question('Any 42 nova results?', '{"action":"list","terms":["Tirz"]}')
     assert unrelated.links == result.links
+
+
+def test_result_availability_and_reply_use_findings(app):
+    from app.models import ResultAttachment
+
+    readings = {
+        'Identity': 'Tesamorelin',
+        'Purity': '99.87%',
+        'Net Content': '20.60 mg',
+        'Appearance': 'White Lyophilized Powder',
+    }
+    row = PublicResult(
+        title='Tesa 20mg', created_by=1, item_results=[{'name': k, 'result': v} for k, v in readings.items()]
+    )
+    db.session.add(row)
+    db.session.flush()
+    db.session.add(
+        ResultAttachment(public_result_id=row.id, label='Original certificate', storage_key='20.pdf')
+    )
+    db.session.commit()
+    listing = '{"action":"availability","lookups":["public_certificates"]}'
+    first = question('Are there any results available for Tesamorelin?', listing)
+    assert all(value in first.text for value in readings.values())
+    assert row.title in dict(first.links)
+    documents = question('Any certificates for Tesamorelin?', listing)
+    assert 'Original certificate' in documents.text and '99.87%' not in documents.text
+    remember('s', 1, documents)
+    # A new publication must not change the subject of a reply to the listing.
+    db.session.add(PublicResult(title='Tesa 10mg', created_by=1))
+    db.session.commit()
+    follow = question(
+        'Thanks, what were the results?', '{"action":"previous","lookups":["public_results"]}', reply=1
+    )
+    assert all(value in follow.text for value in readings.values())
+    assert follow.links == first.links
+
+
+def test_report_reference_and_navigation_are_distinct(app):
+    latest = question('Latest T30 in Shed GB3?', '{"action":"latest"}')
+    assert '0.1 EU/mL' in latest.text
+    remember('s', 1, latest)
+    follow = question('Show me the readings', '{"action":"previous"}', reply=1)
+    assert '0.1 EU/mL' in follow.text and '99.1%' not in follow.text
+    older = question('Show me the older report', '{"action":"search"}', reply=1)
+    assert '99.1%' in older.text and '0.1 EU/mL' not in older.text
+    remember('s', 2, older)
+    assert question('What were its findings?', 'bad', reply=2).links == older.links
+
+
+def test_findings_followup_preserves_complementary_reports(app):
+    menu = question('List links for T30 from Shed GB3')
+    remember('s', 1, menu)
+    details = question(
+        'What are the measurements?', '{"action":"certificates","lookups":["public_certificates"]}', reply=1
+    )
+    assert '99.1%' in details.text and '0.1 EU/mL' in details.text
+    assert details.links == menu.links
+
+
+def test_new_result_subject_replaces_displayed_report(app):
+    first = question('T30 from Shed GB3')
+    remember('s', 1, first)
+    db.session.add(
+        PublicResult(title='Delta-42', created_by=1, item_results=[{'name': 'Identity', 'result': 'Confirmed'}])
+    )
+    db.session.commit()
+    answer = question(
+        'Any results available for Delta 42?', '{"action":"search","terms":["Delta 42"]}', reply=1
+    )
+    assert 'Confirmed' in answer.text and 'Tirz' not in answer.text

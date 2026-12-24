@@ -20,6 +20,9 @@ For actions requiring no tool return a JSON object containing action. Never writ
 Use history_index (1 = newest) for an explicit reference to an earlier subject.
 Use semantic_terms on admin_facts to include synonyms for the question's key concepts.
 - public_results: published report measurements, product identity, labels, public batches.
+  Use this for result availability as well as readings. Use public_certificates alone only for
+  document availability. A request for findings about a displayed report is a search with
+  continuation=true. Use previous only to move to an older report, never to refer to this one.
 - public_certificates: certificate availability for matching published reports, no file contents.
 - admin_facts: relevant published background, local terminology, events, policies and expectations.
 For interpreting whether a result meets a stated requirement request BOTH public_results and admin_facts.
@@ -91,7 +94,20 @@ FEEDBACK = re.compile(
     r'\b(?:what happened|wrong|mismatch|one of those|one of these|why did you|why is|why was)\b'
 )
 AVAILABLE = re.compile(r'\b(?:available|availability|certificates?|coas?|any|list|links?|show|reports?)\b')
-VALUES = re.compile(r'\b(?:turn out|findings|values?|how did|purity|net content|appearance|what were)\b')
+VALUES = re.compile(
+    r'\b(?:turn out|findings?|readings?|measurements?|values?|numbers|how did|purity|net content|appearance|identity|sterility)\b'
+)
+BROWSE = re.compile(r'\b(?:list|browse|links?|certificates?|coas?|downloads?|how many)\b')
+RESULTS = re.compile(r'\b(?:results?|details)\b')
+OLDER = re.compile(r'\b(?:previous|older|earlier|prior|before (?:that|this|it)|go back)\b')
+NEWER = re.compile(r'\b(?:latest|newest|most recent)\b')
+
+
+def wants_findings(text):
+    # Availability describes the question, not what should be displayed.
+    return bool(VALUES.search(text) or (RESULTS.search(text) and not BROWSE.search(text)))
+
+
 REPORTS = {'endo': r'\b(?:endo|endotoxin|endotoxins)\b', 'm/p': r'\b(?:m/p|mass and purity|mass purity|m p)\b'}
 ORDINAL = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth']
 FILTERS = (
@@ -312,7 +328,12 @@ def interpret(text, parsed, ai, cat, context):
         return {**previous, 'review': context['ids']}
     if re.search(r'\b(?:dose|dosing|inject|buy online|weather|recipe|dosage)\b', text):
         return {}
-    if action == 'unrelated' and not (AVAILABLE.search(text) or VALUES.search(text) or parsed['hits']):
+    findings = wants_findings(text)
+    # Conversation history selection already resolved the reference. Moving
+    # back through publication dates as well would change the subject twice.
+    older = not context.get('restored_topic') and OLDER.search(text)
+    newer = NEWER.search(text)
+    if action == 'unrelated' and not (AVAILABLE.search(text) or findings or parsed['hits']):
         return {}
     hits = parsed['hits']
     batches = batch_filters(text, parsed)
@@ -322,13 +343,25 @@ def interpret(text, parsed, ai, cat, context):
             FOLLOW.search(text)
             or ai.get('continuation')
             and not hits
-            or (not hits and (batches or AMOUNT.search(text) or VALUES.search(text)))
+            or (not hits and (batches or AMOUNT.search(text) or findings or older or newer))
             or context.get('allowed')
             and (
                 hits or text.isdigit() or text in ('yes', 'y') or text in map(norm, context['allowed'].values())
             )
         )
     )
+    # An explicit uncatalogued subject starts a fresh lookup, even if the
+    # request also contains a detail word that ordinarily implies a follow-up.
+    if follow and findings and not hits and not batches and not AMOUNT.search(text):
+        terms = [ai.get('alias', ''), *ai.get('terms', [])]
+        if any(
+            term
+            and contains(text, norm(term))
+            and not wants_findings(norm(term))
+            and not set(norm(term).split()) & SEARCH_WORDS
+            for term in terms
+        ) or re.search(r'\b\d+\s*[a-z]{2,}\b', text):
+            follow = False
     q = {k: previous[k] for k in FILTERS if follow and k in previous}
     if follow and context.get('allowed'):
         for choice, label in context['allowed'].items():
@@ -339,17 +372,17 @@ def interpret(text, parsed, ai, cat, context):
         q['tag_id'] = previous['tag_id']
     if action in ('availability', 'certificates', 'links', 'list') or AVAILABLE.search(text):
         q['action'] = 'list'
-    if VALUES.search(text):
+    if findings:
         q['action'] = 'search'
     elif follow and not AVAILABLE.search(text) and previous.get('action') == 'list':
         q['action'] = 'list'
-    for mode in ('latest', 'previous', 'compare'):
-        if (
-            contains(text, mode)
-            or action == mode
-            or (mode == 'compare' and re.search(r'\b(?:versus|vs)\b', text))
-        ):
-            q['action'] = mode
+    # A model's reference to a prior turn is not an instruction to change reports.
+    if older:
+        q['action'] = 'previous'
+    elif newer:
+        q['action'] = 'latest'
+    if action == 'compare' or re.search(r'\b(?:compare|versus|vs)\b', text):
+        q['action'] = 'compare'
     if follow:
         for key in ai.get('clear', []):
             if key in FILTERS and re.search(
@@ -455,7 +488,7 @@ def interpret(text, parsed, ai, cat, context):
         synonyms = {'net content': r'\b(?:amount|quantity|weight|fill)\b', 'purity': r'\b(?:pure|clean)\b'}
         if contains(text, requested) or re.search(synonyms.get(requested, r'(?!)'), text):
             q.update(finding=requested, action='search')
-    if 'turn out' in text:
+    if (findings and not VALUES.search(text)) or 'turn out' in text:
         q.pop('finding', None)
     if date := DATE.search(text):
         q['date'] = date[0]
@@ -506,6 +539,19 @@ def interpret(text, parsed, ai, cat, context):
                     q.pop('tags')
             elif not q.get('tags'):
                 return {}
+    # Bind a detail follow-up to exactly the reports displayed on that page.
+    # New filters and explicit navigation must still search the public catalog.
+    if (
+        follow
+        and findings
+        and q['action'] == 'search'
+        and context.get('ids')
+        and not hits
+        and not batches
+        and not AMOUNT.search(text)
+        and all(q.get(k) == previous.get(k) for k in FILTERS if k != 'finding')
+    ):
+        q['displayed'] = context['ids']
     return q
 
 

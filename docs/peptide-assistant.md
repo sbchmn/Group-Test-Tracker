@@ -42,7 +42,7 @@ Facts are public across every enabled chat, including when the admin used a DM. 
 
 - The assistant checks local terminology and relevant public notes before giving a general explanation. M/P/E means mass, purity and endotoxin testing. For general questions such as “What does endotoxin testing measure?” the conversation model can give a brief explanation from its training. This is general education and may be inaccurate or out of date.
 - For group questions, the app ranks relevant public notes locally and sends up to six to the configured provider with the question and limited follow-up context. The model combines relevant details and returns source IDs. The app checks citations and numeric claims against the selected notes and checks again for edits or withdrawals. These checks cannot verify every statement. If generation fails, the bot can use relevant details from up to two matching notes and logs the failure under `public_fact_answer`.
-- For published results, local code selects records, displays measurements and builds links. For an interpretation, the model receives the selected public text, labels, batch names, available calculations and up to three matching batch notes. A single unambiguous net content in mg can be compared with the labeled mg amount. Purity and fill cannot establish sterility or safety. The app rechecks the data after generation and before queued Telegram delivery. Failed interpretations fall back to the published readings and log under `public_report_answer`.
+- For published results, local code selects records, displays measurements and builds links. For an interpretation, the model receives the selected public readings, report references, labels, batch names, available calculations and any requested matching public notes. A single unambiguous net content in mg can be compared with the labeled mg amount. Purity and fill cannot establish sterility or safety. The app rechecks the data after generation and before queued Telegram delivery. Failed interpretations fall back to the published readings and log under `public_report_answer`.
 
 Questions about available results request the published findings. Explicit requests for a list,
 links or certificate availability keep the compact listing. Replying to a listing for readings
@@ -50,9 +50,26 @@ rechecks the displayed records against current publication and visibility rules.
 an older report moves through publication dates. A reference to an earlier conversation topic
 restores that subject without also stepping back through its reports.
 
+The planner chooses a result scope separately from the conversation topic. It can
+request the displayed reports, a product, the whole batch or other reports in that
+batch. GTM resolves references against currently visible tags. “Other” excludes
+the report IDs in the reply being referenced, including on subsequent pages.
+If the referenced group is unclear, the assistant asks for the batch. The model
+can also request the public catalog. A validated scope takes precedence over
+words in the question. Older action-only responses without a complete plan and
+provider outages retain the local parser for compatibility.
+
 An ordinary question never creates a fact. The first AI call selects read-only GTM lookups from a fixed list. It can combine `public_results` for measurements, `public_certificates` for availability and `admin_facts` for local knowledge. GTM validates the plan, applies visibility rules and resolves ambiguous products and batches before the answer step. The model cannot execute SQL or access private tests or files. Unknown lookup names trigger the local fallback.
 
-A second call can write an answer after lookup. The model receives complete matching notes split into sentences. GTM validates the internal note IDs and sentence references, which helps keep qualifications tied to the statements they modify. Simple report listings and clarification menus use local formatting. Selecting a menu option that requests interpretation consumes a question allowance. Only selected public details are sent for interpretation. Certificate files, storage keys, private test records and access links are excluded. Review the provider’s data policies before publishing notes. The 15-minute follow-up state stores compact topic, filter and ID references rather than a conversation transcript.
+Each native tool request has its own parameters and results. A second call can
+write an answer after lookup. For interpreted reports the model can select a
+measurement or label calculation by reference. GTM displays measured values
+under their original report, computes label differences locally and rejects
+unbound numeric prose on the scoped path. Admin policies can be rendered from
+the cited sentences to preserve their limits and conditions. These checks do
+not establish that every qualitative assessment is correct.
+
+The model receives complete matching notes split into sentences. GTM validates the internal note IDs and sentence references, which helps keep qualifications tied to the statements they modify. Scoped results normally get a conversational answer. A request for raw readings, an explicit list or a link can use the local renderer. The model can ask a short question directly or review a lookup outcome with the verified options. GTM checks the question format, revalidates visible choices after generation and builds the buttons. A provider failure or exhausted budget leaves the verified local response available. Selecting a menu option that requests interpretation consumes a question allowance. Only selected public details are sent for interpretation. Certificate files, storage keys, private test records and access links are excluded. Review the provider’s data policies before publishing notes. The 15-minute follow-up state stores compact topic, filter and ID references rather than a conversation transcript.
 
 ## Maintain product identities
 
@@ -117,8 +134,9 @@ Disable conversations, pause workers and back up the facts and local catalog. To
 Open **Admin → Settings → Result Analysis → Assistant settings, usage and testing**.
 The preview uses the configured conversation model, normal publication filters and
 a separate administrator minute allowance. It consumes daily question quota and
-can incur provider charges. It sends no chat message, stores no reply state and
-creates no alias suggestion. The trace is returned only on this admin request.
+can incur provider charges. It sends no chat message and creates no alias
+suggestion. Preview context travels in a signed form field bound to the administrator.
+The preview does not write chat history to SQL or Redis. The trace is returned only on this admin request.
 It shows the instructions, tool requests, validated filters, evidence used for
 generation, fallback reasons and reply. The trace excludes provider credentials
 and hidden model reasoning.
@@ -127,8 +145,13 @@ Try a published product with multiple certificates and a batch with a public pol
 Enter one phrase per line under **Must include** and **Must exclude**. Check for
 the correct readings, the absence of unrelated products, and the distinction
 between a testing condition and a vendor guarantee. Checks ignore case and apply
-to the reply text. Inspect the links separately. Preview starts fresh, so test
-replies and interactive menus in a staging chat.
+to the reply text. Inspect the links separately. Select a clarification button or use **Send follow-up** to
+continue the same conversation. Try moving from a single report to its entire
+batch, then asking for other results. Inspect the resolved searches and delivery
+IDs for each turn. With JavaScript enabled the page shows previous replies up to
+the configured history limit. **New conversation** clears the preview. Expired
+context requires a new conversation. Verify channel permissions and actual
+message delivery separately in a staging chat.
 
 Style guidance is included with the model instructions on both platforms. Keep
 it public and free of secrets. Use the facts editor for knowledge. The planner
@@ -138,9 +161,12 @@ explicit product and batch filters locally. This deployment does not need an
 embedding service or a second copy of the notes.
 
 The default budget allows three provider requests, six tool requests, six notes
-(three with a report), four reports per interpretation and 500 output tokens per
-call. It allows 25 seconds for AI work. A model can ask for a complementary
-source during synthesis. GTM retrieves the combined evidence again and disables
+across native calls, four reports per interpretation and 500 output tokens per
+call. It allows 25 seconds for AI work. A model can ask for another source during synthesis or
+refine an empty or ambiguous lookup within the remaining budget. For example,
+a request for all strengths may need a second lookup with `include_variants`.
+A retry cannot drop verified product, batch or measurement constraints. If a
+choice is still needed, the user can respond in text or select a button. GTM retrieves the combined evidence again and disables
 further requests on the last call. An explicit unsupported-tools rejection can
 use a JSON plan within the same budget. Shorter budgets can cause local fallback.
 Provider timeouts limit network operations and elapsed time is checked between
@@ -155,8 +181,8 @@ counts and estimates. It omits user identifiers, questions, tool arguments,
 evidence and replies. The web process can only display worker usage when both
 share the file. An ephemeral filesystem loses these statistics on replacement.
 
-This upgrade from PR #72 needs no migration. To roll back just this upgrade,
-redeploy that version and restart the bot workers. Existing facts and result
+This upgrade needs no migration. To roll it back, redeploy the prior version
+and restart the bot workers. Existing facts and result
 records are unchanged.
 
 ## Conversation storage and query cost
@@ -180,4 +206,12 @@ Run the standard `flask --app app run-worker` service, including on installation
 
 Admin notes remain until deletion. Each note has SQL search keys for batches, topics, words and product initials. Publishing, editing and deleting update the keys within the same transaction. The bot streams candidates in batches of 64 and retains up to six matching IDs. Broad topics can still match many notes. There is no persistent in-process copy of the note library.
 
-Run `python -m pytest -q -s tests/test_chat_cost.py` for the reproducible SQLite benchmark. It counts statements observed by SQLAlchemy from the question through saving the reply, including savepoint operations. It excludes webhook processing, external services and periodic worker maintenance. On the synthetic fixture the four turns used 8, 9, 10 and 10 statements compared with 15, 19, 21 and 21 before optimization. The serialized context lengths stayed at 104, 142, 157 and 159 bytes. Larger menus may use more. These figures measure SQL statements and serialized payload only. They do not estimate production latency, total RAM or physical database size. PostgreSQL and SQLite use a conditional upsert for both quota counters. MySQL and MariaDB use an upsert and a separate check in the same transaction.
+Run `python -m pytest -q -s tests/test_chat_cost.py` for the reproducible SQLite benchmark. It counts statements observed by SQLAlchemy from the question through saving the reply, including savepoint operations. It excludes webhook processing, external services and periodic worker maintenance. On the synthetic fixture the four turns used 8, 9, 10 and 9 statements compared with 15, 19, 21 and 21 before optimization. The serialized context lengths were 145, 142, 157 and 159 bytes. Larger menus may use more. These figures measure SQL statements and serialized payload only. They do not estimate production latency, total RAM or physical database size. PostgreSQL and SQLite use a conditional upsert for both quota counters. MySQL and MariaDB use an upsert and a separate check in the same transaction.
+
+The same four questions are covered with controlled native tool calls requesting raw readings in
+`tests/test_model_plan.py::test_native_four_turn_cost`. This path used 8, 10,
+10 and 9 SQL statements, with 145, 144, 159 and 93 bytes of saved context.
+The test verifies the report IDs at each turn and enforces a combined ceiling
+of 40 statements and less than 256 bytes per turn on this fixture. Additional
+lookups, policy comparisons and freshness checks can cost more. The test
+isolates GTM execution from the provider's choice of search parameters.

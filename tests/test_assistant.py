@@ -288,3 +288,34 @@ def test_uncatalogued_tool_returns_public_evidence_before_synthesis(app):
         evidence = str(call.call_args.kwargs['input'])
         assert 'Report Delta' in evidence and 'Confirmed' in evidence and 'withheld' not in evidence
         assert 'Identity was confirmed.' in answer.text and 'Report Delta' in dict(answer.links)
+
+
+def test_openai_fact_support_and_sanitized_fallback(app, caplog):
+    admin = User.query.one()
+    publish(admin, 'Shed GB#3 registration closed Friday.')
+    publish(admin, 'Shed GB#3 shipped by courier.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        for text, reason in [
+            ('Registration closed Friday.', None),
+            ('sensitive-marker', 'missing_fact_sources'),
+            ('', 'empty_fact_answer_with_sources'),
+            ('sensitive-marker' * 100, 'fact_answer_too_long'),
+            ('@sensitive-marker', 'disallowed_fact_format'),
+        ]:
+            caplog.clear()
+            cited = [] if reason == 'missing_fact_sources' else [1]
+            data = {'answer': text, 'sources': cited, 'support': {'1': [1] if cited else [], '2': []}}
+            call.side_effect = [
+                response('openai', 'admin_facts', {'action': 'fact'}),
+                response('openai', text=json.dumps(data)),
+            ]
+            answer = ask('s', 'tg:1', 'When did registration close for Shed GB3?', mentioned=True)
+            fmt = call.call_args.kwargs['text']['format']
+            assert fmt['name'] == 'public_fact_answer' and fmt['strict']
+            assert set(fmt['schema']['properties']['support']['required']) == {'1', '2'}
+            assert 'Friday' in answer.text and 'sensitive-marker' not in answer.text + caplog.text
+            if reason:
+                assert f'reason={reason}' in caplog.text
+            else:
+                assert answer.text == text and 'local_fallback' not in caplog.text

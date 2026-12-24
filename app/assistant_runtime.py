@@ -41,7 +41,13 @@ class Turn:
         self.limits = limits({})
         self.stats = {'calls': 0, 'tools': 0, 'input': 0, 'output': 0, 'fallbacks': 0, 'missing_usage': 0}
         self.pending = []
-        self.plan = {}
+        self.requests = []
+        self.outputs = {}
+        self.preview = None
+        self.history = []
+        self.visible_batches = None
+        self.retry_filters = []
+        self.initial_answer = None
         self.settings = {}
 
     def event(self, step, **data):

@@ -377,6 +377,11 @@ def supported_text(result, notes):
     """Resolve model references against local sentences. No model-supplied evidence text is trusted."""
     refs = result.get('support', {})
     sources = result.get('sources', [])
+    # Strict schemas require a placeholder for each unused note. Only allow
+    # empty arrays for known, uncited keys. Cited sentences are checked below.
+    unused = {str(key) for key in notes if key not in sources}
+    if isinstance(refs, dict):
+        refs = {key: value for key, value in refs.items() if key not in unused or value != []}
     if not isinstance(refs, dict) or set(refs) - {str(key) for key in sources}:
         raise IntentError('invalid_note_support')
     parts = sentences(notes)

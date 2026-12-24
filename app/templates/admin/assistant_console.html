@@ -5,7 +5,7 @@
   <h3>Public assistant</h3>
   <a class="btn btn-outline-secondary" href="{{ url_for('main.result_analysis_config') }}">Back to Result Analysis</a>
 </div>
-<div class="card mb-3"><div class="card-body">
+<div id="assistant-usage" class="card mb-3"><div class="card-body">
   <h5>Recent AI usage</h5>
   <p class="text-muted small">Up to 500 recent questions on this server, including previews. Separate worker filesystems have independent totals.</p>
   <div class="row g-3">
@@ -19,27 +19,49 @@
   <p class="small mt-2 mb-0">Cost includes {{ usage.priced }} questions with known rates and reported usage.</p>
 </div></div>
 <div class="row g-3">
-<div class="col-lg-7">
-<form method="post" class="card"><div class="card-body">
+<div class="col-lg-7" id="conversation-panel" data-history="{{ [values.messages // 2 - 1, 0]|max }}">
+<form method="post" class="card" id="preview"><div class="card-body">
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-  <h5>Test a question</h5>
-  <p class="small text-muted">Uses the active provider and daily quota. Starts a fresh conversation and sends no chat messages. Enter only public information.</p>
+  <div class="d-flex align-items-center justify-content-between gap-2">
+    <h5>Test a conversation</h5>
+    <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.assistant_console') }}">New conversation</a>
+  </div>
+  <input type="hidden" name="action" value="test">
+  <input type="hidden" name="conversation" value="{{ conversation }}">
+  {% if exchanges %}
+  <ol class="list-group list-group-numbered my-3">
+    {% for exchange in exchanges|reverse %}
+      {% set query = exchange.context.query %}
+      <li class="list-group-item text-break">
+        <strong>{{ query.action|capitalize }}</strong>
+        {{ query.name|default('') }} {{ query.strength|default('') }} {{ query.tags|default([])|join(', ') }}
+        {% if query.pending %} · Waiting for clarification{% endif %}
+        {% if exchange.context.ids %} · {{ exchange.context.ids|length }} displayed{% endif %}
+        {% if query.facts %} · {{ query.facts|length }} public notes{% endif %}
+      </li>
+    {% endfor %}
+  </ol>
+  {% endif %}
+  <p class="small text-muted">Uses the active provider and daily quota. No chat messages are sent. {% if values.messages %}Keeps up to {{ values.messages // 2 }} recent turns for {{ values.minutes }} minutes in this page. Only search context is submitted with your next question.{% else %}History is disabled.{% endif %} Enter only public information.</p>
   <label for="question" class="form-label">Question</label>
-  <textarea class="form-control" rows="3" required maxlength="1200" name="question" id="question" placeholder="How did T30 from Shed GB#3 compare with the guarantee?">{{ request.form.get('question','') }}</textarea>
+  <textarea class="form-control" rows="3" required maxlength="1200" name="question" id="question" placeholder="How did T30 from Shed GB#3 compare with the guarantee?"></textarea>
   <div class="row g-2 my-2">
     {% for name, label in [('include','Must include'), ('exclude','Must exclude')] %}
       <div class="col-sm-6"><label for="{{ name }}">{{ label }}</label>
       <textarea class="form-control" id="{{ name }}" name="{{ name }}" maxlength="500" placeholder="One phrase per line">{{ request.form.get(name,'') }}</textarea></div>
     {% endfor %}
   </div>
-  <button class="btn btn-primary" name="action" value="test">Run preview</button>
+  <div role="status" class="small text-muted my-2"></div>
+  <button class="btn btn-primary" type="submit">{{ "Send follow-up" if conversation else "Run preview" }}</button>
 </div></form>
+<div id="previous-turns"></div>
 {% if answer %}
-<div class="card mt-3"><div class="card-body">
+<div id="reply" class="card mt-3"><div class="card-body">
   <h5>Reply</h5>
+  <p class="text-muted text-break">{{ request.form.get('question') or 'Selected an option' }}</p>
   <div class="text-break mb-3" style="white-space:pre-wrap">{{ answer.text }}</div>
   {% for label, url in answer.links %}<a class="btn btn-sm btn-outline-primary mb-2" href="{{ url }}">{{ label }}</a>{% endfor %}
-  {% for label, value in answer.choices %}<span class="badge text-bg-secondary">{{ label }}</span>{% endfor %}
+  {% for label, value in answer.choices %}<button class="btn btn-sm btn-outline-secondary mb-2" form="preview" formnovalidate name="choice" value="{{ value }}" {% if not conversation %}disabled{% endif %}>{{ label }}</button>{% endfor %}
   {% for kind, phrase, passed in checks %}<div class="text-break"><span class="badge text-bg-{{ 'success' if passed else 'danger' }}">{{ 'Pass' if passed else 'Fail' }}</span> {{ kind }} “{{ phrase }}”</div>{% endfor %}
   <h6 class="mt-3">Usage and validation</h6>
   <pre class="small">{{ trace.usage|tojson(indent=2) }}</pre>
@@ -76,4 +98,7 @@
   <button class="btn btn-primary" name="action" value="save">Save settings</button>
 </div></form>
 </div></div>
+{% endblock %}
+{% block scripts %}
+<script src="{{ url_for('static', filename='js/assistant-preview.js') }}" defer></script>
 {% endblock %}

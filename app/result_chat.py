@@ -1,4 +1,4 @@
-"""Public chat. Local code owns report selection, measurements and links."""
+"""Model-led public conversations with server-owned access, evidence and links."""
 
 import json
 import re
@@ -8,21 +8,33 @@ from datetime import datetime, timedelta
 from sqlalchemy import case
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 
-from . import assistant_memory, assistant_tools
+from . import (
+    assistant_memory,
+    assistant_plan,
+    assistant_tools,
+    bot_facts,
+    db,
+    report_answer,
+)
 from .assistant_runtime import Turn, active, limits
-from . import bot_facts, db, report_answer
-from .models import NotificationConfig, PublicResult, ResultAttachment, ResultChatState, Tag
+from .models import (
+    NotificationConfig,
+    PublicResult,
+    ResultAttachment,
+    ResultChatState,
+    Tag,
+)
 from .peptides import AMOUNT, BATCH, amount, configured, contains, norm
 from .product_index import VISIBLE, candidates, eligible, tags
-from .result_analysis.providers.registry import build_provider
 from .result_analysis.diagnostics import append_provider_diagnostic, log_ai_failure
+from .result_analysis.providers.registry import build_provider
 from .result_analysis.settings import PROVIDERS, provider_config
 from .result_attachments import public_certificate_contexts
 from .result_intent import (
-    IntentError,
     EVIDENCE_PROMPT,
     PROMPT,
     REPORTS,
+    IntentError,
     interpret,
     product_words,
     select,
@@ -42,6 +54,8 @@ class Answer:
     private: bool = False
     lookup: dict = field(default_factory=dict)
     reports: list = field(default_factory=list, repr=False)
+    status: str = 'matched'
+    outcomes: dict = field(default_factory=dict, repr=False)
 
 
 def _reserve(user, config):
@@ -101,10 +115,19 @@ def remember(scope, message_id, answer, *, commit=True):
 
 
 def _parse(question, model, *, hints, settings):
-    plan = validate(_complete(question, model, PROMPT + json.dumps(hints), settings))
+    plan = validate(
+        _complete(
+            json.dumps({'question': question, 'context': hints}, ensure_ascii=False),
+            model,
+            PROMPT,
+            settings,
+        )
+    )
     turn = active.get()
     if turn and not turn.pending:
         requested = plan.get('lookups', [])
+        if plan.get('result_scope') and not requested:
+            requested = ['public_results']
         if len(requested) > turn.limits['tools']:
             raise IntentError('tool_budget')
         turn.stats['tools'] += len(requested)
@@ -132,12 +155,12 @@ def _complete(question, model, prompt, settings):
             prompt.startswith(PROMPT)
             and getattr(exc, 'status_code', None) in (400, 422)
             and 'tool' in str(exc).lower()
-            and re.search(r'not support|unsupported|does not allow', str(exc), re.I)
+            and re.search(r'not support|unsupported|does not allow', str(exc), re.IGNORECASE)
         ):
             raise
         _ai_fallback(settings, 'public_result_parser', IntentError('tools_unsupported'))
         fallback = prompt.replace(
-            'Use native tools for local evidence, one call per source.',
+            'Use native tools for local evidence, separate calls for independent searches.',
             'Return JSON only. Use a lookups array of source names and one action for the whole question.',
         )
         return _complete(question, model, fallback, settings)
@@ -153,7 +176,11 @@ Do not name participants or describe procedures unless needed to answer the ques
 M/P/E means mass, purity and endotoxin testing. MOQ means minimum order quantity.
 Never give medical advice, links, or claim a certificate or measured value from an admin note.
 If several groups could match, ask which one. Return a JSON object with "answer", "sources" and
-"support". If unsupported, return an empty answer and no sources."""
+"support". Every nonempty answer needs at least one supporting note ID in sources.
+For numerical policies, write a brief conversational introduction without numbers and put
+{supported_statements} on its own line. GTM will insert just the sentences selected in support.
+Select the minimum complete statements needed, preserving qualifications. Use at most 1,100 characters. Avoid links, commands, mentions and angle brackets.
+If unsupported, return an empty answer and no sources."""
 )
 
 
@@ -169,7 +196,12 @@ def _compose_fact(question, query, notes, prior, config):
     }
     if active.get():
         active.get().event('Retrieved public notes', evidence=data)
-    raw = _complete(json.dumps(data, ensure_ascii=False), config.get('qa_model'), FACT_PROMPT, config)
+    raw = _complete(
+        json.dumps(data, ensure_ascii=False),
+        config.get('qa_model'),
+        FACT_PROMPT,
+        config,
+    )
     try:
         result = json.loads(raw)
     except (TypeError, ValueError):
@@ -184,16 +216,37 @@ def _compose_fact(question, query, notes, prior, config):
         or not all(type(key) is int and key in notes for key in sources)
     ):
         raise IntentError('invalid_fact_sources')
+    if active.get() and active.get().requests and sources and (re.search(r'\d', answer) or '{' in answer):
+        # Keep numerical policies with their original metric, operator and condition.
+        # Only extract sentences after validating all note and sentence references.
+        supported = bot_facts.supported_text(result, notes)
+        prose = answer.replace('{supported_statements}', '').strip()
+        if '{' in prose or '}' in prose:
+            raise IntentError('invalid_note_support')
+        if re.search(r'\d', prose):
+            answer = supported
+        else:
+            answer = answer.replace('{supported_statements}', supported)
     answer = ' '.join(answer.split())
-    if bot_facts.MPE.search(norm(question)) and (
-        not all(term in norm(answer).split() for term in ('mass', 'purity', 'endotoxin'))
-        or re.search(r'\b(?:microbial|potency)\b', answer, re.I)
+    if (
+        not (active.get() and active.get().requests)
+        and bot_facts.MPE.search(norm(question))
+        and (
+            not all(term in norm(answer).split() for term in ('mass', 'purity', 'endotoxin'))
+            or re.search(r'\b(?:microbial|potency)\b', answer, re.IGNORECASE)
+        )
     ):
         return bot_facts.MPE_DEFINITION, []
     if not answer and not sources:
         return 'I don’t have enough information in the public notes to answer that.', []
-    if not answer or not sources or len(answer) > 1100 or re.search(r'https?://|www\.|@|[<>]|^/', answer, re.I):
-        raise IntentError('invalid_fact_answer')
+    if not answer:
+        raise IntentError('empty_fact_answer_with_sources')
+    if not sources:
+        raise IntentError('missing_fact_sources')
+    if len(answer) > 1100:
+        raise IntentError('fact_answer_too_long')
+    if re.search(r'https?://|www\.|@|[<>]|^/', answer, re.IGNORECASE):
+        raise IntentError('disallowed_fact_format')
     if bot_facts.SOURCE_LABEL.search(answer):
         raise IntentError('visible_fact_source')
     cited = bot_facts.supported_text(result, notes)
@@ -202,12 +255,12 @@ def _compose_fact(question, query, notes, prior, config):
             raise IntentError('unrelated_fact_detail')
         condition = r'\b(?:moq|minimum order(?: quantity)?)\b'
         applicable = bot_facts.focused_notes({key: notes[key] for key in sources}, query)
-        if bool(re.search(condition, ' '.join(applicable.values()), re.I)) != bool(
-            re.search(condition, answer, re.I)
+        if bool(re.search(condition, ' '.join(applicable.values()), re.IGNORECASE)) != bool(
+            re.search(condition, answer, re.IGNORECASE)
         ):
             raise IntentError('incorrect_guarantee_condition')
         for threshold, metric in re.findall(
-            r'(\d+(?:\.\d+)?%) (?:or greater |or higher )?([a-z]+)\b', cited, re.I
+            r'(\d+(?:\.\d+)?%) (?:or greater |or higher )?([a-z]+)\b', cited, re.IGNORECASE
         ):
             if metric.casefold() in {'and', 'or', 'of', 'for', 'to'}:
                 continue
@@ -215,7 +268,7 @@ def _compose_fact(question, query, notes, prior, config):
                 rf'(?<![.\d]){re.escape(threshold)} (?:or greater |or higher )?{metric}\b'
                 rf'|\b{metric}\b[^.?!%\d]{{0,40}}{re.escape(threshold)}',
                 answer,
-                re.I,
+                re.IGNORECASE,
             ):
                 raise IntentError('incorrect_guarantee_metric')
         cited += ' ' + ' '.join(query['tags'])
@@ -319,6 +372,10 @@ def _lookup(q, cat):
     names = [q['name']] if q.get('name') and not q.get('contains') else []
     ids = [q['selection']] if q.get('selection') else q.get('displayed')
     rows = candidates(cat, names, ids)
+    if q.get('tag_id'):
+        rows = rows.filter(PublicResult.tags.any(db.and_(VISIBLE, Tag.id == q['tag_id'])))
+    if q.get('omit_ids'):
+        rows = rows.filter(~PublicResult.id.in_(q['omit_ids']))
     phrase = q.get('discovery')
     if phrase:
         # A bound literal narrows the public query. Recheck whole tokens in
@@ -358,7 +415,9 @@ def _lookup(q, cat):
                 ResultAttachment.group_test_id.is_(None),
                 ResultAttachment.removed_at.is_(None),
             )
-            matched.update(key for key, label in db.session.execute(labels) if re.search(pattern, norm(label)))
+            matched.update(
+                key for key, label in db.session.execute(labels) if re.search(pattern, norm(label))
+            )
         results = [(r, p) for r, p in results if r.id in matched or re.search(pattern, norm(r.title))]
     return results
 
@@ -387,7 +446,12 @@ def _choices(q, kind, options, prompt='Did you mean one of these?'):
     if q.get('offline'):
         prompt += ' AI is unavailable. You can also browse /publicresults.'
     choices = [(value, f'{kind}:{key}') for key, value in options.items()]
-    return Answer(prompt, choices=choices, context={'query': q, 'allowed': {v: k for k, v in choices}})
+    return Answer(
+        prompt,
+        status='ambiguous',
+        choices=choices,
+        context={'query': q, 'allowed': {v: k for k, v in choices}},
+    )
 
 
 def _missing(q, cat):
@@ -403,8 +467,8 @@ def _missing(q, cat):
                 return _choices(q, 'drop', {key: labels[key]}, prompt)
     # An unmatched free-text phrase is not a verified product to remember.
     if q.get('discovery'):
-        return Answer(prompt)
-    return Answer(prompt, context={'query': q})
+        return Answer(prompt, status='empty')
+    return Answer(prompt, context={'query': q}, status='empty')
 
 
 def _review(q, cat):
@@ -422,12 +486,14 @@ def _review(q, cat):
     return 'I rechecked the published reports and couldn’t verify a product mismatch.'
 
 
-def _answer(query, config, selected=None, background=''):
+def _answer(query, config, selected=None, background='', clarification=None):
     cat = configured(config)
     q = dict(query)
     review = _review(q, cat) if q.get('review') else ''
     q.pop('review', None)
-    answer = _search(q, config, cat)
+    answer = _combined(q, config, cat) if 'parts' in q else _search(q, config, cat)
+    if clarification and not answer.context.get('ids'):
+        answer.text = clarification
     if review:
         answer.text = review + '\n\n' + answer.text
     if answer.context:
@@ -452,10 +518,20 @@ def _search(q, config, cat):
         q['cited'] = list(notes)
         return Answer(bot_facts.render_notes(notes, q), context={'query': q})
     if 'ask' in q:
-        return Answer(q['ask'])
-    if not any(
+        return Answer(q['ask'], status='clarify')
+    if not q.get('displayed') and not any(
         q.get(k)
-        for k in ('all', 'tags', 'name', 'components', 'options', 'title', 'discovery', 'selection', 'subjects')
+        for k in (
+            'all',
+            'tags',
+            'name',
+            'components',
+            'options',
+            'title',
+            'discovery',
+            'selection',
+            'subjects',
+        )
     ):
         return Answer('Which published result, compound or batch do you mean?')
     for option_field, key in [('options', 'name'), ('vendor_options', 'vendor')]:
@@ -488,6 +564,8 @@ def _search(q, config, cat):
         proposal = q.pop('proposal', None)
         if proposal and _lookup({**q, 'discovery': proposal}, cat):
             return _choices(q, 'discovery', {0: proposal})
+        if q.get('omit_ids'):
+            return Answer('I found no other published results for that batch.')
         if q.get('tag_id') or q.get('selection') or q.get('displayed'):
             return Answer('That selection is no longer available. Please ask again.')
         return _missing(q, cat)
@@ -511,9 +589,21 @@ def _search(q, config, cat):
     if action in ('latest', 'previous'):
         matches = matches[:1]
     forms = sorted({p['form'] for _, p in matches if p['form']})
-    if len(forms) > 1 and q.get('name') and not q.get('form') and action != 'compare':
+    if (
+        len(forms) > 1
+        and not q.get('include_variants')
+        and q.get('name')
+        and not q.get('form')
+        and action != 'compare'
+    ):
         return _choices(q, 'form', dict(enumerate(forms)), 'Which formulation?')
-    if action == 'search' and not q.get('strength') and not q.get('displayed'):
+    if (
+        action == 'search'
+        and not q.get('include_variants')
+        and not q.get('strength')
+        and not q.get('displayed')
+        and not q.get('inventory')
+    ):
         strengths = sorted({p['strength'] for _, p in matches if p['strength']})
         if len(strengths) > 1:
             return _choices(q, 'strength', dict(enumerate(strengths)), 'Which strength?')
@@ -559,22 +649,33 @@ def _search(q, config, cat):
             )
         elif not keys:
             detail += '\nExternal report only' if row.results_link else '\nNo certificate attached'
-        budget = 1430 // len(shown)
+        budget = q.get('display_budget', 1430) // len(shown)
         lines.append(detail.rstrip() if len(detail) <= budget else detail[:budget] + '…')
         if q.get('interpret_results'):
             evidence.append(
                 {
-                    'published': lines[-1],
+                    'published': detail[:1600],
+                    'title': label[:130],
+                    'displayed': lines[-1],
+                    'page': {'start': offset + 1, 'shown': len(shown), 'total': len(matches)},
+                    'truncated': len(detail) > 1600,
+                    'strict': bool(q.get('verified')),
+                    'measurements': report_answer.measurements(row, report, q),
+                    'reference': f'report_{len(evidence) + 1}',
                     'batches': batch,
                     'product': product['name'],
                     'label': product['strength'],
                     'calculation': report_answer.calculation(product, row, report)
-                    if action != 'list' and len(detail) <= budget and not q.get('finding')
+                    if action != 'list' and not q.get('finding')
                     else '',
                 }
             )
             if 'public_certificates' in q.get('lookups', []):
-                evidence[-1]['certificates'] = {'attachments': len(keys), 'external': bool(row.results_link)}
+                evidence[-1]['certificates'] = {
+                    'attachments': len(keys),
+                    'labels': [str(f.label or '')[:100] for f in files[:8]],
+                    'external': bool(row.results_link),
+                }
         url = public_url('main.public_result_detail', config=config, fallback=False, result_id=row.id)
         if url:
             links.append((row.title, url))
@@ -583,7 +684,9 @@ def _search(q, config, cat):
         if url:
             links.append((f'All results · {name}', url))
     if not links:
-        lines.append('Result links are unavailable. Ask an administrator to configure the public service URL.')
+        lines.append(
+            'Result links are unavailable. Ask an administrator to configure the public service URL.'
+        )
     # Batch and sale qualifiers are already shown on each report.
     subject = ' '.join(filter(None, [q.get('brand'), q.get('name'), q.get('form')]))
     if q.get('contains'):
@@ -605,10 +708,24 @@ def _search(q, config, cat):
     elif q.get('name'):
         source = 'the report shows' if len(shown) == 1 else 'the reports show'
         lines.insert(0, f"Here's what {source} for {subject}.")
+    elif q.get('inventory'):
+        qualifier = 'other ' if q.get('omit_ids') else ''
+        lines.insert(
+            0,
+            f'Showing {qualifier}published results {offset + 1}–{offset + len(shown)} of {len(matches)}.',
+        )
     saved = {**q, 'anchor': shown[-1][0].id}
+    if q.get('name') and not q.get('strength'):
+        options = sorted({p['strength'] for _, p in shown if p.get('strength')})
+        if options:
+            saved['strength_options'] = options
     if offset + limit >= len(matches):
         saved.pop('displayed', None)
-    answer = Answer('\n\n'.join(lines), links=links, context={'query': saved, 'ids': [r.id for r, _ in shown]})
+    answer = Answer(
+        '\n\n'.join(lines),
+        links=links,
+        context={'query': saved, 'ids': [r.id for r, _ in shown]},
+    )
     answer.reports = evidence
     if offset + limit < len(matches):
         next_page = f'page:{offset + limit}'
@@ -635,7 +752,7 @@ def _general_answer(question, ai, prior, config):
             or re.search(
                 r'https?://|www\.|@|[<>%]|^/|\bgb\s*#?\s*\d|\b\d|\b(?:dosage|dosing|inject|our|we)\b',
                 text,
-                re.I,
+                re.IGNORECASE,
             )
         ):
             raise IntentError('invalid_general_answer')
@@ -645,7 +762,10 @@ def _general_answer(question, ai, prior, config):
         _ai_fallback(config, 'public_general_answer', exc)
         return Answer('I couldn’t verify a general explanation right now. Please try again later.')
     topic = ai.get('topic')
-    return Answer(text, context={'query': {'action': 'general', 'topics': [topic] if topic else []}})
+    return Answer(
+        text,
+        context={'query': {'action': 'general', 'topics': [topic] if topic else []}},
+    )
 
 
 def _report_answer(question, answer, config):
@@ -693,8 +813,19 @@ ASSESS = re.compile(
 )
 
 
-def ask(scope, user, question='', reply=None, choice=None, mentioned=False, *, trace=None):
+def ask(
+    scope,
+    user,
+    question='',
+    reply=None,
+    choice=None,
+    mentioned=False,
+    *,
+    trace=None,
+    preview=None,
+):
     turn = Turn(trace)
+    turn.preview = preview
     token = active.set(turn)
     try:
         answer = _ask(scope, user, question, reply, choice, mentioned)
@@ -722,7 +853,11 @@ def _ask(scope, user, question, reply, choice, mentioned):
     prefetched = None
     # Column rows survive the quota commit without ORM refresh queries.
     states = db.session.query(ResultChatState.key, ResultChatState.expires_at, ResultChatState.context)
-    if reply:
+    preview = active.get().preview
+    if preview is not None:
+        state = preview[0] if preview else None
+        prefetched = preview[1:]
+    elif reply:
         state = states.filter(ResultChatState.key == f'reply:{scope}:{reply}').first()
     elif mentioned:
         cached = assistant_memory.redis_url()
@@ -762,7 +897,9 @@ def _ask(scope, user, question, reply, choice, mentioned):
         answer = _answer(select(context, choice), config)
         if answer.reports and _reserve(user, config):
             answer = _report_answer(
-                'Assess the selected public results against the label and applicable criteria.', answer, config
+                context['query'].get('goal') or 'Explain the selected public findings.',
+                answer,
+                config,
             )
     elif not _reserve(user, config):
         answer = Answer('Question limit reached. Please try again later.')
@@ -779,17 +916,28 @@ def _ask(scope, user, question, reply, choice, mentioned):
         if (
             prior
             and context.get('ids')
-            and not db.session.scalar(eligible().filter(PublicResult.id.in_(context['ids'])).exists().select())
+            and not db.session.scalar(
+                eligible().filter(PublicResult.id.in_(context['ids'])).exists().select()
+            )
         ):
             prior = {}
             context = {'private': context.get('private')}
         history = (
-            assistant_memory.history(scope, state, turn.limits['messages'] // 2, cutoff, prefetched)
+            (
+                [
+                    assistant_memory.compact(row.context)
+                    for row in preview[: turn.limits['messages'] // 2]
+                    if row.expires_at > cutoff
+                ]
+                if preview is not None
+                else assistant_memory.history(scope, state, turn.limits['messages'] // 2, cutoff, prefetched)
+            )
             if prior
             else []
         )
         hints = {
-            'recent_newest_first': history,
+            'recent_newest_first': [{k: v for k, v in h.items() if k != '_ids'} for h in history],
+            'choices': list(context.get('allowed', {}).values())[:20],
             'explicit': parsed,
             'prior': {
                 k: prior[k] for k in ('name', 'strength', 'form', 'report', 'action', 'topics') if k in prior
@@ -801,16 +949,62 @@ def _ask(scope, user, question, reply, choice, mentioned):
             _ai_fallback(config, 'public_result_parser', exc)
             ai = {}
         index = ai.get('history_index', 1)
-        if 1 < index <= len(history) and not parsed['hits'] and not BATCH.search(text):
-            prior = {**history[index - 1]['subject'], 'action': history[index - 1]['action']}
-            context = {'query': prior, 'private': context.get('private'), 'restored_topic': True}
+        turn.history = history
+        if not (turn.requests or ai.get('result_scope')) and 1 < index <= len(history):
+            prior = {
+                **history[index - 1]['subject'],
+                'action': history[index - 1]['action'],
+            }
+            context = {
+                'query': prior,
+                'private': context.get('private'),
+                'restored_topic': True,
+                'ids': history[index - 1].get('_ids', []),
+            }
             ai['continuation'] = True
         turn.event('Validated intent', plan=ai)
-        try:
+        if ai.get('action') == 'clarify' and (followup := assistant_plan.clarification(ai, question)):
+            answer = Answer(followup, status='clarify')
+        elif turn.requests or ai.get('result_scope') or ai.get('lookups') == ['admin_facts']:
+            answer = _execute(question, text, parsed, ai, cat, context, config)
+        elif ai.get('action') == 'general' and ai.get('topic') and not ai.get('lookups'):
+            # Consult public vocabulary for compact identifiers before using general knowledge.
+            vocabulary = re.findall(r'\b(?:[^\W\d_]/){2,}[^\W\d_]\b', text)
+            definitions = (
+                assistant_plan.facts(
+                    ' '.join(vocabulary).replace('/', ''), {}, cat, {}, [], turn.limits['facts']
+                )
+                if vocabulary
+                else None
+            )
+            if definitions and definitions[1]:
+                answer = _fact_answer(question, *definitions, prior, config)
+            else:
+                answer = _general_answer(question, ai, prior, config)
+        elif ai.get('action') == 'clarify':
+            answer = Answer('Which product, report or batch do you mean?')
+        else:
+            # Compatibility with action-only text providers and offline catalog searches.
             answer = _local_answer(question, text, parsed, ai, cat, context, prior, config)
-        except assistant_tools.MoreEvidence:
-            ai = validate(json.dumps(turn.plan))
-            answer = _local_answer(question, text, parsed, ai, cat, context, prior, config)
+        if not answer.context and (
+            answer.status == 'clarify' or turn.requests or ai.get('action') == 'clarify'
+        ):
+            pending = {k: prior[k] for k in ('name', 'strength', 'tags', 'report') if k in prior}
+            if len(parsed['hits']) == 1 and len(parsed['hits'][0]['names']) == 1:
+                item = parsed['hits'][0]
+                pending['name'] = item['names'][0]
+                pending.pop('strength', None)
+                if item.get('strength'):
+                    pending['strength'] = item['strength']
+            labels = assistant_plan.tags_for(text, ai, prior)
+            if labels:
+                pending['tags'] = labels
+            pending.update(action='search', pending=True)
+            if ai.get('interpret_results'):
+                pending['interpret_results'] = True
+            if ai.get('topic'):
+                pending['goal'] = ai['topic']
+            answer.context = {'query': pending}
     answer.private = config.get('qa_private') == 'true' or bool(context.get('private'))
     return answer
 
@@ -888,4 +1082,235 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
     answer = _answer(query, config)
     if answer.reports and ai and not query.get('offline'):
         return _report_answer(question, answer, config)
+    return answer
+
+
+def _combined(q, config, cat):
+    """Replay each public query independently, including on delayed Telegram delivery."""
+    cache = {}
+    parts = []
+    for part in q['parts']:
+        key = json.dumps(part, sort_keys=True)
+        if key not in cache:
+            cache[key] = _search(dict(part), config, cat)
+        parts.append(cache[key])
+    answer = Answer('', context={'query': q, 'ids': []})
+    blocks = []
+    for index, part in enumerate(parts):
+        ids = part.context.get('ids', [])
+        if not ids:
+            answer.outcomes[index] = _outcome(part)
+        if not ids or any(i not in answer.context['ids'] for i in ids):
+            blocks.append(part.text)
+        answer.context['ids'].extend(i for i in ids if i not in answer.context['ids'])
+        for report in part.reports:
+            answer.reports.append(
+                {
+                    **report,
+                    'part': index,
+                    'reference': f'report_{len(answer.reports) + 1}',
+                }
+            )
+        answer.links.extend(link for link in part.links if link not in answer.links)
+    if any(part.choices for part in parts):
+        blocks.append(
+            'Some searches need a selection or have additional results. Ask about one item to see its options.'
+        )
+    answer.text = '\n\n'.join(blocks)
+    return answer
+
+
+def _execute(question, text, parsed, ai, cat, context, config):
+    turn = active.get()
+    if not turn.requests:
+        turn.requests = [(name, str(i), ai) for i, name in enumerate(ai.get('lookups') or ['public_results'])]
+    while True:
+        try:
+            return _dispatch(question, text, parsed, cat, context, config, turn)
+        except assistant_tools.MoreEvidence:
+            # complete() only exposes tools with remaining call and tool budgets.
+            continue
+
+
+def _dispatch(question, text, parsed, cat, context, config, turn):
+    fact_calls = [r for r in turn.requests if r[0] == 'admin_facts']
+    searches = [r for r in turn.requests if r[0] != 'admin_facts']
+    queries = []
+    prior = context.get('query', {})
+    assess = bool(
+        fact_calls or len(searches) > 1 or (prior.get('pending') and prior.get('interpret_results'))
+    )
+    if prior.get('pending') and prior.get('goal'):
+        question = json.dumps({'goal': prior['goal'], 'clarification': question})
+    for source, ident, plan in searches:
+        reference = assistant_plan.reference(plan, context, turn.history)
+        q = (
+            assistant_plan.compile_query(text, parsed, plan, cat, reference, source)
+            if reference is not None
+            else {'ask': 'Which earlier report do you mean?'}
+        )
+        if plan.get('topic'):
+            q['goal'] = plan['topic']
+        explain = source == 'public_results' and 'result_scope' in plan and q.get('action') != 'list'
+        assess |= bool(plan.get('interpret_results', explain) or q.get('discovery'))
+        queries.append(q)
+        turn.event('Resolved search', name=source, filters=q)
+    if turn.retry_filters and (
+        any(not any(assistant_plan.refines(old, q) for old in turn.retry_filters) for q in queries)
+        or any(not any(assistant_plan.refines(old, q) for q in queries) for old in turn.retry_filters)
+    ):
+        turn.event('Refinement declined', reason='filter_conflict')
+        return _recheck(turn.initial_answer, config)
+    if len(queries) > turn.limits['reports']:
+        return _resolve(
+            question,
+            Answer('Please narrow the comparison to fewer reports.', status='clarify'),
+            queries,
+            config,
+            turn,
+        )
+    if assess:
+        for q in queries:
+            if len(queries) > 1:
+                q['display_budget'] = max(180, 1430 // len(queries) - 90)
+            q.update(
+                verified=True,
+                interpret_results=True,
+                report_limit=turn.limits['reports'] // len(queries),
+                lookups=sorted({r[0] for r in turn.requests}),
+            )
+    labels = []
+    answer = None
+    if queries:
+        query = (
+            queries[0]
+            if len(queries) == 1
+            else {'action': 'compare', 'parts': queries, 'lookups': queries[0]['lookups']}
+        )
+        answer = _answer(query, config)
+        for report in answer.reports:
+            labels.extend(report['batches'])
+        for index, (source, ident, plan) in enumerate(searches):
+            reports = [r for r in answer.reports if r.get('part', 0) == index]
+            if source == 'public_certificates':
+                reports = [{'title': r['title'], **r.get('certificates', {})} for r in reports]
+            turn.outputs[(source, ident)] = reports or answer.outcomes.get(index) or _outcome(answer)
+    notes = {}
+    for _, ident, plan in fact_calls:
+        reference = assistant_plan.reference(plan, context, turn.history)
+        if reference is None:
+            return _resolve(
+                question, Answer('Which earlier topic do you mean?', status='clarify'), queries, config, turn
+            )
+        facts, subset = assistant_plan.facts(text, plan, cat, reference, labels, turn.limits['facts'])
+        subset = {k: v for k, v in subset.items() if k in notes or len(notes) < turn.limits['facts']}
+        notes.update(subset)
+        turn.outputs[('admin_facts', ident)] = bot_facts.sentences(subset)
+    if answer and answer.choices and fact_calls and not answer.reports:
+        # Only keep references for a later selection, never the note bodies.
+        answer.context['query']['note_ids'] = list(notes)
+        answer.lookup['query']['note_ids'] = list(notes)
+    if answer and answer.reports:
+        if fact_calls:
+            answer.context['query']['note_ids'] = list(notes)
+            answer.lookup['query']['note_ids'] = list(notes)
+        _guard_searches(turn, queries, answer)
+        return _report_answer(question, answer, config)
+    if not answer and notes:
+        facts['facts'] = list(notes)
+        return _fact_answer(question, facts, notes, context.get('query', {}), config)
+    if not answer:
+        answer = Answer(
+            'I couldn’t find a matching public note. Which topic or group do you mean?', status='empty'
+        )
+    if not answer.context.get('ids'):
+        return _resolve(question, answer, queries, config, turn)
+    return answer
+
+
+def _guard_searches(turn, queries, answer):
+    turn.retry_filters = [
+        {
+            k: q[k]
+            for k in (
+                'tags',
+                'name',
+                'strength',
+                'report',
+                'date',
+                'vendor',
+                'displayed',
+                'omit_ids',
+                'discovery',
+                'form',
+                'pack',
+                'brand',
+                'exclude',
+                'finding',
+                'subjects',
+                'selection',
+                'components',
+                'tag_id',
+            )
+            if k in q
+        }
+        for q in queries
+    ]
+    turn.initial_answer = answer
+
+
+def _outcome(answer):
+    return {
+        'status': answer.status if answer.status != 'matched' else 'unresolved',
+        'detail': answer.text[:400],
+        'choices': [label for label, _ in answer.choices],
+    }
+
+
+def _recheck(answer, config):
+    if answer.lookup:
+        fresh = _answer(config=config, **answer.lookup)
+        if (fresh.text, fresh.context, fresh.choices, fresh.links) != (
+            answer.text,
+            answer.context,
+            answer.choices,
+            answer.links,
+        ):
+            return Answer('The published information changed. Please ask again.')
+    return answer
+
+
+def _resolve(question, answer, queries, config, turn):
+    """Give the model an opportunity to recover, clarify, or confirm an empty lookup."""
+    if turn.stats['calls'] >= turn.limits['calls'] or turn.remaining() <= 0:
+        return answer
+    outcome = _outcome(answer)
+    _guard_searches(turn, queries, answer)
+    for source, ident, _ in turn.pending:
+        if not turn.outputs.get((source, ident)):
+            turn.outputs[(source, ident)] = outcome
+    turn.event('Lookup refinement', **outcome)
+    try:
+        payload = {'question': question, 'outcome': outcome}
+        raw = _complete(
+            json.dumps(payload, ensure_ascii=False), config.get('qa_model'), assistant_plan.RESOLVE, config
+        )
+        decision = json.loads(raw)
+        if isinstance(decision, dict) and decision.get('action') == 'empty' and answer.status == 'empty':
+            return _recheck(answer, config)
+        prompt = assistant_plan.clarification(decision, question, outcome['choices'])
+        if not prompt:
+            raise IntentError('invalid_clarification')
+    except assistant_tools.MoreEvidence:
+        raise
+    except Exception as exc:
+        _ai_fallback(config, 'public_result_parser', exc)
+        return _recheck(answer, config)
+    checked = _recheck(answer, config)
+    if checked is not answer:
+        return checked
+    if answer.lookup:
+        answer.lookup['clarification'] = prompt
+    answer.text = prompt
+    answer.status = 'clarify'
     return answer

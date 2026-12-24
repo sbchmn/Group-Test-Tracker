@@ -541,7 +541,7 @@ def test_quality_invalid_answer_and_withdrawal(market):
         remember('s', 1, result)
 
         def withdraw(question, *args):
-            if question.startswith('{'):
+            if '"reports"' in question:
                 PublicResult.query.filter_by(
                     title='R30 Flash Buy (08/2026)'
                 ).one().publication_status = 'pending'
@@ -771,3 +771,84 @@ def test_new_result_subject_replaces_displayed_report(app, payload):
         assert 'Confirmed' in answer.text and 'Tirz' not in answer.text
     miss = question('Any Delta 42 30mg results from Shed GB3?', payload, reply=1)
     assert not miss.links and not miss.context
+
+
+def test_batch_inventory_after_product_needs_addressing_and_resets_filters(market):
+    from app.telegram_result_chat import handle
+
+    cfg = {'qa_enabled': 'true', 'telegram_bot_username': 'BotName'}
+
+    def send(text, reply=None):
+        message = {'chat': {'id': -100, 'type': 'supergroup'}, 'text': text}
+        if '@BotName' in text:
+            message['entities'] = [{'type': 'mention', 'offset': text.index('@BotName'), 'length': 8}]
+        if reply:
+            message['reply_to_message'] = {'message_id': reply}
+        return handle(message, {'id': 5}, cfg, None)
+
+    with (
+        patch('app.result_chat._parse', return_value={'action': 'search', 'continuation': True}) as parse,
+        patch('app.telegram_result_chat.send_telegram_interactive_message', side_effect=[10, 11, 12]) as post,
+    ):
+        assert send('Tell me about the reta from GB#3 @BotName')
+        assert 'R30 Flash Buy' in post.call_args.args[1] and 'Test Tirz' not in post.call_args.args[1]
+        question_text = 'What results are available for GB#3?'
+        assert not send(question_text)
+        assert parse.call_count == 1
+        assert send(question_text, 10)
+        assert 'name' not in post.call_args.kwargs['continuation']['context']['query']
+        page = post.call_args.kwargs['continuation']['context']
+        assert len(page['ids']) == 4
+        choice = next(key for key in page['allowed'] if key.startswith('page:'))
+        more = ask('tg:5:-100:None', 'tg:5', reply=11, choice=choice)
+        assert 'Test Tirz' in more.text
+        assert len(set(page['ids'] + more.context['ids'])) == 7
+        assert send('What about GB#4?', 10)
+        assert 'retatrutide' in post.call_args.args[1]
+
+
+@pytest.mark.parametrize(
+    'prompt,other',
+    [
+        ('What results are available for GB#3?', False),
+        ('What about all the results available for GB#3?', False),
+        ('Were any other results available for that GB?', True),
+    ],
+)
+def test_batch_followup_without_planner_scope(market, prompt, other):
+    first = question('Tell me about the reta from GB#3', '{"action":"search"}')
+    remember('s', 1, first)
+    answer = question(prompt, '{"action":"search","continuation":true}', reply=1)
+    assert 'name' not in answer.context['query']
+    choice = next(iter(answer.context['allowed']))
+    remember('s', 2, answer)
+    more = ask('s', 'tg:1', reply=2, choice=choice)
+    shown = set(answer.context['ids'] + more.context['ids'])
+    assert len(shown) == (6 if other else 7)
+    assert (first.context['ids'][0] in shown) != other
+
+
+def test_model_scope_with_implicit_batch(app):
+    from tests.test_assistant import response
+    from app.result_intent import validate, IntentError
+
+    with pytest.raises(IntentError, match='invalid_result_scope'):
+        validate('{"action":"search","result_scope":"everything"}')
+    first = question('Latest T30 from Shed GB3?')
+    remember('s', 1, first)
+    for scope, expected in [
+        ('batch', {1, 2, 5}),
+        ('other_in_batch', {1, 5}),
+        ('displayed', {2}),
+        ('product', {1, 2}),
+    ]:
+        with patch('app.result_chat.build_provider') as build:
+            call = build.return_value.client.with_options.return_value.responses.create
+            call.side_effect = [
+                response('openai', 'public_results', {'action': 'search', 'continuation': True, 'result_scope': scope}),
+                response('openai', text='{"answer":"Here are the requested readings.","sources":[],"support":{}}'),
+            ]
+            answer = ask('s', 'tg:1', 'Can you walk me through it?', reply=1)
+            assert set(answer.context.get('ids', [])) == expected, (scope, answer)
+            assert 'Other value' not in answer.text and 'secret' not in answer.text
+            assert 'result_scope' in call.call_args_list[0].kwargs['tools'][0]['parameters']['properties']

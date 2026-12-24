@@ -5181,6 +5181,9 @@ def result_analysis_config():
 def assistant_console():
     from .assistant_runtime import LIMITS, limits, usage_summary
     from .result_chat import ask
+    from itsdangerous import URLSafeTimedSerializer, BadSignature
+    from types import SimpleNamespace
+    from time import time
 
     if not current_user.is_active or not entitlement_enabled('result_analysis'):
         abort(404)
@@ -5189,6 +5192,9 @@ def assistant_console():
     trace = {}
     answer = None
     checks = []
+    conversation = ''
+    exchanges = []
+    signer = URLSafeTimedSerializer(current_app.secret_key, salt=f'assistant-preview-{current_user.id}')
     if request.method == 'POST':
         action = request.form.get('action')
         if action == 'save':
@@ -5211,11 +5217,33 @@ def assistant_console():
             flash('Assistant settings saved.', 'success')
             return redirect(url_for('main.assistant_console'))
         question = request.form.get('question', '').strip()
-        if action != 'test' or not 1 <= len(question) <= 1200:
+        choice = request.form.get('choice')
+        if action != 'test' or len(question) > 1200 or not (question or choice):
             abort(400)
         user = f'preview:{current_user.id}'
-        answer = ask(user, user, question, mentioned=True, trace=trace)
+        token = request.form.get('conversation')
+        now = time()
+        options = limits(settings)
+        if token:
+            if len(token) > 32000:
+                abort(400)
+            try:
+                exchanges = signer.loads(token, max_age=options['minutes'] * 60)
+            except BadSignature:
+                flash('Preview expired. Start a new conversation.', 'warning')
+                return redirect(url_for('main.assistant_console'))
+        exchanges = [e for e in exchanges if now - e['at'] < options['minutes'] * 60][:options['messages']//2]
+        preview = [SimpleNamespace(context=e['context'], expires_at=datetime.utcfromtimestamp(e['at']) + timedelta(minutes=15))
+                   for e in exchanges]
+        if choice and (not preview or choice not in preview[0].context.get('allowed', {})):
+            abort(400)
+        answer = ask(user, user, question if not choice else '', choice=choice, mentioned=True,
+                     trace=trace, preview=preview)
         if answer:
+            if options['messages'] and answer.context:
+                exchanges.insert(0, {'at': now, 'context': {**answer.context, 'private':answer.private}})
+                exchanges = exchanges[:options['messages']//2]
+                conversation = signer.dumps(exchanges)
             for field, expected in [('include', True), ('exclude', False)]:
                 for phrase in request.form.get(field, '')[:500].splitlines():
                     phrase = phrase.strip()
@@ -5226,6 +5254,7 @@ def assistant_console():
     return private_response(render_template(
         'admin/assistant_console.html', settings=settings, fields=LIMITS, values=limits(settings),
         usage=usage_summary(), trace=trace, answer=answer, checks=checks,
+        conversation=conversation, exchanges=exchanges,
     ))
 
 

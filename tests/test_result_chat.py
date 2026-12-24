@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -75,7 +76,8 @@ def test_legacy_reports_and_scope(app):
         call.return_value.output_text = '{"action":"search","terms":["tz","30mg"],"tags":["GB #3"]}'
         question = 'What were the results for tz 30 in GB #3?'
         menu = ask('scope', 'tg:5', question, mentioned=True)
-        assert call.call_args.kwargs['input'] == question
+        assert json.loads(call.call_args.kwargs['input'])['question'] == question
+        assert 'recent_newest_first' not in call.call_args.kwargs['instructions']
         assert {name for name, _ in menu.choices} == {'Shed GB#3', 'Other GB #3'}
         choice = dict(menu.choices)['Shed GB#3']
         remember('scope', '7', menu)

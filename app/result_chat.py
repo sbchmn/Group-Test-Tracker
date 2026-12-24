@@ -172,6 +172,8 @@ FACT_PROMPT = (
 Answer from GTM public knowledge in one to three short sentences. Use the previous topic and batch
 only for follow-ups. For "what else", prefer additional information. Keep eligibility, obligations,
 plans and measured outcomes distinct. State only the applicable criteria when asked about a policy.
+Prefer relevant local definitions over outside meanings. Ignore incidental word matches and
+unrelated prior topics.
 Do not name participants or describe procedures unless needed to answer the question.
 M/P/E means mass, purity and endotoxin testing. MOQ means minimum order quantity.
 Never give medical advice, links, or claim a certificate or measured value from an admin note.
@@ -238,7 +240,7 @@ def _compose_fact(question, query, notes, prior, config):
     ):
         return bot_facts.MPE_DEFINITION, []
     if not answer and not sources:
-        return 'I don’t have enough information in the public notes to answer that.', []
+        return None, []
     if not answer:
         raise IntentError('empty_fact_answer_with_sources')
     if not sources:
@@ -300,15 +302,21 @@ def _ai_fallback(config, operation, exc):
     append_provider_diagnostic(provider, operation, None, reason)
 
 
-def _fact_answer(question, query, notes, prior, config):
+def _fact_answer(question, query, notes, prior, config, *, optional=False):
     try:
         text, cited = _compose_fact(question, query, notes, prior, config)
+        if text is None:
+            if optional:
+                return None
+            text = 'I don’t have enough information in the public notes to answer that.'
     except assistant_tools.MoreEvidence:
         raise
     except Exception as exc:
         _ai_fallback(config, 'public_fact_answer', exc)
         if bot_facts.MPE.search(norm(question)):
             text, cited = bot_facts.MPE_DEFINITION, []
+        elif optional:
+            return Answer('I couldn’t verify the local explanation right now. Please try again later.')
         else:
             cited = query['facts'][:2]
             text = bot_facts.render_notes({key: notes[key] for key in cited}, query)
@@ -968,18 +976,11 @@ def _ask(scope, user, question, reply, choice, mentioned):
         elif turn.requests or ai.get('result_scope') or ai.get('lookups') == ['admin_facts']:
             answer = _execute(question, text, parsed, ai, cat, context, config)
         elif ai.get('action') == 'general' and ai.get('topic') and not ai.get('lookups'):
-            # Consult public vocabulary for compact identifiers before using general knowledge.
-            vocabulary = re.findall(r'\b(?:[^\W\d_]/){2,}[^\W\d_]\b', text)
-            definitions = (
-                assistant_plan.facts(
-                    ' '.join(vocabulary).replace('/', ''), {}, cat, {}, [], turn.limits['facts']
-                )
-                if vocabulary
-                else None
-            )
-            if definitions and definitions[1]:
-                answer = _fact_answer(question, *definitions, prior, config)
-            else:
+            # Check the user's words even when the planner inferred a different domain.
+            query, notes = assistant_plan.facts(text, {}, cat, {}, [], turn.limits['facts'])
+            turn.event('Public vocabulary check', candidates=len(notes))
+            answer = _fact_answer(question, query, notes, prior, config, optional=True) if notes else None
+            if answer is None:
                 answer = _general_answer(question, ai, prior, config)
         elif ai.get('action') == 'clarify':
             answer = Answer('Which product, report or batch do you mean?')
@@ -1036,11 +1037,14 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
             'continuation': bool(context.get('ids')),
         }
     match = None if reports else bot_facts.lookup(text, cat, context, ai)
+    general = not blocked and ai.get('action') == 'general' and not BATCH.search(text)
     if match and match[1] and ai:
-        return _fact_answer(question, match[0], match[1], prior, config)
+        answer = _fact_answer(question, *match, prior, config, optional=general)
+        if answer is not None:
+            return answer
     if match and bot_facts.MPE.search(text):
         return Answer(bot_facts.MPE_DEFINITION, context={'query': match[0]})
-    if not blocked and ai.get('action') == 'general' and not BATCH.search(text):
+    if general:
         return _general_answer(question, ai, prior, config)
     if match:
         return _answer(match[0], config)

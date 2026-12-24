@@ -265,7 +265,7 @@ def facts(text, plan, cat, context, labels, limit):
     if not tags and (plan.get('continuation') or context.get('restored_topic')):
         tags = prior.get('tags', [])
 
-    terms = bot_facts.tokens(text)
+    terms, variants = bot_facts.search_terms(text)
     semantic = {
         t
         for phrase in plan.get('semantic_terms', [])
@@ -279,7 +279,9 @@ def facts(text, plan, cat, context, labels, limit):
     ranked = []
     seen = set()
     for batch in sorted(batches)[:8] or [None]:
-        rows = bot_facts._candidates({batch} if batch else set(), topics, terms | semantic, [], cat)
+        rows = bot_facts._candidates(
+            {batch} if batch else set(), topics, terms | variants | semantic, [], cat, soft_topic=not batch
+        )
         for row in rows:
             if row.id in seen:
                 continue
@@ -291,8 +293,12 @@ def facts(text, plan, cat, context, labels, limit):
                 continue
             words = bot_facts.tokens(body)
             score = len(terms & words) + len(semantic & words) + 2 * sum(contains(body, t) for t in hints)
+            score += 0.75 * len(variants & words)
             score += 2 * exact + (row.id in previous)
-            if score or batch or topics:
+            if topics and not batch:
+                normalized = bot_facts.MPE.sub('m/p/e', body)
+                score += any(re.search(bot_facts.TOPICS[t], normalized) for t in topics)
+            if score or batch:
                 seen.add(row.id)
                 ranked.append((score, row.id, row.body))
                 ranked.sort(reverse=True)

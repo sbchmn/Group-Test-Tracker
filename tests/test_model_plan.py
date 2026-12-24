@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from app.bot_facts import publish
+from app.bot_facts import publish, search_terms
 from app.models import User
 from app.report_answer import interpret
 from app.result_chat import ask, remember
@@ -380,3 +380,92 @@ def test_withdrawn_choice_cannot_survive_model_call(app):
         answer = ask('s', 'u', 'T30 from GB3', mentioned=True)
         assert call.call_count == 2 and 'changed' in answer.text
         assert not answer.choices and 'Other GB' not in answer.text
+
+
+def test_general_topic_switch_checks_public_vocabulary(app):
+    publish(User.query.one(), 'M/P/E includes mass, purity and endotoxin testing.')
+    definition = 'AirDrops are already tested products ready to ship.'
+    publish(User.query.one(), definition)
+    with patch('app.result_chat._complete') as call:
+        call.side_effect = [
+            '{"action":"fact","topic":"coverage"}',
+            '{"answer":"Mass, purity and endotoxin are tested.","sources":[1]}',
+            '{"action":"general","topic":"distribution"}',
+            '{"answer":"It is a tested product ready to ship.","sources":[2]}',
+        ]
+        first = ask('s', 'tg:1', 'What testing is included?', mentioned=True)
+        assert first.context['query']['cited'] == [1]
+        remember('s', 1, first)
+        trace = {}
+        answer = ask('s', 'tg:1', 'What is an airdrop?', reply=1, trace=trace)
+        assert {'step': 'Public vocabulary check', 'candidates': 1} in trace['steps']
+        assert json.loads(call.call_args.args[0])['notes'] == {'2': [definition]}
+        assert answer.context['query']['cited'] == [2]
+        assert answer.text == 'It is a tested product ready to ship.'
+
+
+@pytest.mark.parametrize(('term', 'stored'), [('relays', 'Relay'), ('library', 'Libraries'), ('batch', 'Batches')])
+def test_native_fact_word_forms(app, term, stored):
+    note = f'{stored} refers to our shared archive.'
+    publish(User.query.one(), note)
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'fact'}),
+            response('openai', text='{"answer":"It means a shared archive.","sources":[1]}'),
+        ]
+        answer = ask('s', 'dc:2', f'What is a {term}?', mentioned=True)
+        assert note in str(call.call_args.kwargs['input'])
+        assert answer.context['query']['cited'] == [1]
+
+
+@pytest.mark.parametrize('plan', ['{"action":"general","topic":"lab calibration"}', '{"action":"general"}'])
+def test_incidental_overlap_allows_general_explanation(app, plan):
+    publish(User.query.one(), 'A courier collects samples from the lab.')
+    with patch('app.result_chat._complete') as call:
+        call.side_effect = [
+            plan,
+            '{"answer":"","sources":[],"support":{}}',
+            '{"answer":"Calibration compares a measurement against a reference."}',
+        ]
+        answer = ask('s', 'dc:1', 'What is lab calibration?', mentioned=True)
+        assert 'notes' in json.loads(call.call_args_list[1].args[0])
+        assert 'notes' not in json.loads(call.call_args.args[0])
+        assert answer.context['query']['action'] == 'general'
+        assert 'reference' in answer.text
+
+
+def test_invalid_optional_response_never_quotes_unverified_match(app):
+    note = 'The lab uses a courier.'
+    publish(User.query.one(), note)
+    with patch('app.result_chat._complete') as call:
+        call.side_effect = [
+            '{"action":"general","topic":"lab calibration"}',
+            '{"answer":"Unverified","sources":[999]}',
+        ]
+        answer = ask('s', 'tg:1', 'What is lab calibration?', mentioned=True)
+        assert 'couldn’t verify' in answer.text
+        assert note not in answer.text and 'Unverified' not in answer.text
+        assert call.call_count == 2
+
+
+def test_no_inflections_for_product_codes():
+    terms, variants = search_terms('r30 t30 5amino 30mg')
+    assert terms == {'r30', 't30', '5amino', '30mg'}
+    assert not variants
+
+
+@pytest.mark.parametrize('native', [True, False])
+def test_topic_hint_does_not_hide_differently_worded_evidence(app, native):
+    note = 'Coverage includes mass and purity testing.'
+    publish(User.query.one(), note)
+    plan = {'action': 'fact', 'topic': 'coverage'}
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', plan) if native else response('openai', text=json.dumps(plan)),
+            response('openai', text='{"answer":"Mass and purity are tested.","sources":[1]}'),
+        ]
+        answer = ask('s', 'tg:2', 'What testing is included?', mentioned=True)
+        assert note in str(call.call_args.kwargs['input'])
+        assert answer.context['query']['cited'] == [1]

@@ -126,6 +126,29 @@ def tokens(text):
     return {word for word in re.findall(r'[a-z0-9]+', text) if len(word) > 2 and word not in STOP}
 
 
+def search_terms(text):
+    """Match existing literal index keys without changing stored notes or product codes."""
+    terms = tokens(text)
+    terms.update(key.replace('/', '') for key in re.findall(r'\b(?:[a-z]/){2,}[a-z]\b', text))
+    variants = set()
+    for word in terms:
+        if not word.isalpha():
+            continue
+        if word.endswith('ies') and len(word) > 4:
+            variants.add(word[:-3] + 'y')
+        if word.endswith(('ches', 'shes', 'xes', 'zes', 'sses')):
+            variants.add(word[:-2])
+        if word.endswith('s') and not word.endswith(('ss', 'us', 'is')):
+            variants.add(word[:-1])
+        elif word.endswith('y') and word[-2] not in 'aeiou':
+            variants.add(word[:-1] + 'ies')
+        elif word.endswith(('ch', 'sh', 'x', 'z', 's')):
+            variants.add(word + 'es')
+        else:
+            variants.add(word + 's')
+    return terms, variants - terms - STOP
+
+
 def _index_terms(text):
     keys = {'word:' + token[:70] for token in tokens(text)}
     text = MPE.sub('m/p/e', text)
@@ -136,12 +159,14 @@ def _index_terms(text):
     return keys
 
 
-def _candidates(batch, topics, terms, requested, cat):
+def _candidates(batch, topics, terms, requested, cat, *, soft_topic=False):
     # Each constraint is checked again against the original text below.
     if batch:
         keys = {'gb:' + min(batch)[:70]}
     elif topics:
         keys = {'topic:' + t for t in topics}
+        if soft_topic:
+            keys.update('word:' + token[:70] for token in terms)
         if 'coverage' in topics:
             # Also find notes indexed before compact MPE was normalized.
             keys.add('word:mpe')
@@ -232,7 +257,7 @@ def lookup(text, cat, context, ai):
         for tag in context.get('query', {}).get('tags', []):
             batch.update(BATCH.findall(tag))
             inherited_group = tag.partition('gb ')[0].strip()
-    terms = tokens(text)
+    terms, variants = search_terms(text)
     hints = {norm(t) for t in ai.get('terms', []) if len(norm(t)) >= 3 and norm(t) in text}
 
     def group_name(value):
@@ -284,7 +309,10 @@ def lookup(text, cat, context, ai):
             if re.fullmatch(r'[a-zA-Z ]{3,50}', phrase) and not cat.parse(norm(phrase))['hits']:
                 semantic.update(tokens(norm(phrase)))
     semantic -= terms
-    candidates = _candidates(batch, topics, terms | semantic, requested, cat)
+    soft_topic = ai.get('action') == 'fact' and not batch and not requested
+    candidates = _candidates(
+        batch, topics, terms | variants | semantic, requested, cat, soft_topic=soft_topic
+    )
     if previous and not batch and not requested and not topics and not (terms - {'else', 'more'}):
         candidates = db.session.query(PublicBotFact.id, PublicBotFact.body).filter(
             PublicBotFact.id.in_(previous)
@@ -299,6 +327,7 @@ def lookup(text, cat, context, ai):
         if (
             topics
             and not matched
+            and not soft_topic
             and not (
                 batch
                 and topics & {'coverage', 'moq'}
@@ -316,13 +345,14 @@ def lookup(text, cat, context, ai):
             for a in requested
         ):
             continue
-        related = semantic & tokens(body)
-        overlap = terms & tokens(body)
+        words = tokens(body)
+        related = semantic & words
+        overlap = (terms | variants) & words
         if group and group_name(body) == group:
             overlap.add('matched group')
         if not (
             (batch and (action == 'fact' or policy))
-            or topics
+            or (topics and (matched or not soft_topic))
             or row.id in previous
             or (action == 'fact' and requested)
         ) and (not (overlap or related) or (action != 'fact' and len(overlap) < min(2, len(terms)))):
@@ -332,6 +362,7 @@ def lookup(text, cat, context, ai):
         ):
             continue
         score = 4 * len(matched) + min(2, len(related)) * 0.75 + len(overlap) + int(row.id in previous)
+        score -= 0.25 * len(variants & words)
         if guarantee_only and GUARANTEE.search(body):
             score += 4
         # Model-proposed search terms can boost matches, never broaden the candidate set.

@@ -61,6 +61,13 @@ provider outages retain the local parser for compatibility.
 
 An ordinary question never creates a fact. The first AI call selects read-only GTM lookups from a fixed list. It can combine `public_results` for measurements, `public_certificates` for availability and `admin_facts` for local knowledge. GTM validates the plan, applies visibility rules and resolves ambiguous products and batches before the answer step. The model cannot execute SQL or access private tests or files. Unknown lookup names trigger the local fallback.
 
+For a general explanation, GTM also checks the question against the public fact index.
+The search includes common English singular and plural forms and gives exact words
+more weight. Existing notes need no reindexing. In the conversation tester, check
+**Public vocabulary check** for the candidate count and **Retrieved public notes**
+for the evidence supplied to the model. If the model explicitly finds no support
+in those candidates, a separate general explanation can use the remaining call budget.
+
 Each native tool request has its own parameters and results. A second call can
 write an answer after lookup. For interpreted reports the model can select a
 measurement or label calculation by reference. GTM displays measured values

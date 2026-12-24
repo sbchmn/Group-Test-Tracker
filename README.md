@@ -566,7 +566,9 @@ In Admin → Settings → Built-in Bot Commands, enable public result conversati
 and configure the public results chat and topic restrictions. Conversations start
 disabled. Configure the public service URL and the active Result Analysis provider
 and key. A blank conversation model uses that provider's configured model. The
-provider parses the question. The app retrieves and quotes published values locally.
+provider interprets questions and can explain general lab concepts. Group questions can
+use a second call with up to six relevant public admin notes. The app retrieves and quotes
+published values locally.
 Public replies can include findings even when opening a page requires login.
 Private mode uses Telegram ephemeral group responses and Discord direct messages.
 
@@ -583,7 +585,7 @@ Private mode uses Telegram ephemeral group responses and Discord direct messages
   five questions per user per minute and 500 total per UTC day.
 
 Use **Result Analysis Settings → Public bot facts** to publish, edit or delete shared
-notes. Linked admins can also use `/learn`. After upgrading, run
+notes. Group admins and linked GTM admins can each use `/learn` in groups enabled for public results. Restrict the public results allowlist to trusted groups. After upgrading, run
 `flask --app app peptide-catalog --backfill`. See the [assistant operator guide](docs/peptide-assistant.md)
 for catalog updates, testing, fact visibility and rollback.
 

@@ -1,5 +1,6 @@
 """Only explicit admin commands write knowledge. Answer from current notes, expanding common abbreviations locally."""
 
+import json
 import re
 from hashlib import sha256
 
@@ -11,19 +12,33 @@ from .peptides import BATCH, norm
 
 HELP = (
     'Use /learn followed by a fact safe to publish in every enabled chat on both platforms. '
+    'On Telegram, reply /learn to a message or forwarded copy. '
     'Use /learn list or /learn forget ID to review or withdraw a fact.'
 )
 DENIED = 'Only a linked, active application administrator can manage public bot facts.'
 
 
-def manage(platform, sender, instruction):
+def manage(platform, sender, instruction, *, source=False, check_group_admin=None):
     identity = {'tg': User.telegram_user_id, 'dc': User.discord_user_id}[platform]
     admin = User.query.filter(
         identity == str(sender), User.is_active.is_(True), User.is_admin.is_(True)
     ).first()
-    if not admin or not sender:
-        return DENIED
     body = ' '.join((instruction or '').split())
+    if not sender:
+        return DENIED
+    if not admin:
+        if check_group_admin is None:
+            return DENIED
+        if not check_group_admin():
+            return 'Only a group admin or a linked, active GTM admin can teach public facts.'
+        if not source and (not body or re.match(r'^(?:list|forget|help)\b', body, re.IGNORECASE)):
+            return (
+                'Use /learn with public text or select a message to teach both bots. '
+                'Listing and withdrawing facts requires a linked GTM admin.'
+            )
+    # Selected messages are literal data, never management instructions.
+    if source or not admin:
+        return _publish_authorized(admin, body)
     active = PublicBotFact.query
     if not body or body.casefold() == 'help':
         return HELP
@@ -52,19 +67,24 @@ def remove(row):
 
 
 def publish(admin, body, row=None):
-    body = ' '.join(body.split())
     if not admin.is_active or not admin.is_admin:
         return DENIED
+    return _publish_authorized(admin, body, row)
+
+
+def _publish_authorized(admin, body, row=None):
+    body = ' '.join(body.split())
+    author_id = admin.id if admin else None
     if not body or len(body) > 600 or re.search(r'https?://|www\.|@|<[#&!]|^/', body, re.I):
         return 'Please supply a public fact of up to 600 characters without links, commands or mentions.'
     digest = sha256(body.casefold().encode()).hexdigest()
     existing = PublicBotFact.query.filter_by(fingerprint=digest).first()
     if existing and (row is None or existing.id != row.id):
         return f'Fact #{existing.id} is already public.'
-    fact = row or PublicBotFact(created_by=admin.id)
+    fact = row or PublicBotFact(created_by=author_id)
     fact.body = body
     fact.fingerprint = digest
-    fact.updated_by = admin.id
+    fact.updated_by = author_id
     db.session.add(fact)
     try:
         db.session.flush()
@@ -77,7 +97,8 @@ def publish(admin, body, row=None):
     except IntegrityError:
         db.session.rollback()
         return 'That fact was already submitted.'
-    return f'Published fact #{fact.id} for both bots. To withdraw it, use /learn forget {fact.id}.'
+    confirmation = f'Published fact #{fact.id} for both bots.'
+    return confirmation + (f' To withdraw it, use /learn forget {fact.id}.' if admin else '')
 
 
 TOPICS = {
@@ -113,7 +134,7 @@ def _candidates(batch, topics, terms, requested, cat):
     if batch:
         keys = {'gb:' + min(batch)[:70]}
     elif topics:
-        keys = {'topic:' + min(topics)}
+        keys = {'topic:' + t for t in topics}
     elif requested:
         names = set(requested[0]['names'])
         keys = {
@@ -136,21 +157,28 @@ def _candidates(batch, topics, terms, requested, cat):
 
 
 def lookup(text, cat, context, ai):
-    """Return references only. Never send taught text to the parser or let it select IDs."""
+    """Return compact state and transient, locally matched public evidence separately."""
     action = ai.get('action')
     topics = {key for key, pattern in TOPICS.items() if re.search(pattern, text)}
-    if LAB.search(text) and not topics:
+    policy = re.search(r'\b(?:guarantees?|guaranteed|thresholds?|policy|policies|promised)\b', text)
+    # A guarantee or testing policy is never evidence of a measured result.
+    if re.search(r'\b(?:measured|readings?|findings|results?|certificates?|coas?|links?)\b', text):
         return None
-    if not topics and action == 'fact' and ai.get('topic') in TOPICS:
+    if action in {'availability', 'certificates', 'links', 'search', 'compare', 'list', 'latest', 'previous'}:
+        return None
+    if LAB.search(text) and not topics and not policy:
+        return None
+    if not topics and not policy and action == 'fact' and ai.get('topic') in TOPICS:
         topics.add(ai['topic'])
     prior = context.get('query', {})
-    if prior.get('facts') and not topics:
-        if re.search(r'\b(?:which ones|which items|did they)\b', text):
+    if prior.get('facts') and not topics and not policy:
+        if re.search(r'\b(?:which ones|which items)\b', text):
             topics.add('moq')
         elif BATCH.search(text) and 'what about' in text:
             topics.update(prior.get('topics', []))
     if (
         not topics
+        and not policy
         and action != 'fact'
         and not re.search(r'\b(?:who|when|why|where|what|tell|remember|know)\b', text)
     ):
@@ -159,9 +187,20 @@ def lookup(text, cat, context, ai):
         return None
     batch = set(BATCH.findall(text))
     inherited_group = ''
+    continuing = bool(
+        prior.get('facts')
+        and (
+            ai.get('continuation')
+            or re.search(
+                r'\b(?:what else|what about|which ones|which items|they|those|that|it|there|them|same)\b', text
+            )
+        )
+    )
+    if continuing and batch and prior.get('tags'):
+        inherited_group = prior['tags'][0].partition('gb ')[0].strip()
     if not batch and (
         re.search(r'\b(?:those|that|it|there|they|them|which items|which ones|qualified|same)\b', text)
-        or (prior.get('facts') and ai.get('continuation'))
+        or continuing
     ):
         for tag in context.get('query', {}).get('tags', []):
             batch.update(BATCH.findall(tag))
@@ -200,17 +239,36 @@ def lookup(text, cat, context, ai):
     if (
         requested
         and not topics
+        and not policy
         and (action != 'fact' or not re.search(r'\b(?:about|know|who|where|when|why|history|what is)\b', text))
     ):
         return None
-    best, ranked = -1, []
-    for row in _candidates(batch, topics, terms, requested, cat):
+    previous = set(prior.get('facts', [])) if continuing else set()
+    cited = set(prior.get('cited', [])) if continuing else set()
+    ranked = []
+    # A topic is a ranking signal within a batch. Coverage and qualifying
+    # products, for example, can be published in separate notes.
+    candidates = _candidates(batch, topics, terms, requested, cat)
+    if previous and not batch and not requested and not topics:
+        candidates = db.session.query(PublicBotFact.id, PublicBotFact.body).filter(
+            PublicBotFact.id.in_(previous)
+        )
+    for row in candidates:
         body = norm(row.body)
         if group and group_name(body) and group != group_name(body):
             continue
         if batch and not batch.issubset(BATCH.findall(body)):
             continue
-        if topics and not all(re.search(TOPICS[t], body) for t in topics):
+        matched = {t for t in topics if re.search(TOPICS[t], body)}
+        if (
+            topics
+            and not matched
+            and not (
+                batch
+                and topics & {'coverage', 'moq'}
+                and re.search(TOPICS['moq'] + '|' + TOPICS['coverage'], body)
+            )
+        ):
             continue
         product_hits = cat.parse(body)['hits']
         if any(
@@ -225,34 +283,52 @@ def lookup(text, cat, context, ai):
         overlap = terms & tokens(body)
         if group and group_name(body) == group:
             overlap.add('matched group')
-        if not topics and len(overlap) < min(2, max(1, len(terms))) and not (action == 'fact' and requested):
+        if not (
+            (batch and (action == 'fact' or policy))
+            or topics
+            or row.id in previous
+            or (action == 'fact' and requested)
+        ) and (not overlap or (action != 'fact' and len(overlap) < min(2, len(terms)))):
             continue
         if 'origin' in topics and not (
             overlap - {'history', 'origins', 'start', 'started', 'founded'} or requested or batch
         ):
             continue
-        score = len(overlap)
-        if score > best:
-            best, ranked = score, []
-        if score == best and len(ranked) < 2:
-            ranked.append(row.id)
+        score = 4 * len(matched) + len(overlap) + int(row.id in previous)
+        if 'what else' in text and row.id in cited:
+            score -= 10
+        ranked.append((score, row.id, row.body))
+        ranked.sort(reverse=True)
+        del ranked[6:]
     if not ranked:
-        return {'action': 'fact', 'facts': []} if topics or action == 'fact' else None
+        return ({'action': 'fact', 'facts': []}, {}) if topics or policy or action == 'fact' else None
+    notes = {key: body for _, key, body in ranked}
     return {
         'action': 'fact',
-        'facts': ranked,
+        'facts': list(notes),
         'tags': [(group + ' gb ' + n).strip() for n in sorted(batch)],
         'topics': sorted(topics),
-    }
+    }, notes
+
+
+def notes_for(ids):
+    if not ids:
+        return {}
+    rows = dict(db.session.query(PublicBotFact.id, PublicBotFact.body).filter(PublicBotFact.id.in_(ids)).all())
+    return {key: rows[key] for key in ids if key in rows}
+
+
+def digest(notes):
+    return sha256(json.dumps(notes, sort_keys=True).encode()).hexdigest()
 
 
 def render(ids, topics):
-    if not ids:
-        return 'I don’t have a published admin note about that.'
-    rows = PublicBotFact.query.filter(PublicBotFact.id.in_(ids)).order_by(PublicBotFact.id.desc())
+    return render_notes(notes_for(ids[:2]), topics)
+
+
+def render_notes(rows, topics):
     answers = []
-    for row in rows:
-        body = row.body
+    for key, body in rows.items():
         if topics == ['moq']:
             # Keep the complete statement when no sentence independently lists qualifying items.
             statements = re.split(r'(?<=[.!?])\s+', body)
@@ -267,5 +343,5 @@ def render(ids, topics):
         body = re.sub(r'\bM/P/E\b(?: testing)?', 'mass, purity and endotoxin testing', body, flags=re.I)
         body = re.sub(r'\bMOQ\b', 'the minimum order quantity', body, flags=re.I)
         body = re.sub(r'\bthe the minimum', 'the minimum', body, flags=re.I)
-        answers.append(f'{body}\n— Admin note #{row.id}')
+        answers.append(f'{body}\n— Admin note #{key}')
     return '\n\n'.join(answers) or 'I don’t have a published admin note about that.'

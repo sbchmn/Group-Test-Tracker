@@ -10,7 +10,7 @@ flask --app app peptide-catalog --details
 flask --app app peptide-catalog --backfill
 ```
 
-Restart the web app, Telegram worker and Discord gateway. Request Discord command synchronization in the existing bot configuration so that `/learn` appears. Review any existing custom command called `learn` before upgrading. The new built-in takes precedence. See the [bot setup instructions](../README.md#tag-pages-and-public-result-conversations) for provider keys, chat and thread scopes, private delivery and usage limits.
+Restart the web app, Telegram worker and Discord gateway. Request Discord command synchronization in the existing bot configuration so that `/learn` and the **Learn fact** message action appear. Review any existing custom command called `learn` before upgrading. The new built-in takes precedence. See the [bot setup instructions](../README.md#tag-pages-and-public-result-conversations) for provider keys, chat and thread scopes, private delivery and usage limits.
 
 Start with a staging chat. Mention the bot with “Any Tirz COAs?”, then “Just the 30s from Shed GB 3”, “What about R30?” and “How did it turn out?”. Verify the product, batch, reported values and result and tag links against the website. A new, independent question starts a new search. Replies select the original exchange. Follow-up mentions use the most recent turn for that user in that chat and thread for up to 15 minutes. Check with a second user and another thread. Try a withdrawn report and a hidden tag before testing callbacks. Verify Telegram private messages and Discord DMs with real accounts, then check normal sign-in, verification, watermark and download behavior.
 
@@ -18,7 +18,13 @@ Start with a staging chat. Mention the bot with “Any Tirz COAs?”, then “Ju
 
 Open **Admin → Settings → Result Analysis → Public bot facts**. Enter one public statement, including a group or batch name when applicable. Select **Publish fact**. Expand **Edit or delete** to save a correction or confirm deletion. This form saves independently of provider settings. Save pending provider edits first. Only active application admins may manage facts. Changes apply to both bots immediately. No example facts ship in the database.
 
-A linked application admin can also send the following commands in a Telegram private conversation. In Discord use the slash command's `fact` option. Discord replies to the command are ephemeral.
+In groups enabled for public results, **either a group admin or a linked, active GTM admin** can teach both bots. Telegram verifies the sender as a creator or administrator. Discord checks the Administrator permission. A GTM admin can teach without either platform role. Direct messages, listing and withdrawing facts require a linked, active GTM admin.
+
+**Review the public results allowlist before enabling group access.** If any group can use public results, an admin of any such group can publish facts across both bots. Limit access to trusted groups and servers.
+
+- On Telegram, type `/learn@BotName` followed by the fact, or reply with just `/learn@BotName` to a message. To teach a forward, forward it into the chat first and reply to that copy. The bot uses the text or caption. Text typed after the command takes precedence. Forwarding alone never teaches the bot. Anonymous admin commands are ignored.
+- In Discord, use the slash command’s `fact` option or open **Apps → Learn fact** on a message or forwarded copy.
+- The bot edits one group reply with the outcome and sends no private confirmation. Cleanup is scheduled after 30 seconds for the status and the Telegram command. Give the Telegram bot permission to delete messages and keep the worker running. Discord interactions have no separate command message. The source message stays in place.
 
 ```text
 /learn Shed GB#3 had M/P/E for the items that reached MOQ. Reta, Tirz, and GHK-Cu reached MOQ.
@@ -30,9 +36,15 @@ A linked application admin can also send the following commands in a Telegram pr
 
 Facts are public across every enabled chat, including when the admin used a DM. Never publish private results, access codes, personal information or internal instructions. Use up to 600 characters per fact. Use plain text without links or mentions. Deleting a fact removes it from SQL and future answers. It cannot retract already delivered messages or erase backups.
 
-“What testing was performed on Shed GB#3?” can surface mass, purity and endotoxin testing with the minimum order condition. “Which items qualified?” can narrow the reply to the qualifying items. “How did The Shed start?” retrieves the background note. Answers credit the admin note by ID. The configured model can identify the topic. Local code checks the batch, product and wording and quotes the relevant note or sentence. It expands M/P/E and MOQ. For unusual phrasing, use the same terms people use when asking. Keep one subject per fact and resolve conflicting statements in the editor.
+“What testing was performed on Shed GB#3?” can surface mass, purity and endotoxin testing with the minimum order condition. “Which items qualified?” can narrow the reply to the qualifying items. “How did The Shed start?” retrieves the background note. Answers cite the public notes they use. Keep one subject per fact and resolve conflicting statements in the editor.
 
-Ordinary questions never create public facts. Admin notes do not authorize result access, establish certificate availability, supply measured values or teach product aliases. The parser sees the question and limited search context. The app does not send the fact library, certificate files or result records to the provider for this feature.
+## How the assistant answers
+
+- For general questions such as “What does endotoxin testing measure?” the conversation model can give a brief explanation from its training. This is general education and may be inaccurate or out of date.
+- For group questions, the app ranks relevant public notes locally and sends up to six to the configured provider with the question and limited follow-up context. The model combines relevant details and returns source IDs. The app checks citations and numeric claims against the selected notes and checks again for edits or withdrawals. These checks cannot verify every statement. If generation fails, the bot can quote up to two matching notes and logs the failure under `public_fact_answer`.
+- For published results, local code selects records, displays measurements and builds links. A mixed question can receive a separate general explanation beneath the published findings. Neither general knowledge nor public notes establish certificate availability or measured values.
+
+An ordinary question never creates a fact. The initial AI call interprets the question and can include general background. A matched fact question can use one additional call within the same question quota. The provider receives no certificate files or result records from this workflow. Review the provider’s data policies before publishing notes. The 15-minute follow-up state stores compact topic, filter and ID references rather than a conversation transcript.
 
 ## Maintain product identities
 

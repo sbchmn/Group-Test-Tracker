@@ -28,6 +28,11 @@ def current(workflow):
         return False
     if not workflow['lookup']:
         return True
+    if 'fact_digest' in workflow['lookup']:
+        from .bot_facts import digest, notes_for
+
+        query = workflow['lookup']['query']
+        return digest(notes_for(query['facts'])) == workflow['lookup']['fact_digest']
     fresh = _answer(config=config, **workflow['lookup'])
     return (fresh.text == workflow['text'] and fresh.context == workflow['context']
             and [list(link) for link in fresh.links] == workflow['links'])

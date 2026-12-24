@@ -93,8 +93,10 @@ def _command_sync_inputs():
 
 def _command_scope_owned(commands_found, current_names, owned_ids):
     return all(
-        command.type == discord.AppCommandType.chat_input
-        and (command.name in current_names or str(command.id) in owned_ids)
+        (command.type == discord.AppCommandType.chat_input
+         and (command.name in current_names or str(command.id) in owned_ids))
+        or (command.type == discord.AppCommandType.message and command.name == 'Learn fact'
+            and (command.name in current_names or str(command.id) in owned_ids))
         for command in commands_found
     )
 
@@ -852,20 +854,42 @@ class DiscordBot(commands.Bot):
         )
 
     def _register_static_commands(self):
-        @self.tree.command(name="learn", description="Linked app admins only. Publish a public fact, list facts or forget an ID.")
-        @app_commands.describe(fact="Public text for both bots, list, or forget ID")
-        async def learn_command(interaction: discord.Interaction, fact: str | None = None):
+        async def teach(interaction, fact, *, source=False):
             from .bot_facts import manage
             from .saas import entitlement_enabled
 
-            if not await _defer(interaction, ephemeral=True):
+            guild_id = getattr(interaction, 'guild_id', None)
+            if not await _defer(interaction, ephemeral=guild_id is None, thinking=True):
                 return
+            response = None
             if not await _run_db(entitlement_enabled, 'result_analysis'):
-                await _edit_response(interaction, content='Bot facts are unavailable.')
-                return
-            response = await _run_db(manage, 'dc', interaction.user.id, fact)
-            await _edit_response(interaction, content=discord.utils.escape_markdown(response)[:2000],
-                                 allowed_mentions=discord.AllowedMentions.none())
+                response = 'Bot facts are unavailable.'
+            elif guild_id is not None:
+                allowed, reason = await _run_db(
+                    _discord_public_results_access, interaction.user.id, interaction.channel_id, guild_id)
+                if not allowed:
+                    response = reason
+            if response is None:
+                response = await _run_db(
+                    manage, 'dc', interaction.user.id, fact, source=source,
+                    check_group_admin=(lambda: interaction.permissions.administrator) if guild_id else None,
+                )
+            edited = await _edit_response(interaction, content=discord.utils.escape_markdown(response)[:2000],
+                                          allowed_mentions=discord.AllowedMentions.none())
+            if edited and guild_id is not None:
+                status = await interaction.original_response()
+                await status.delete(delay=30)
+
+        @self.tree.command(name="learn", description="Server or GTM admins can publish public facts for both bots.")
+        @app_commands.describe(fact="Public text for both bots, list, or forget ID")
+        async def learn_command(interaction: discord.Interaction, fact: str | None = None):
+            await teach(interaction, fact)
+
+        @self.tree.context_menu(name="Learn fact")
+        async def learn_message(interaction: discord.Interaction, message: discord.Message):
+            snapshots = message.message_snapshots
+            content = snapshots[0].content if snapshots else message.content
+            await teach(interaction, content, source=True)
 
         @self.tree.command(name="help", description="Show available commands")
         async def help_command(interaction: discord.Interaction):

@@ -3,7 +3,7 @@
 import json
 
 from . import report_answer
-from .result_intent import ACTIONS, EVIDENCE_PROMPT, PROMPT, IntentError, validate
+from .result_intent import ACTIONS, EVIDENCE_PROMPT, PROMPT, RESULT_SCOPES, IntentError, validate
 
 POLICY = """You are GTM's public results assistant. Answer naturally and directly in the user's language.
 Use GTM tools for all local claims. Only published measurements establish findings. Public notes
@@ -29,6 +29,11 @@ FIELDS = {
             'required': ['name', 'span'],
             'additionalProperties': False,
         },
+    },
+    'result_scope': {
+        'type': 'string',
+        'enum': list(RESULT_SCOPES),
+        'description': 'Choose displayed reports, one product, a complete batch, or other reports in the referenced batch.',
     },
     'history_index': {'type': 'integer', 'minimum': 1, 'maximum': 4},
     'action': {'type': 'string', 'enum': sorted(ACTIONS)},

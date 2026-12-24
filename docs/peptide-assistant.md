@@ -50,6 +50,13 @@ rechecks the displayed records against current publication and visibility rules.
 an older report moves through publication dates. A reference to an earlier conversation topic
 restores that subject without also stepping back through its reports.
 
+The planner chooses a result scope separately from the conversation topic. It can
+request the displayed reports, a product, the whole batch or other reports in that
+batch. GTM resolves references against currently visible tags. “Other” excludes
+the report IDs in the reply being referenced, including on subsequent pages.
+If the referenced group is unclear, the assistant asks for the batch. The
+assistant also handles simple batch inventories when the provider omits the scope.
+
 An ordinary question never creates a fact. The first AI call selects read-only GTM lookups from a fixed list. It can combine `public_results` for measurements, `public_certificates` for availability and `admin_facts` for local knowledge. GTM validates the plan, applies visibility rules and resolves ambiguous products and batches before the answer step. The model cannot execute SQL or access private tests or files. Unknown lookup names trigger the local fallback.
 
 A second call can write an answer after lookup. The model receives complete matching notes split into sentences. GTM validates the internal note IDs and sentence references, which helps keep qualifications tied to the statements they modify. Simple report listings and clarification menus use local formatting. Selecting a menu option that requests interpretation consumes a question allowance. Only selected public details are sent for interpretation. Certificate files, storage keys, private test records and access links are excluded. Review the provider’s data policies before publishing notes. The 15-minute follow-up state stores compact topic, filter and ID references rather than a conversation transcript.

@@ -805,3 +805,49 @@ def test_batch_inventory_after_product_needs_addressing_and_resets_filters(marke
         assert len(set(page['ids'] + more.context['ids'])) == 7
         assert send('What about GB#4?', 10)
         assert 'retatrutide' in post.call_args.args[1]
+
+
+@pytest.mark.parametrize(
+    'prompt,other',
+    [
+        ('What results are available for GB#3?', False),
+        ('What about all the results available for GB#3?', False),
+        ('Were any other results available for that GB?', True),
+    ],
+)
+def test_batch_followup_without_planner_scope(market, prompt, other):
+    first = question('Tell me about the reta from GB#3', '{"action":"search"}')
+    remember('s', 1, first)
+    answer = question(prompt, '{"action":"search","continuation":true}', reply=1)
+    assert 'name' not in answer.context['query']
+    choice = next(iter(answer.context['allowed']))
+    remember('s', 2, answer)
+    more = ask('s', 'tg:1', reply=2, choice=choice)
+    shown = set(answer.context['ids'] + more.context['ids'])
+    assert len(shown) == (6 if other else 7)
+    assert (first.context['ids'][0] in shown) != other
+
+
+def test_model_scope_with_implicit_batch(app):
+    from tests.test_assistant import response
+    from app.result_intent import validate, IntentError
+
+    with pytest.raises(IntentError, match='invalid_result_scope'):
+        validate('{"action":"search","result_scope":"everything"}')
+    first = question('Latest T30 from Shed GB3?')
+    remember('s', 1, first)
+    for scope, expected in [
+        ('batch', {1, 2, 5}),
+        ('other_in_batch', {1, 5}),
+        ('displayed', {2}),
+        ('product', {1, 2}),
+    ]:
+        with patch('app.result_chat.build_provider') as build:
+            call = build.return_value.client.with_options.return_value.responses.create
+            call.return_value = response(
+                'openai', 'public_results', {'action': 'search', 'continuation': True, 'result_scope': scope}
+            )
+            answer = ask('s', 'tg:1', 'Can you walk me through it?', reply=1)
+            assert set(answer.context.get('ids', [])) == expected, (scope, answer)
+            assert 'Other value' not in answer.text and 'secret' not in answer.text
+            assert 'result_scope' in call.call_args.kwargs['tools'][0]['parameters']['properties']

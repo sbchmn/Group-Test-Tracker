@@ -327,6 +327,8 @@ def _lookup(q, cat):
     names = [q['name']] if q.get('name') and not q.get('contains') else []
     ids = [q['selection']] if q.get('selection') else q.get('displayed')
     rows = candidates(cat, names, ids)
+    if q.get('omit_ids'):
+        rows = rows.filter(~PublicResult.id.in_(q['omit_ids']))
     phrase = q.get('discovery')
     if phrase:
         # A bound literal narrows the public query. Recheck whole tokens in
@@ -496,6 +498,8 @@ def _search(q, config, cat):
         proposal = q.pop('proposal', None)
         if proposal and _lookup({**q, 'discovery': proposal}, cat):
             return _choices(q, 'discovery', {0: proposal})
+        if q.get('omit_ids'):
+            return Answer('I found no other published results for that batch.')
         if q.get('tag_id') or q.get('selection') or q.get('displayed'):
             return Answer('That selection is no longer available. Please ask again.')
         return _missing(q, cat)
@@ -521,7 +525,7 @@ def _search(q, config, cat):
     forms = sorted({p['form'] for _, p in matches if p['form']})
     if len(forms) > 1 and q.get('name') and not q.get('form') and action != 'compare':
         return _choices(q, 'form', dict(enumerate(forms)), 'Which formulation?')
-    if action == 'search' and not q.get('strength') and not q.get('displayed'):
+    if action == 'search' and not q.get('strength') and not q.get('displayed') and not q.get('inventory'):
         strengths = sorted({p['strength'] for _, p in matches if p['strength']})
         if len(strengths) > 1:
             return _choices(q, 'strength', dict(enumerate(strengths)), 'Which strength?')
@@ -613,6 +617,11 @@ def _search(q, config, cat):
     elif q.get('name'):
         source = 'the report shows' if len(shown) == 1 else 'the reports show'
         lines.insert(0, f"Here's what {source} for {subject}.")
+    elif q.get('inventory'):
+        qualifier = 'other ' if q.get('omit_ids') else ''
+        lines.insert(
+            0, f'Showing {qualifier}published results {offset + 1}–{offset + len(shown)} of {len(matches)}.'
+        )
     saved = {**q, 'anchor': shown[-1][0].id}
     if offset + limit >= len(matches):
         saved.pop('displayed', None)

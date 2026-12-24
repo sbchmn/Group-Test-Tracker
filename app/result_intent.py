@@ -9,10 +9,11 @@ from datetime import datetime, timedelta
 
 from . import db
 from .assistant_runtime import active
-from .models import ResultChatState
+from .models import PublicResult, ResultChatState, Tag
 from .peptides import AMOUNT, BATCH, DATE, NUMBER, amount, compact, contains, norm
-from .product_index import candidates, tags
+from .product_index import VISIBLE, candidates, eligible, tags
 
+RESULT_SCOPES = ('displayed', 'product', 'batch', 'other_in_batch')
 LOOKUPS = frozenset({'public_results', 'public_certificates', 'admin_facts'})
 
 PROMPT = """Plan the read-only GTM lookups needed for this question. Use native tools for local evidence, one call per source. Combine sources when needed.
@@ -23,6 +24,12 @@ Use semantic_terms on admin_facts to include synonyms for the question's key con
   Use this for result availability as well as readings. Use public_certificates alone only for
   document availability. A request for findings about a displayed report is a search with
   continuation=true. Use previous only to move to an older report, never to refer to this one.
+  Set result_scope for result lookups. Decide the requested set separately from continuation.
+  displayed = explain the reports just shown. product = search or refine one product.
+  batch = all public reports in the requested or referenced batch, dropping the old product.
+  other_in_batch = the same batch except the reports just shown. Use this for alternatives.
+  Conversation wording alone does not imply retaining a product. Resolve references using
+  the supplied context. Never supply result IDs, omitted IDs or inferred batch numbers.
 - public_certificates: certificate availability for matching published reports, no file contents.
 - admin_facts: relevant published background, local terminology, events, policies and expectations.
 For interpreting whether a result meets a stated requirement request BOTH public_results and admin_facts.
@@ -152,6 +159,10 @@ def validate(raw):
     if not isinstance(action, str) or action.strip().casefold() not in ACTIONS:
         raise IntentError('invalid_action')
     out = {'action': action.strip().casefold()}
+    if 'result_scope' in data:
+        if data['result_scope'] not in RESULT_SCOPES:
+            raise IntentError('invalid_result_scope')
+        out['result_scope'] = data['result_scope']
     if 'lookups' in data:
         lookups = data['lookups']
         if (
@@ -319,6 +330,59 @@ def suggest(text, ai, cat):
     return sorted(names)
 
 
+BATCH_REFERENCE = re.compile(r'\b(?:that|this|the same|same|the) (?:gb|group buy|batch)\b')
+INVENTORY = re.compile(r'\b(?:results?|reports?|certificates?|coas?)\b')
+ALTERNATIVES = re.compile(r'\b(?:other|additional|remaining|else|more)\b')
+
+
+def fallback_batch_scope(text, batches):
+    """Conservative fallback for missing tool scope or an unavailable planner."""
+    if not INVENTORY.search(text) or not (batches or BATCH_REFERENCE.search(text)):
+        return None
+    remainder = text.replace(batches[0], ' ') if batches else BATCH_REFERENCE.sub(' ', text)
+    subject = ALTERNATIVES.sub(' ', remainder)
+    if discover(subject, {}, []) != {} or re.search(r'\b(?:it|its|them|those|only|just)\b', subject):
+        return None
+    return 'other_in_batch' if ALTERNATIVES.search(remainder) else 'batch'
+
+
+def batch_inventory(scope, batches, context, listing):
+    """Resolve a model-selected scope against visible data, never model-supplied IDs."""
+    ids = context.get('ids', [])
+    if scope == 'other_in_batch' and not ids:
+        return {'ask': 'Which report should I leave out? Reply to it or ask for the whole batch.'}
+    q = {'action': 'list' if listing else 'search', 'inventory': True}
+    if batches:
+        q['tags'] = batches
+    # Recheck visible tags on the actual reports. A bare GB number alone
+    # cannot distinguish different groups running a batch with that number.
+    if ids and (not batches or BATCH.fullmatch(batches[0])):
+        prior = context.get('query', {}).get('tags', [])
+        visible = (
+            eligible()
+            .join(PublicResult.tags)
+            .filter(VISIBLE, PublicResult.id.in_(ids))
+            .with_entities(Tag.id, Tag.name)
+            .distinct()
+            .all()
+        )
+        options = {
+            key: norm(label)
+            for key, label in visible
+            if BATCH.search(norm(label))
+            and (not batches or contains(norm(label), batches[0]))
+            and (not prior or any(contains(norm(label), name) for name in prior))
+        }
+        if len(options) == 1:
+            key, name = next(iter(options.items()))
+            q.update(tags=[name], tag_id=key)
+    if 'tags' not in q:
+        return {'ask': 'Which group and batch number do you mean?'}
+    if scope == 'other_in_batch':
+        q['omit_ids'] = ids
+    return q
+
+
 def interpret(text, parsed, ai, cat, context):
     previous = context.get('query', {})
     action = ai.get('action')
@@ -339,6 +403,20 @@ def interpret(text, parsed, ai, cat, context):
         return {}
     hits = parsed['hits']
     batches = batch_filters(text, parsed)
+    scope = ai.get('result_scope')
+    # New explicit filters take precedence over a stale suggestion to widen.
+    if (
+        not hits
+        and len(batches) <= 1
+        and not (older or newer or AMOUNT.search(text))
+        and action != 'compare'
+        and not any(re.search(p, text) for p in REPORTS.values())
+    ):
+        scope = scope or fallback_batch_scope(text, batches)
+        if scope in ('batch', 'other_in_batch'):
+            return batch_inventory(scope, batches, context, BROWSE.search(text) and not findings)
+        if scope == 'displayed' and not batches and context.get('ids'):
+            findings = True
     follow = bool(
         previous
         and (
@@ -356,19 +434,14 @@ def interpret(text, parsed, ai, cat, context):
     # strength. The planner may supply no terms, even on a valid tool call.
     if not hits and ALL.fullmatch(text) and (not follow or re.search(r'\b(?:all|every)\b', text)):
         return {'action': 'list', 'all': True}
-    if follow and not hits and not context.get('restored_topic') and not (older or newer):
+    if (
+        follow
+        and scope != 'displayed'
+        and not hits
+        and not context.get('restored_topic')
+        and not (older or newer)
+    ):
         subject = discover(text, ai, batches)
-        # A standalone batch inventory has its own scope. Short refinements
-        # such as "what about GB4?" still carry the previous product.
-        if (
-            batches
-            and subject == {}
-            and not AMOUNT.search(text)
-            and re.search(r'\b(?:results?|reports?|certificates?|coas?)\b', text)
-            and not FOLLOW.search(text)
-            and not any(re.search(pattern, text) for pattern in REPORTS.values())
-        ):
-            follow = False
         if subject and not any(contains(text, word) for word in ORDINAL):
             phrase = subject['discovery']
             hints = [ai.get('alias', ''), *ai.get('terms', [])]
@@ -557,6 +630,7 @@ def interpret(text, parsed, ai, cat, context):
     # New filters and explicit navigation must still search the public catalog.
     if (
         follow
+        and scope != 'product'
         and findings
         and q['action'] == 'search'
         and context.get('ids')

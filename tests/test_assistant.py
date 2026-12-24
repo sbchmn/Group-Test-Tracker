@@ -211,3 +211,57 @@ def test_admin_trace_fact_and_report(app, tmp_path):
         )
         assert 'Retrieved published reports' in page.text and 'Friday' in page.text and '99.1%' in page.text
         assert 'Other value' not in page.text
+
+
+@pytest.mark.parametrize(
+    'reason',
+    [
+        'report_token_limit',
+        'report_content_filter',
+        'report_refusal',
+        'empty_report_response',
+        'invalid_report_json',
+    ],
+)
+def test_report_format_failures_keep_local_results(app, reason, caplog):
+    result = response('openai', text='sensitive-marker')
+    if reason in ('report_token_limit', 'report_content_filter'):
+        result.status = 'incomplete'
+        result.incomplete_details = Obj(
+            reason='max_output_tokens' if reason == 'report_token_limit' else 'content_filter'
+        )
+    elif reason == 'report_refusal':
+        result.output = [Obj(type='message', content=[Obj(type='refusal', refusal='sensitive-marker')])]
+    elif reason == 'empty_report_response':
+        result.output_text = ''
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'public_results', {'action': 'search', 'interpret_results': True}),
+            result,
+        ]
+        answer = ask('a', 'u', 'How do the T30 results from Shed GB3 look?', mentioned=True)
+        assert '99.1%' in answer.text and '0.1 EU/mL' in answer.text and answer.links
+        assert 'sensitive-marker' not in caplog.text + answer.text
+        assert f'reason={reason}' in caplog.text
+        assert 'text' not in call.call_args_list[0].kwargs
+        fmt = call.call_args.kwargs['text']['format']
+        assert fmt['type'] == 'json_schema' and fmt['strict']
+        assert fmt['schema']['properties']['support']['required'] == []
+
+
+def test_strict_report_support_and_fences():
+    from app.report_answer import interpret, openai_format
+    from app.result_intent import IntentError
+
+    data = {'notes': {7: 'Registration ended Friday.', 8: 'Another note.'}, 'reports': []}
+    fmt = openai_format(data['notes'])
+    assert fmt['schema']['properties']['support']['required'] == ['7', '8']
+    payload = {'answer': 'Registration ended Friday.', 'sources': [7], 'support': {'7': [1], '8': []}}
+    raw = json.dumps(payload)
+    assert interpret('```json\n' + raw + '\n```', data) == (payload['answer'], [7])
+    with pytest.raises(IntentError, match='invalid_report_json'):
+        interpret('Extra text ' + raw, data)
+    payload['support']['7'] = []
+    with pytest.raises(IntentError, match='invalid_note_support'):
+        interpret(json.dumps(payload), data)

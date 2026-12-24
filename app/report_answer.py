@@ -28,6 +28,33 @@ Return JSON only with "answer" (up to 400 characters), "sources" and "support". 
 )
 
 
+def openai_format(notes):
+    """Strict outputs require a closed object, including every supplied note key."""
+    indexes = {'type': 'array', 'items': {'type': 'integer'}}
+    support = {str(key): indexes for key in notes}
+    fields = {
+        'answer': {'type': 'string'},
+        'sources': indexes,
+        'support': {
+            'type': 'object',
+            'properties': support,
+            'required': list(support),
+            'additionalProperties': False,
+        },
+    }
+    return {
+        'type': 'json_schema',
+        'name': 'public_report_answer',
+        'strict': True,
+        'schema': {
+            'type': 'object',
+            'properties': fields,
+            'required': list(fields),
+            'additionalProperties': False,
+        },
+    }
+
+
 def calculation(product, row, report):
     """Only compare one unambiguous net mass with a single vial label."""
     strength = product.get('strength', '')
@@ -92,6 +119,13 @@ def digest(data):
 
 
 def interpret(raw, data):
+    if not isinstance(raw, str) or not raw.strip():
+        raise IntentError('empty_report_response')
+    # Accept one complete fenced object from text-only providers, never a
+    # fragment extracted from prose or a partial generation.
+    fenced = re.fullmatch(r'```(?:json)?\s*(\{.*\})\s*```', raw.strip(), re.IGNORECASE | re.DOTALL)
+    if fenced:
+        raw = fenced[1]
     try:
         result = json.loads(raw)
     except (TypeError, ValueError):
@@ -119,6 +153,12 @@ def interpret(raw, data):
         raise IntentError('invalid_report_answer')
     if bot_facts.MPE.search(norm(text)) and re.search(r'\b(?:microbial|potency)\b', text, re.I):
         raise IntentError('invalid_report_terminology')
+    # The strict schema requires empty placeholders for unused notes.
+    refs = result.get('support')
+    if isinstance(refs, dict):
+        for key in data['notes']:
+            if key not in sources and refs.get(str(key)) == []:
+                del refs[str(key)]
     support = (
         json.dumps(data['reports'], ensure_ascii=False) + ' ' + bot_facts.supported_text(result, data['notes'])
     )

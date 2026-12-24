@@ -7,7 +7,7 @@ import pytest
 
 from app.bot_facts import publish, search_terms
 from app import db
-from app.models import NotificationConfig, User
+from app.models import NotificationConfig, PublicResult, User
 from app.report_answer import interpret
 from app.result_chat import ask, remember
 from app.result_intent import IntentError
@@ -324,6 +324,61 @@ def test_model_report_references():
     for value in ('{report_2.measurement_1}', 'Fill was {report_1.measurement_1}', 'Fill was 99%'):
         with pytest.raises(IntentError):
             interpret(compose(value).output_text, data)
+
+
+@pytest.mark.parametrize('planner_available', [True, False])
+def test_telegram_explains_qualified_report_reading_and_followup(app, planner_available):
+    from app.telegram_result_chat import current, handle
+
+    row = PublicResult(
+        title='Test R20 #5',
+        created_by=User.query.one().id,
+        publication_status='published',
+        item_results=[{'name': 'Endotoxin', 'result': 'NMT 0.05 EU/mL'}],
+    )
+    db.session.add(row)
+    db.session.commit()
+    chat = {'id': -100, 'type': 'supergroup'}
+    config = {
+        'qa_enabled': 'true',
+        'telegram_bot_username': 'BotName',
+        'builtin_publicresults_allow_non_private': 'true',
+    }
+    first_turn = [search(interpret_results=False), compose('Endotoxin was less than 0.05 EU/mL.')]
+    if not planner_available:
+        first_turn = [TimeoutError()]
+    with (
+        patch('app.result_chat.build_provider') as build,
+        patch('app.telegram_result_chat.send_telegram_interactive_message', side_effect=[17, 18]) as send,
+    ):
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            *first_turn,
+            response('openai', text='{"action":"general","topic":"meaning"}'),
+            compose('This is an upper bound.\n{report_1.measurement_1.meaning}'),
+        ]
+        assert handle({
+            'chat': chat,
+            'text': '@BotName What are the results for R20 and how do they look?',
+            'entities': [{'type': 'mention', 'offset': 0, 'length': 8}],
+        }, {'id': 1}, config, None)
+        assert handle({
+            'chat': chat,
+            'text': 'What does that result mean?',
+            'reply_to_message': {'message_id': 17},
+        }, {'id': 1}, config, None)
+
+    first, followup = send.call_args_list
+    for delivered in (first, followup):
+        text = delivered.args[1]
+        workflow = delivered.kwargs['continuation']
+        assert 'no more than 0.05 EU/mL' in text and 'NMT 0.05 EU/mL' in text
+        assert 'less than 0.05 EU/mL' not in text
+        assert workflow['context']['ids'] == [row.id] and current(workflow)
+    assert 'This is an upper bound.' in followup.args[1]
+    row.publication_status = 'pending'
+    db.session.commit()
+    assert not current(followup.kwargs['continuation'])
 
 
 def test_clarification_keeps_original_batch(app):

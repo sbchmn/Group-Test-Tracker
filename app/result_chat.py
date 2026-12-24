@@ -829,29 +829,31 @@ def _general_answer(question, ai, prior, config):
     )
 
 
-def _report_answer(question, answer, config):
+def _report_answer(question, answer, config, *, use_model=True):
     """Generate only after resolving ambiguity and applying publication and report filters."""
     if not answer.reports:
         return answer
     data = report_answer.evidence(answer)
     if active.get():
         active.get().event('Retrieved published reports', evidence=data)
-    try:
-        raw = _complete(
-            json.dumps(
-                {'question': question, **data, 'notes': bot_facts.sentences(data['notes'])}, ensure_ascii=False
-            ),
-            config.get('qa_model'),
-            report_answer.PROMPT,
-            config,
-        )
-        summary, cited = report_answer.interpret(raw, data)
-    except assistant_tools.MoreEvidence:
-        raise
-    except Exception as exc:
-        _ai_fallback(config, 'public_report_answer', exc)
-        cited = []
-        summary = data['reports'][0]['calculation'] if len(data['reports']) == 1 else ''
+    summary, cited = '', []
+    if use_model:
+        try:
+            raw = _complete(
+                json.dumps(
+                    {'question': question, **data, 'notes': bot_facts.sentences(data['notes'])}, ensure_ascii=False
+                ),
+                config.get('qa_model'),
+                report_answer.PROMPT,
+                config,
+            )
+            summary, cited = report_answer.interpret(raw, data)
+        except assistant_tools.MoreEvidence:
+            raise
+        except Exception as exc:
+            _ai_fallback(config, 'public_report_answer', exc)
+    if not summary:
+        summary = report_answer.fallback_explanation(data['reports'])
     fresh = _answer(config=config, **answer.lookup)
     if (
         fresh.text != answer.text
@@ -871,6 +873,10 @@ def _report_answer(question, answer, config):
 ASSESS = re.compile(
     r'\b(?:quality|interpret|interpretation|look good|look bad|any good|how (?:do|does) .+ look|'
     r'is (?:that|it|this) good|are (?:they|these) good|(?:meet|met|exceed|pass) (?:the |those |these |its |their )?guarantees?|within spec)\b'
+)
+EXPLAIN_REFERENCE = re.compile(
+    r'(?:what (?:does|do) (?:that|this|it|these|those|they)(?: (?:results?|readings?|findings?))? mean'
+    r'|(?:can you )?explain (?:that|this|it|these|those)(?: (?:results?|readings?|findings?))?)'
 )
 
 
@@ -1006,6 +1012,9 @@ def _ask(scope, user, question, reply, choice, mentioned):
         }
         if not parsed['hits'] and not BATCH.search(text) and bot_facts.matches_public_vocabulary(text):
             hints['matches_public_note_vocabulary'] = True
+        explains_displayed = bool(context.get('ids') and EXPLAIN_REFERENCE.fullmatch(text))
+        if explains_displayed:
+            hints['explains_displayed_reports'] = True
         try:
             ai = _parse(question, config.get('qa_model'), hints=hints, settings=config)
         except Exception as exc:
@@ -1013,7 +1022,7 @@ def _ask(scope, user, question, reply, choice, mentioned):
             ai = {}
         index = ai.get('history_index', 1)
         turn.history = history
-        if not (turn.requests or ai.get('result_scope')) and 1 < index <= len(history):
+        if not (explains_displayed or turn.requests or ai.get('result_scope')) and 1 < index <= len(history):
             prior = {
                 **history[index - 1]['subject'],
                 'action': history[index - 1]['action'],
@@ -1026,11 +1035,20 @@ def _ask(scope, user, question, reply, choice, mentioned):
             }
             ai['continuation'] = True
         turn.event('Validated intent', plan=ai)
-        if ai.get('action') == 'clarify' and (followup := assistant_plan.clarification(ai, question)):
+        if explains_displayed:
+            if not any(name == 'public_results' for name, _, _ in turn.requests):
+                turn.requests.append(('public_results', 'displayed', {'action': 'search', 'result_scope': 'displayed'}))
+            answer = _execute(question, text, parsed, ai, cat, context, config)
+        elif ai.get('action') == 'clarify' and (followup := assistant_plan.clarification(ai, question)):
             answer = Answer(followup, status='clarify')
         elif turn.requests or ai.get('result_scope') or ai.get('lookups') == ['admin_facts']:
             answer = _execute(question, text, parsed, ai, cat, context, config)
-        elif ai.get('action') == 'general' and ai.get('topic') and not ai.get('lookups'):
+        elif (
+            ai.get('action') == 'general'
+            and ai.get('topic')
+            and not ai.get('lookups')
+            and not (parsed['hits'] and ASSESS.search(text))
+        ):
             # Check the user's words even when the planner inferred a different domain.
             query, notes = assistant_plan.facts(text, {}, cat, {}, [], turn.limits['facts'])
             turn.event('Public vocabulary check', candidates=len(notes))
@@ -1139,8 +1157,8 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
     if not query and not ai:
         return Answer('AI is unavailable. Please give the full product or use /publicresults.')
     answer = _answer(query, config)
-    if answer.reports and ai and not query.get('offline'):
-        return _report_answer(question, answer, config)
+    if answer.reports:
+        return _report_answer(question, answer, config, use_model=bool(ai) and not query.get('offline'))
     return answer
 
 
@@ -1202,7 +1220,14 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
     if prior.get('pending') and prior.get('goal'):
         question = json.dumps({'goal': prior['goal'], 'clarification': question})
     for source, ident, plan in searches:
-        reference = assistant_plan.reference(plan, context, turn.history)
+        explain_reference = (
+            source == 'public_results' and context.get('ids') and EXPLAIN_REFERENCE.fullmatch(text)
+        )
+        if explain_reference:
+            plan = {**plan, 'action': 'search', 'result_scope': 'displayed'}
+            reference = context
+        else:
+            reference = assistant_plan.reference(plan, context, turn.history)
         q = (
             assistant_plan.compile_query(text, parsed, plan, cat, reference, source)
             if reference is not None
@@ -1210,8 +1235,11 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
         )
         if plan.get('topic'):
             q['goal'] = plan['topic']
+        explicit_assessment = source == 'public_results' and (explain_reference or ASSESS.search(text))
+        if explicit_assessment and q.get('action') == 'list' and not q.get('all'):
+            q['action'] = 'search'
         explain = source == 'public_results' and 'result_scope' in plan and q.get('action') != 'list'
-        assess |= bool(plan.get('interpret_results', explain) or q.get('discovery'))
+        assess |= bool(explicit_assessment or plan.get('interpret_results', explain) or q.get('discovery'))
         queries.append(q)
         turn.event('Resolved search', name=source, filters=q)
     if turn.retry_filters and (

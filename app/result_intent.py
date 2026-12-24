@@ -24,6 +24,9 @@ Use semantic_terms on admin_facts to include synonyms for the question's key con
   Use this for result availability as well as readings. Use public_certificates alone only for
   document availability. A request for findings about a displayed report is a search with
   continuation=true. Use previous only to move to an older report, never to refer to this one.
+  A request for results and how they look needs interpretation. A reply asking what a result
+  means uses the displayed reports and needs interpretation. If explains_displayed_reports is true,
+  use the referenced reports. Explain the reading and its qualifier.
   Set result_scope for result lookups. Decide the requested set separately from continuation.
   tag_pages = search public tags and display one link to each matching results page.
   For a directory use public_results alone with action=links. GTM matches any supplied

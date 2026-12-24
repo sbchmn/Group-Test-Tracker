@@ -22,15 +22,47 @@ keep their findings distinct. GTM displays full readings and links below your an
 Use qualitative prose without numbers. When referring to a measured value, put its reference
 alone on a separate line in braces, e.g. {report_1.measurement_1}. GTM will render the complete
 report label, metric, value and unit. Use {report_1.calculation} for a supplied label comparison.
+For a reading qualified by NMT, NLT or a comparison sign, use a meaning reference such as
+{report_1.measurement_1.meaning} on its own line. GTM will explain the bound using the published
+value and unit. An upper bound does not establish zero, an exact reading, or a pass criterion.
 Never assign a reference to another subject or construct comparisons without support.
 For quality questions, explain what looks favorable or concerning and what remains unknown.
 A higher fill is not inherently better. Purity and fill cannot establish sterility or safety.
 Never recommend use, dosing or purchase. Never give a blanket pass or safety assurance.
 M/P/E means mass, purity and endotoxin testing. MOQ means minimum order quantity.
-Admin notes describe expectations only. Compare only clearly applicable criteria. When a note names
-only a batch number, qualify the comparison. Cite any notes used in sources, not in prose.
+Admin notes describe expectations only. Make pass or fail comparisons only against a clearly
+applicable criterion in matching units. A limit in EU/mg cannot be compared directly with a
+reading in EU/mL. When a note names only a batch number, qualify the comparison.
+Cite any notes used in sources, not in prose.
 Return JSON only with "answer" (up to 400 characters), "sources" and "support". No links, mentions or commands."""
 )
+
+BOUND_READING = re.compile(
+    r'(NMT|NLT|<=|>=|[<>≤≥])\s*'
+    r'(\d+(?:[.,]\d+)?(?:e[+-]?\d+)?(?:\s*(?:%|[a-zµμ]+(?:\s*/\s*[a-zµμ]+)*))?)', re.I
+)
+BOUND_WORDS = {
+    'NMT': 'no more than', 'NLT': 'no less than', '<': 'less than', '>': 'greater than',
+    '<=': 'at most', '≤': 'at most', '>=': 'at least', '≥': 'at least',
+}
+
+
+def measurement_meaning(measurement):
+    match = BOUND_READING.fullmatch(measurement['value'].strip())
+    if not match:
+        return ''
+    return f"The report lists {measurement['metric'].lower()} as {BOUND_WORDS[match[1].upper()]} {match[2]}."
+
+
+def fallback_explanation(reports):
+    if len(reports) == 1:
+        report = reports[0]
+        explanations = [report['calculation'], *(measurement_meaning(m) for m in report['measurements'])]
+        explanations = list(dict.fromkeys(filter(None, explanations)))
+        if explanations:
+            summary = ' '.join(explanations[:3])
+            return summary if len(summary) <= 400 else explanations[0]
+    return 'The published readings are below. A reliable explanation is unavailable right now.'
 
 
 def openai_format(notes, kind='report'):
@@ -151,6 +183,8 @@ def interpret(raw, data):
         key = report.get('reference', '')
         for m in report.get('measurements', []):
             refs[key + '.' + m['reference']] = m
+            if meaning := measurement_meaning(m):
+                refs[key + '.' + m['reference'] + '.meaning'] = meaning
         if report.get('calculation'):
             refs[key + '.calculation'] = report['calculation']
     # Exact values already appear in the authoritative report block. Never splice
@@ -162,7 +196,7 @@ def interpret(raw, data):
         if ref:
             if ref[1] not in refs:
                 raise IntentError('invalid_measurement_reference')
-            if ref[1].endswith('.calculation'):
+            if ref[1].endswith(('.calculation', '.meaning')):
                 report = next(r for r in data['reports'] if r['reference'] == ref[1].split('.')[0])
                 calculations.append(report['published'].splitlines()[0] + ' — ' + refs[ref[1]])
             else:
@@ -190,7 +224,7 @@ def interpret(raw, data):
     ):
         raise IntentError('invalid_report_sources')
     if (
-        not text
+        not (text or calculations)
         or len(text) > 400
         or re.search(
             r'https?://|www\.|@|[<>]|^/|\b(?:inject|dosage|dosing|safe to|safe for|sterility confirmed)\b'
@@ -216,4 +250,4 @@ def interpret(raw, data):
         raise IntentError('unsupported_report_number')
     if bot_facts.SOURCE_LABEL.search(text):
         raise IntentError('visible_report_source')
-    return '\n'.join([text, *dict.fromkeys(calculations)]), list(dict.fromkeys(sources))
+    return '\n'.join(filter(None, [text, *dict.fromkeys(calculations)])), list(dict.fromkeys(sources))

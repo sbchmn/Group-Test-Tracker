@@ -487,3 +487,142 @@ def test_parser_runtime_rate_limit_is_safe(app, tmp_path, caplog):
     line = entries[0].getMessage()
     assert 'outcome=local_fallback' in line and 'reason=rate_limited' in line and 'http_status=429' in line
     assert 'private-' not in line and '99.1%' not in line
+
+
+def test_report_before_quality_answer(market):
+    import json
+    from app.bot_facts import publish
+    from app.models import User
+    from app.telegram_result_chat import current
+
+    admin = User.query.one()
+    publish(admin, 'GB#3 had 98% purity and 90% fill guarantees. Tirz and Reta met MOQ.')
+    publish(admin, 'Other GB#3 guaranteed 87% purity.')
+    publish(admin, 'Shed GB#30 guaranteed 82% purity.')
+    prompt = 'How do the R30 results from Shed GB#3 look, are they quality?'
+    with patch('app.result_chat._complete') as model:
+        model.side_effect = [
+            '{"action":"general","explanation":"Please provide the report details."}',
+            '{"answer":"Purity was 99.90%. Net content was 1.51 mg (5.03%) above the label. These readings cannot establish safety.","sources":[1],"support":{"1":[1]}}',
+        ]
+        result = ask('s', 'tg:1', prompt, mentioned=True)
+        assert '5.03%' in result.text and 'provide' not in result.text
+        assert 'Admin note' not in result.text and result.context['report_sources'] == [1]
+        assert 'R30 Flash Buy' in result.text and '31.51 mg' in result.text and len(result.links) == 2
+        data = json.loads(model.call_args.args[0])
+        assert '99.90%' in data['reports'][0]['published']
+        assert '1.51 mg' in data['reports'][0]['calculation']
+        assert set(data['notes']) == {'1'}
+        assert 'secret' not in str(data) and 'https://' not in str(data)
+        assert '99.90%' not in str(result.context)
+        workflow = dict(
+            chat='-100',
+            chat_type='group',
+            thread=None,
+            user='2',
+            private=False,
+            lookup=result.lookup,
+            text=result.text,
+            context=result.context,
+            links=[list(l) for l in result.links],
+        )
+        assert current(workflow)
+        PublicResult.query.filter_by(title='R30 Flash Buy (08/2026)').one().publication_status = 'pending'
+        db.session.commit()
+        assert not current(workflow)
+        assert model.call_count == 2
+
+
+def test_quality_invalid_answer_and_withdrawal(market):
+    with patch('app.result_chat._complete') as model:
+        model.side_effect = ['{"action":"search"}', '{"answer":"The purity is 97%."}']
+        result = ask('s', 'tg:1', 'Are the R30 results good quality?', mentioned=True)
+        assert '97%' not in result.text and '99.90%' in result.text
+        remember('s', 1, result)
+
+        def withdraw(question, *args):
+            if question.startswith('{'):
+                PublicResult.query.filter_by(
+                    title='R30 Flash Buy (08/2026)'
+                ).one().publication_status = 'pending'
+                db.session.commit()
+                return '{"answer":"Measured net content was 31.51 mg."}'
+            return '{"action":"general","continuation":true}'
+
+        model.side_effect = withdraw
+        changed = ask('s', 'tg:1', 'Is that good?', reply=1)
+        assert 'changed' in changed.text and '31.51' not in changed.text and not changed.links
+
+
+def test_guarantees_and_followup_use_distinct_evidence(market):
+    import json
+    from app.bot_facts import publish
+    from app.models import User
+
+    note = (
+        'Shed GB#3 included a vendor guarantee of at least 98% purity and at least 90% fill '
+        'for items that reached MOQ. R30 and 5-Amino-1MQ reached MOQ and were eligible for '
+        'Mass, Purity, and Endotoxin (M/P/E) testing.'
+    )
+    publish(User.query.one(), note)
+    question_text = 'what where the guarantees included in shed GB 3'
+    with patch('app.result_chat._complete') as model:
+        model.side_effect = [
+            '{"action":"fact"}',
+            json.dumps({'answer': note, 'sources': [1]}),
+            '{"action":"fact","continuation":true}',
+            '{"answer":"Yes. Purity was 99.90% and fill was 105.03% of label, both above the guarantees.","sources":[1],"support":{"1":[1,2]}}',
+        ]
+        first = ask('s', 'tg:1', question_text, mentioned=True)
+        assert '98%' in first.text and '90%' in first.text and 'minimum order quantity' in first.text
+        assert 'R30' not in first.text and 'testing' not in first.text and 'Admin note' not in first.text
+        assert '5-Amino' in model.call_args.args[0]
+        assert first.context['query']['cited'] == [1]
+        remember('s', 7, first)
+        second = ask('s', 'tg:1', 'Did R30 meet those guarantees?', reply=7)
+        assert second.text.startswith('Yes.') and '105.03%' in second.text and '31.51 mg' in second.text
+        assert 'Admin note' not in second.text and second.context['report_sources'] == [1]
+        assert 'R30' in ' '.join(json.loads(model.call_args.args[0])['notes']['1'])
+    with patch('app.result_chat._parse', side_effect=TimeoutError):
+        fallback = ask('other', 'dc:1', question_text, mentioned=True)
+        assert '98%' in fallback.text and '90%' in fallback.text and 'minimum order quantity' in fallback.text
+        assert 'R30' not in fallback.text and 'Admin note' not in fallback.text
+        assert fallback.context['query']['cited'] == [1]
+
+
+def test_moq_condition_does_not_cross_from_testing_to_guarantee(market):
+    import json
+    from app.bot_facts import publish
+    from app.models import User
+
+    note = (
+        'Shed GB#3 included Mass, Purity, and Endotoxin testing for items that reached MOQ. '
+        'The R30 and 5-Amino-1MQ reached MOQ. The vendor guaranteed 98% or greater purity and 90% or greater fill.'
+    )
+    publish(User.query.one(), note)
+    question_text = 'what where the guarantees included in shed GB 3'
+    with patch('app.result_chat._complete') as model:
+        for bad in [
+            'The vendor guaranteed at least 98% purity and at least 90% fill for items that reached MOQ.',
+            'The vendor guaranteed at least 90% purity and at least 98% fill.',
+            'The vendor guaranteed at least 98% purity and at least 90% fill. — Admin note #1',
+        ]:
+            model.side_effect = [
+                '{"action":"fact"}',
+                json.dumps({'answer': bad, 'sources': [1], 'support': {'1': [3]}}),
+            ]
+            first = ask('s', 'tg:1', question_text, mentioned=True)
+            assert first.text == 'The vendor guaranteed at least 98% purity and at least 90% fill.'
+            assert len(json.loads(model.call_args.args[0])['notes']['1']) == 3
+            assert first.context['query']['cited'] == [1]
+        remember('s', 9, first)
+        model.side_effect = [
+            '{"action":"search","lookups":["public_results","admin_facts"]}',
+            '{"answer":"Yes. Purity was 99.90% and fill was 105.03% of label.","sources":[1],"support":{"1":[3]}}',
+        ]
+        follow = ask('s', 'tg:1', 'Did R30 meet those guarantees?', reply=9)
+        assert follow.text.startswith('Yes.') and '31.51 mg' in follow.text
+        assert 'MOQ' in model.call_args.args[0] and '98%' in model.call_args.args[0]
+    with patch('app.result_chat._parse', side_effect=TimeoutError):
+        fallback = ask('other', 'dc:1', question_text, mentioned=True)
+        assert fallback.text == first.text

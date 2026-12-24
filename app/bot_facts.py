@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from . import db
 from .models import BotFactTerm, PublicBotFact, User
 from .peptides import BATCH, norm
+from .result_intent import IntentError
 
 HELP = (
     'Use /learn followed by a fact safe to publish in every enabled chat on both platforms. '
@@ -101,6 +102,10 @@ def _publish_authorized(admin, body, row=None):
     return confirmation + (f' To withdraw it, use /learn forget {fact.id}.' if admin else '')
 
 
+GUARANTEE = re.compile(r'\b(?:guarantees?|guaranteed|promised|thresholds?)\b', re.I)
+SOURCE_LABEL = re.compile(r'\b(?:admin\s+)?(?:notes?|sources?|facts?)\s*#\s*\d+', re.I)
+MPE = re.compile(r'\bm\s*/?\s*p\s*/?\s*e\b')
+MPE_DEFINITION = 'M/P/E means mass, purity and endotoxin testing.'
 TOPICS = {
     'origin': r'\b(?:start(?:ed)?|founded|founding|history|origins?|began|begin|originally|created|formed)\b',
     'moq': r'\b(?:qualif(?:ied|y)|moq|minimum order(?: quantity)?|met the minimum|reached the minimum)\b',
@@ -122,6 +127,7 @@ def tokens(text):
 
 def _index_terms(text):
     keys = {'word:' + token[:70] for token in tokens(text)}
+    text = MPE.sub('m/p/e', text)
     keys.update('gb:' + batch[:70] for batch in BATCH.findall(text))
     keys.update('topic:' + topic for topic, pattern in TOPICS.items() if re.search(pattern, text))
     # Literal first letters survive alias changes without reindexing every note.
@@ -135,6 +141,9 @@ def _candidates(batch, topics, terms, requested, cat):
         keys = {'gb:' + min(batch)[:70]}
     elif topics:
         keys = {'topic:' + t for t in topics}
+        if 'coverage' in topics:
+            # Also find notes indexed before compact MPE was normalized.
+            keys.add('word:mpe')
     elif requested:
         names = set(requested[0]['names'])
         keys = {
@@ -159,8 +168,24 @@ def _candidates(batch, topics, terms, requested, cat):
 def lookup(text, cat, context, ai):
     """Return compact state and transient, locally matched public evidence separately."""
     action = ai.get('action')
+    text = MPE.sub('m/p/e', text)
+    if MPE.search(text) and not re.search(
+        r'\b(?:results?|certificates?|coas?|reports?|links?|show|measured)\b', text
+    ):
+        action = 'fact'
+    if action == 'general':
+        action = 'fact'
     topics = {key for key, pattern in TOPICS.items() if re.search(pattern, text)}
     policy = re.search(r'\b(?:guarantees?|guaranteed|thresholds?|policy|policies|promised)\b', text)
+    guarantee_only = bool(
+        GUARANTEE.search(text)
+        and not topics
+        and not re.search(
+            r'\b(?:qualif\w*|eligible|which items|what testing|meet|met|exceed\w*|pass\w*)\b', text
+        )
+    )
+    if guarantee_only:
+        action = 'fact'
     # A guarantee or testing policy is never evidence of a measured result.
     if re.search(r'\b(?:measured|readings?|findings|results?|certificates?|coas?|links?)\b', text):
         return None
@@ -201,11 +226,13 @@ def lookup(text, cat, context, ai):
     if not batch and (
         re.search(r'\b(?:those|that|it|there|they|them|which items|which ones|qualified|same)\b', text)
         or continuing
+        or (MPE.search(text) and ai.get('continuation'))
     ):
         for tag in context.get('query', {}).get('tags', []):
             batch.update(BATCH.findall(tag))
             inherited_group = tag.partition('gb ')[0].strip()
     terms = tokens(text)
+    hints = {norm(t) for t in ai.get('terms', []) if len(norm(t)) >= 3 and norm(t) in text}
 
     def group_name(value):
         match = re.search(r'(\w+) gb \d+\b', value)
@@ -249,12 +276,12 @@ def lookup(text, cat, context, ai):
     # A topic is a ranking signal within a batch. Coverage and qualifying
     # products, for example, can be published in separate notes.
     candidates = _candidates(batch, topics, terms, requested, cat)
-    if previous and not batch and not requested and not topics:
+    if previous and not batch and not requested and not topics and not (terms - {'else', 'more'}):
         candidates = db.session.query(PublicBotFact.id, PublicBotFact.body).filter(
             PublicBotFact.id.in_(previous)
         )
     for row in candidates:
-        body = norm(row.body)
+        body = MPE.sub('m/p/e', norm(row.body))
         if group and group_name(body) and group != group_name(body):
             continue
         if batch and not batch.issubset(BATCH.findall(body)):
@@ -295,6 +322,12 @@ def lookup(text, cat, context, ai):
         ):
             continue
         score = 4 * len(matched) + len(overlap) + int(row.id in previous)
+        if guarantee_only and GUARANTEE.search(body):
+            score += 4
+        # Model-proposed search terms can boost matches, never broaden the candidate set.
+        score += sum(1 for term in hints if term in body)
+        if MPE.search(text) and MPE.search(body) and not BATCH.search(body):
+            score += 8
         if 'what else' in text and row.id in cited:
             score -= 10
         ranked.append((score, row.id, row.body))
@@ -302,12 +335,16 @@ def lookup(text, cat, context, ai):
         del ranked[6:]
     if not ranked:
         return ({'action': 'fact', 'facts': []}, {}) if topics or policy or action == 'fact' else None
+    if guarantee_only:
+        specific = [row for row in ranked if GUARANTEE.search(row[2])]
+        ranked = specific or ranked
     notes = {key: body for _, key, body in ranked}
     return {
         'action': 'fact',
         'facts': list(notes),
         'tags': [(group + ' gb ' + n).strip() for n in sorted(batch)],
         'topics': sorted(topics),
+        **({'focus': 'guarantee'} if guarantee_only else {}),
     }, notes
 
 
@@ -322,26 +359,76 @@ def digest(notes):
     return sha256(json.dumps(notes, sort_keys=True).encode()).hexdigest()
 
 
-def render(ids, topics):
-    return render_notes(notes_for(ids[:2]), topics)
+def sentences(notes):
+    return {key: re.split(r'(?<=[.!?])\s+', body) for key, body in notes.items()}
 
 
-def render_notes(rows, topics):
-    answers = []
-    for key, body in rows.items():
-        if topics == ['moq']:
-            # Keep the complete statement when no sentence independently lists qualifying items.
-            statements = re.split(r'(?<=[.!?])\s+', body)
-            qualified = [
+def supported_text(result, notes):
+    """Resolve model references against local sentences. No model-supplied evidence text is trusted."""
+    refs = result.get('support', {})
+    sources = result.get('sources', [])
+    if not isinstance(refs, dict) or set(refs) - {str(key) for key in sources}:
+        raise IntentError('invalid_note_support')
+    parts = sentences(notes)
+    cited = []
+    for key in sources:
+        statements = parts[key]
+        indexes = refs.get(str(key), [1] if len(statements) == 1 else [])
+        if (
+            not isinstance(indexes, list)
+            or not indexes
+            or len(indexes) > len(statements)
+            or any(type(i) is not int or not 1 <= i <= len(statements) for i in indexes)
+        ):
+            raise IntentError('invalid_note_support')
+        cited.extend(statements[i - 1] for i in sorted(set(indexes)))
+    return ' '.join(cited)
+
+
+def focused_notes(notes, query):
+    """Select statements for local validation and fallback. Generation sees complete notes."""
+    focused = {}
+    for key, statements in sentences(notes).items():
+        topics = query.get('topics', [])
+        if query.get('focus') == 'guarantee':
+            relevant = [
                 s
                 for s in statements
-                if re.search(r'\b(?:reached|met) (?:the )?(?:MOQ|minimum order quantity)[.!?]?$', s, re.I)
-                and not re.search(r'\b(?:that|which) (?:reached|met)\b', s, re.I)
+                if GUARANTEE.search(s)
+                or re.search(
+                    r'\b(?:exceptions?|excludes?|excluded|applies|applied|unless|except|however|only)\b|%',
+                    s,
+                    re.I,
+                )
             ]
-            if qualified:
-                body = ' '.join(qualified)
-        body = re.sub(r'\bM/P/E\b(?: testing)?', 'mass, purity and endotoxin testing', body, flags=re.I)
-        body = re.sub(r'\bMOQ\b', 'the minimum order quantity', body, flags=re.I)
-        body = re.sub(r'\bthe the minimum', 'the minimum', body, flags=re.I)
-        answers.append(f'{body}\n— Admin note #{key}')
-    return '\n\n'.join(answers) or 'I don’t have a published admin note about that.'
+            if not relevant:
+                continue
+        elif topics == ['moq']:
+            relevant = [
+                s
+                for s in statements
+                if re.search(TOPICS['moq'], norm(s)) and not re.search(TOPICS['coverage'], norm(s))
+            ]
+        elif topics:
+            relevant = [
+                s
+                for s in statements
+                if any(re.search(TOPICS[t], MPE.sub('m/p/e', norm(s))) for t in topics if t in TOPICS)
+            ]
+        else:
+            relevant = []
+        focused[key] = ' '.join(relevant or statements)
+    return focused
+
+
+def render_notes(rows, query):
+    answers = []
+    for body in focused_notes(rows, query).values():
+        body = re.sub(r'(\d+(?:\.\d+)?%) or (?:greater|higher)\b', r'at least \1', body, flags=re.I)
+        body = re.sub(
+            r'\bM\s*/?\s*P\s*/?\s*E\b(?: testing)?', 'mass, purity and endotoxin testing', body, flags=re.I
+        )
+        body = re.sub(r'\b(?:the )?MOQ\b', 'the minimum order quantity', body, flags=re.I)
+        if body not in answers:
+            answers.append(body)
+    return '\n\n'.join(answers) or 'I don’t have enough information to answer that yet.'

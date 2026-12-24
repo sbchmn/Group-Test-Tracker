@@ -47,7 +47,7 @@
                 <p class="alert alert-warning py-2 small">{{ warning }}</p>
                 {% endfor %}
                 <p class="small text-muted">Enable /publicresults and allow the desired chats below. Mention the bot to ask a question. Reply or mention it again within 15 minutes to continue. Answers can quote published values even when links require sign-in.</p>
-                <p class="small text-muted">The model can explain general concepts. Answering a group question may send up to six matching public admin notes to the provider in a second call. Published readings and links come from local records.</p>
+                <p class="small text-muted">The model classifies questions first. A second call can send selected public report details and matching public admin notes to the provider for interpretation. Certificate files and private test records stay local.</p>
                 {% for field in [form.qa_enabled, form.qa_private] %}
                 <div class="form-check">{{ field(class="form-check-input") }} {{ field.label(class="form-check-label") }}</div>
                 {% endfor %}

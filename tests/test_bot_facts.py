@@ -155,7 +155,11 @@ def test_scoped_fact_followup_disambiguation_and_ai_topic(app):
         call = provider.return_value.client.with_options.return_value.responses.create
         call.return_value.output_text = '{"action":"fact","topic":"coverage"}'
         initial = ask('one', 'dc:2', 'What checks did Shed GB3 include?', mentioned=True)
-        assert 'GHK-Cu' in initial.text and 'Semax' not in initial.text
+        assert (
+            'mass, purity and endotoxin' in initial.text
+            and 'GHK-Cu' not in initial.text
+            and 'Semax' not in initial.text
+        )
         remember('one', 5, initial)
         call.return_value.output_text = '{"action":"fact","continuation":true}'
         answer = ask('one', 'dc:2', 'Which ones qualified?', reply=5)
@@ -164,7 +168,7 @@ def test_scoped_fact_followup_disambiguation_and_ai_topic(app):
         assert 'mass, purity' not in answer.text
         assert 'GHK-Cu' not in repr(call.call_args_list[-2])
         assert ask('two', 'dc:3', 'Which ones qualified?', reply=5) is None
-        assert 'Selank' in ask('one', 'dc:2', 'What about GB4?', reply=5).text
+        assert 'Shed GB#4' in ask('one', 'dc:2', 'What about GB4?', reply=5).text
 
 
 def test_group_teaching_and_cleanup(app):
@@ -323,15 +327,17 @@ def test_public_notes_are_context_and_revalidated(app):
             SimpleNamespace(output_text='{"answer":"The purity guarantee was 98%.","sources":[5]}'),
         ]
         initial = ask('scope', 'tg:2', 'What testing was performed on Shed GB3?', mentioned=True)
-        assert initial.text.startswith('Reta and Tirz qualified') and '#1, #2' in initial.text
+        assert initial.text.startswith('Reta and Tirz qualified') and 'Admin note' not in initial.text
+        assert initial.context['query']['cited'] == [1, 2]
         data = json.loads(call.call_args.kwargs['input'])
         assert set(data['notes']) == {'1', '2'}
         assert '99.1%' not in str(data)
         assert 'Reta' not in repr(initial.context)
         remember('scope', 7, initial)
         follow = ask('scope', 'tg:2', 'What purity guarantee did they offer?', reply=7)
-        assert '98%' in follow.text and '#5' in follow.text
-        assert json.loads(call.call_args.kwargs['input'])['previous_sources'] == [1, 2]
+        assert '98%' in follow.text and '#5' not in follow.text
+        assert follow.context['query']['cited'] == [5]
+        assert set(json.loads(call.call_args.kwargs['input'])['notes']) == {'5'}
         assert 'Semax' not in str(call.call_args) and 'Selank' not in str(call.call_args)
         workflow = dict(
             chat='-100', chat_type='group', thread=None, user='2', private=False, lookup=initial.lookup
@@ -466,5 +472,6 @@ def test_general_question_gets_standalone_admin_definition(app):
             '{"answer":"M/P/E means mass, purity and endotoxin testing.","sources":[1]}',
         ]
         answer = ask('s', 'dc:1', 'What does M/P/E mean?', mentioned=True)
-        assert 'mass, purity and endotoxin' in answer.text and '#1' in answer.text
+        assert 'mass, purity and endotoxin' in answer.text and '#1' not in answer.text
+        assert answer.context['query']['cited'] == [1]
         assert json.loads(call.call_args.args[0])['notes'] == {'1': definition}

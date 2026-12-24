@@ -101,6 +101,8 @@ def _publish_authorized(admin, body, row=None):
     return confirmation + (f' To withdraw it, use /learn forget {fact.id}.' if admin else '')
 
 
+GUARANTEE = re.compile(r'\b(?:guarantees?|guaranteed|promised|thresholds?)\b', re.I)
+SOURCE_LABEL = re.compile(r'\b(?:admin\s+)?(?:notes?|sources?|facts?)\s*#\s*\d+', re.I)
 MPE = re.compile(r'\bm\s*/?\s*p\s*/?\s*e\b')
 MPE_DEFINITION = 'M/P/E means mass, purity and endotoxin testing.'
 TOPICS = {
@@ -174,6 +176,15 @@ def lookup(text, cat, context, ai):
         action = 'fact'
     topics = {key for key, pattern in TOPICS.items() if re.search(pattern, text)}
     policy = re.search(r'\b(?:guarantees?|guaranteed|thresholds?|policy|policies|promised)\b', text)
+    guarantee_only = bool(
+        GUARANTEE.search(text)
+        and not topics
+        and not re.search(
+            r'\b(?:qualif\w*|eligible|which items|what testing|meet|met|exceed\w*|pass\w*)\b', text
+        )
+    )
+    if guarantee_only:
+        action = 'fact'
     # A guarantee or testing policy is never evidence of a measured result.
     if re.search(r'\b(?:measured|readings?|findings|results?|certificates?|coas?|links?)\b', text):
         return None
@@ -269,6 +280,8 @@ def lookup(text, cat, context, ai):
         )
     for row in candidates:
         body = MPE.sub('m/p/e', norm(row.body))
+        if guarantee_only and not GUARANTEE.search(body):
+            continue
         if group and group_name(body) and group != group_name(body):
             continue
         if batch and not batch.issubset(BATCH.findall(body)):
@@ -324,6 +337,7 @@ def lookup(text, cat, context, ai):
         'facts': list(notes),
         'tags': [(group + ' gb ' + n).strip() for n in sorted(batch)],
         'topics': sorted(topics),
+        **({'focus': 'guarantee'} if guarantee_only else {}),
     }, notes
 
 
@@ -338,16 +352,28 @@ def digest(notes):
     return sha256(json.dumps(notes, sort_keys=True).encode()).hexdigest()
 
 
-def render(ids, topics):
-    return render_notes(notes_for(ids[:2]), topics)
-
-
-def render_notes(rows, topics):
-    answers = []
-    for key, body in rows.items():
-        if topics == ['moq']:
-            # Keep the complete statement when no sentence independently lists qualifying items.
-            statements = re.split(r'(?<=[.!?])\s+', body)
+def focused_notes(notes, query):
+    """Keep qualifications and exceptions while omitting unrelated follow-on sentences."""
+    focused = {}
+    for key, body in notes.items():
+        statements = re.split(r'(?<=[.!?])\s+', body)
+        if query.get('focus') == 'guarantee':
+            # Keep the guarantee and explicit qualifications. Testing eligibility
+            # in another sentence does not establish a condition of sale.
+            relevant = [
+                s
+                for s in statements
+                if GUARANTEE.search(s)
+                or re.search(
+                    r'\b(?:exceptions?|excludes?|excluded|applies|applied|unless|except|however|only)\b|%',
+                    s,
+                    re.I,
+                )
+                and not re.search(r'\b(?:testing|tests?|tested|m/p/e)\b', s, re.I)
+            ]
+            if relevant:
+                statements = relevant
+        elif query.get('topics') == ['moq']:
             qualified = [
                 s
                 for s in statements
@@ -355,9 +381,35 @@ def render_notes(rows, topics):
                 and not re.search(r'\b(?:that|which) (?:reached|met)\b', s, re.I)
             ]
             if qualified:
-                body = ' '.join(qualified)
-        body = re.sub(r'\bM/P/E\b(?: testing)?', 'mass, purity and endotoxin testing', body, flags=re.I)
-        body = re.sub(r'\bMOQ\b', 'the minimum order quantity', body, flags=re.I)
-        body = re.sub(r'\bthe the minimum', 'the minimum', body, flags=re.I)
-        answers.append(f'{body}\n— Admin note #{key}')
-    return '\n\n'.join(answers) or 'I don’t have a published admin note about that.'
+                statements = qualified
+        elif query.get('topics') == ['coverage']:
+            coverage = [s for s in statements if re.search(TOPICS['coverage'], MPE.sub('m/p/e', norm(s)))]
+            if coverage:
+                statements = coverage
+        focused[key] = ' '.join(statements) or body
+    return focused
+
+
+def render_notes(rows, query):
+    answers = []
+    for body in focused_notes(rows, query).values():
+        body = re.sub(r'(\d+(?:\.\d+)?%) or greater (purity|fill)\b', r'at least \1 \2', body, flags=re.I)
+        body = re.sub(
+            r'^(.{1,60}?GB\s*#?\s*\d+) included a vendor guarantee of ',
+            r'For \1, the vendor guaranteed ',
+            body,
+            flags=re.I,
+        )
+        body = re.sub(
+            r'\bfor items that (?:met|reached) MOQ\b',
+            'for items that met the minimum order quantity',
+            body,
+            flags=re.I,
+        )
+        body = re.sub(
+            r'\bM\s*/?\s*P\s*/?\s*E\b(?: testing)?', 'mass, purity and endotoxin testing', body, flags=re.I
+        )
+        body = re.sub(r'\b(?:the )?MOQ\b', 'the minimum order quantity', body, flags=re.I)
+        if body not in answers:
+            answers.append(body)
+    return '\n\n'.join(answers) or 'I don’t have enough information to answer that yet.'

@@ -39,6 +39,9 @@ def current(workflow):
     if report_digest:
         from .report_answer import digest, evidence
 
+        sources = workflow['context'].get('report_sources')
+        if sources:
+            fresh.context['report_sources'] = sources
         return (workflow['text'].endswith('\n\n' + fresh.text) and fresh.context == workflow['context']
                 and [list(link) for link in fresh.links] == workflow['links']
                 and digest(evidence(fresh)) == report_digest)

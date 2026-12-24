@@ -507,6 +507,7 @@ def test_report_before_quality_answer(market):
         ]
         result = ask('s', 'tg:1', prompt, mentioned=True)
         assert '5.03%' in result.text and 'provide' not in result.text
+        assert 'Admin note' not in result.text and result.context['report_sources'] == [1]
         assert 'R30 Flash Buy' in result.text and '31.51 mg' in result.text and len(result.links) == 2
         data = json.loads(model.call_args.args[0])
         assert '99.90%' in data['reports'][0]['published']
@@ -551,3 +552,74 @@ def test_quality_invalid_answer_and_withdrawal(market):
         model.side_effect = withdraw
         changed = ask('s', 'tg:1', 'Is that good?', reply=1)
         assert 'changed' in changed.text and '31.51' not in changed.text and not changed.links
+
+
+def test_guarantees_and_followup_use_distinct_evidence(market):
+    import json
+    from app.bot_facts import publish
+    from app.models import User
+
+    note = (
+        'Shed GB#3 included a vendor guarantee of at least 98% purity and at least 90% fill '
+        'for items that reached MOQ. R30 and 5-Amino-1MQ reached MOQ and were eligible for '
+        'Mass, Purity, and Endotoxin (M/P/E) testing.'
+    )
+    publish(User.query.one(), note)
+    question_text = 'what where the guarantees included in shed GB 3'
+    with patch('app.result_chat._complete') as model:
+        model.side_effect = [
+            '{"action":"fact"}',
+            json.dumps({'answer': note, 'sources': [1]}),
+            '{"action":"fact","continuation":true}',
+            '{"answer":"Yes. Purity was 99.90% and fill was 105.03% of label, both above the guarantees.","sources":[1]}',
+        ]
+        first = ask('s', 'tg:1', question_text, mentioned=True)
+        assert '98%' in first.text and '90%' in first.text and 'minimum order quantity' in first.text
+        assert 'R30' not in first.text and 'testing' not in first.text and 'Admin note' not in first.text
+        assert '5-Amino' not in model.call_args.args[0]
+        assert first.context['query']['cited'] == [1]
+        remember('s', 7, first)
+        second = ask('s', 'tg:1', 'Did R30 meet those guarantees?', reply=7)
+        assert second.text.startswith('Yes.') and '105.03%' in second.text and '31.51 mg' in second.text
+        assert 'Admin note' not in second.text and second.context['report_sources'] == [1]
+        assert 'R30' in json.loads(model.call_args.args[0])['notes']['1']
+    with patch('app.result_chat._parse', side_effect=TimeoutError):
+        fallback = ask('other', 'dc:1', question_text, mentioned=True)
+        assert '98%' in fallback.text and '90%' in fallback.text and 'minimum order quantity' in fallback.text
+        assert 'R30' not in fallback.text and 'Admin note' not in fallback.text
+        assert fallback.context['query']['cited'] == [1]
+
+
+def test_moq_condition_does_not_cross_from_testing_to_guarantee(market):
+    import json
+    from app.bot_facts import publish
+    from app.models import User
+
+    note = (
+        'Shed GB#3 included Mass, Purity, and Endotoxin testing for items that reached MOQ. '
+        'The R30 and 5-Amino-1MQ reached MOQ. The vendor guaranteed 98% or greater purity and 90% or greater fill.'
+    )
+    publish(User.query.one(), note)
+    question_text = 'what where the guarantees included in shed GB 3'
+    with patch('app.result_chat._complete') as model:
+        for bad in [
+            'The vendor guaranteed at least 98% purity and at least 90% fill for items that reached MOQ.',
+            'The vendor guaranteed at least 90% purity and at least 98% fill.',
+            'The vendor guaranteed at least 98% purity and at least 90% fill. — Admin note #1',
+        ]:
+            model.side_effect = ['{"action":"fact"}', json.dumps({'answer': bad, 'sources': [1]})]
+            first = ask('s', 'tg:1', question_text, mentioned=True)
+            assert first.text == 'The vendor guaranteed at least 98% purity and at least 90% fill.'
+            assert 'MOQ' not in model.call_args.args[0] and 'R30' not in model.call_args.args[0]
+            assert first.context['query']['cited'] == [1]
+        remember('s', 9, first)
+        model.side_effect = [
+            '{"action":"search"}',
+            '{"answer":"Yes. Purity was 99.90% and fill was 105.03% of label.","sources":[1]}',
+        ]
+        follow = ask('s', 'tg:1', 'Did R30 meet those guarantees?', reply=9)
+        assert follow.text.startswith('Yes.') and '31.51 mg' in follow.text
+        assert 'MOQ' not in model.call_args.args[0] and '98%' in model.call_args.args[0]
+    with patch('app.result_chat._parse', side_effect=TimeoutError):
+        fallback = ask('other', 'dc:1', question_text, mentioned=True)
+        assert fallback.text == first.text

@@ -36,9 +36,15 @@ In groups enabled for public results, **either a group admin or a linked, active
 
 Facts are public across every enabled chat, including when the admin used a DM. Never publish private results, access codes, personal information or internal instructions. Use up to 600 characters per fact. Use plain text without links or mentions. Deleting a fact removes it from SQL and future answers. It cannot retract already delivered messages or erase backups.
 
-“What testing was performed on Shed GB#3?” can surface mass, purity and endotoxin testing with the minimum order condition. “Which items qualified?” can narrow the reply to the qualifying items. “How did The Shed start?” retrieves the background note. Answers credit the admin note by ID. The configured model can identify the topic. Local code checks the batch, product and wording and quotes the relevant note or sentence. It expands M/P/E and MOQ. For unusual phrasing, use the same terms people use when asking. Keep one subject per fact and resolve conflicting statements in the editor.
+“What testing was performed on Shed GB#3?” can surface mass, purity and endotoxin testing with the minimum order condition. “Which items qualified?” can narrow the reply to the qualifying items. “How did The Shed start?” retrieves the background note. Answers cite the public notes they use. Keep one subject per fact and resolve conflicting statements in the editor.
 
-Ordinary questions never create public facts. Admin notes do not authorize result access, establish certificate availability, supply measured values or teach product aliases. The parser sees the question and limited search context. The app does not send the fact library, certificate files or result records to the provider for this feature.
+## How the assistant answers
+
+- For general questions such as “What does endotoxin testing measure?” the conversation model can give a brief explanation from its training. This is general education and may be inaccurate or out of date.
+- For group questions, the app ranks relevant public notes locally and sends up to six to the configured provider with the question and limited follow-up context. The model combines relevant details and returns source IDs. The app checks citations and numeric claims against the selected notes and checks again for edits or withdrawals. These checks cannot verify every statement. If generation fails, the bot can quote up to two matching notes and logs the failure under `public_fact_answer`.
+- For published results, local code selects records, displays measurements and builds links. A mixed question can receive a separate general explanation beneath the published findings. Neither general knowledge nor public notes establish certificate availability or measured values.
+
+An ordinary question never creates a fact. The initial AI call interprets the question and can include general background. A matched fact question can use one additional call within the same question quota. The provider receives no certificate files or result records from this workflow. Review the provider’s data policies before publishing notes. The 15-minute follow-up state stores compact topic, filter and ID references rather than a conversation transcript.
 
 ## Maintain product identities
 

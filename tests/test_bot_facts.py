@@ -1,10 +1,11 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from app import db
 from app.bot_facts import manage
-from app.models import NotificationConfig, PublicBotFact, User
+from app.models import NotificationConfig, PublicBotFact, PublicResult, User
 from app.result_chat import _answer, ask, remember
 from tests.test_result_chat import app
 
@@ -63,9 +64,18 @@ def test_explicit_learning_and_recall(app):
     assert 'already' in manage('tg', 13, HISTORY)
     with patch('app.result_chat.build_provider') as provider:
         call = provider.return_value.client.with_options.return_value.responses.create
-        call.return_value.output_text = '{"action":"fact"}'
+        call.side_effect = [
+            SimpleNamespace(output_text='{"action":"fact"}'),
+            SimpleNamespace(
+                output_text='{"answer":"The Shed began by testing Barn T30 black caps.","sources":[1]}'
+            ),
+            SimpleNamespace(output_text='{"action":"fact"}'),
+            SimpleNamespace(output_text='{"action":"fact"}'),
+        ]
         answer = ask('s', 'dc:4', 'How did The Shed start?', mentioned=True)
-        assert HISTORY in answer.text and HISTORY not in str(call.call_args)
+        assert 'began by testing' in answer.text and HISTORY not in answer.text
+        assert HISTORY not in str(call.call_args_list[0])
+        assert HISTORY in call.call_args_list[1].kwargs['input']
         assert 'black caps' not in ask('s', 'dc:4', 'what is the MOQ for GB3?', mentioned=True).text
         ask('s', 'dc:4', 'Please remember this for everyone', mentioned=True)
     assert PublicBotFact.query.count() == 1
@@ -152,7 +162,7 @@ def test_scoped_fact_followup_disambiguation_and_ai_topic(app):
         assert 'GHK-Cu' in answer.text and 'Selank' not in answer.text
         assert 'Semax' not in answer.text
         assert 'mass, purity' not in answer.text
-        assert 'GHK-Cu' not in repr(call.call_args)
+        assert 'GHK-Cu' not in repr(call.call_args_list[-2])
         assert ask('two', 'dc:3', 'Which ones qualified?', reply=5) is None
         assert 'Selank' in ask('one', 'dc:2', 'What about GB4?', reply=5).text
 
@@ -288,3 +298,93 @@ def test_discord_server_teaching(app):
     with patch.object(discord_bot, 'APP', app):
         asyncio.run(run())
     assert {row.body for row in PublicBotFact.query} == {TESTING, HISTORY}
+
+
+def test_public_notes_are_context_and_revalidated(app):
+    from app.telegram_result_chat import current
+
+    link()
+    for note in [
+        'Shed GB#3 offered M/P/E testing for items that met MOQ.',
+        'GB#3 Reta and Tirz met MOQ.',
+        'Other GB#3 Semax met MOQ.',
+        'Shed GB#4 Selank met MOQ.',
+        'Shed GB#3 guaranteed 98% purity.',
+    ]:
+        manage('tg', 13, note)
+    with patch('app.result_chat.build_provider') as provider:
+        call = provider.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            SimpleNamespace(output_text='{"action":"fact","topic":"coverage"}'),
+            SimpleNamespace(
+                output_text='{"answer":"Reta and Tirz qualified for mass, purity and endotoxin testing.","sources":[1,2]}'
+            ),
+            SimpleNamespace(output_text='{"action":"fact","continuation":true}'),
+            SimpleNamespace(output_text='{"answer":"The purity guarantee was 98%.","sources":[5]}'),
+        ]
+        initial = ask('scope', 'tg:2', 'What testing was performed on Shed GB3?', mentioned=True)
+        assert initial.text.startswith('Reta and Tirz qualified') and '#1, #2' in initial.text
+        data = json.loads(call.call_args.kwargs['input'])
+        assert set(data['notes']) == {'1', '2'}
+        assert '99.1%' not in str(data)
+        assert 'Reta' not in repr(initial.context)
+        remember('scope', 7, initial)
+        follow = ask('scope', 'tg:2', 'What purity guarantee did they offer?', reply=7)
+        assert '98%' in follow.text and '#5' in follow.text
+        assert json.loads(call.call_args.kwargs['input'])['previous_sources'] == [1, 2]
+        assert 'Semax' not in str(call.call_args) and 'Selank' not in str(call.call_args)
+        workflow = dict(
+            chat='-100', chat_type='group', thread=None, user='2', private=False, lookup=initial.lookup
+        )
+        assert current(workflow)
+        manage('tg', 13, 'forget 2')
+        assert not current(workflow)
+        assert call.call_count == 4
+
+
+def test_invalid_synthesis_stays_local(app):
+    link()
+    manage('tg', 13, HISTORY)
+    with (
+        patch('app.result_chat._parse', return_value={'action': 'fact'}),
+        patch('app.result_chat._complete') as model,
+    ):
+        for raw in [
+            '{"answer":"Invented.","sources":[99]}',
+            '{"answer":"Founded in 1981.","sources":[1]}',
+            '{"answer":"See https://example.org","sources":[1]}',
+            TimeoutError(),
+        ]:
+            model.side_effect = [raw]
+            answer = ask('scope', 'tg:2', 'How did The Shed start?', mentioned=True)
+            assert HISTORY in answer.text and 'Invented' not in answer.text
+
+
+def test_general_and_mixed_questions(app):
+    link()
+    report = PublicResult.query.filter_by(title='Tirz 30 M/P').one()
+    report.item_results = [{'name': 'Purity', 'result': '99.1%'}]
+    db.session.commit()
+    manage('tg', 13, HISTORY)
+    explanation = 'Purity describes the proportion of a sample attributed to the target substance.'
+    with patch('app.result_chat.build_provider') as provider:
+        call = provider.return_value.client.with_options.return_value.responses.create
+        call.return_value.output_text = json.dumps(
+            dict(action='general', topic='purity', explanation=explanation)
+        )
+        general = ask('scope', 'tg:2', 'What is purity?', mentioned=True)
+        assert general.text == explanation and not general.links
+        assert HISTORY not in str(call.call_args) and call.call_count == 1
+        remember('scope', 3, general)
+        call.return_value.output_text = json.dumps(dict(action='search', explanation=explanation))
+        mixed = ask(
+            'scope', 'tg:2', 'What was the purity of Shed GB3 Tirz 30 and what does purity mean?', reply=3
+        )
+        assert '99.1%' in mixed.text and explanation in mixed.text and mixed.links
+        assert '99.1%' not in str(call.call_args)
+        assert explanation not in repr(mixed.context)
+        assert call.call_count == 2
+        call.return_value.output_text = json.dumps(dict(action='general', explanation='Our test showed 87%.'))
+        assert '87%' not in ask('scope', 'tg:2', 'What is purity?', mentioned=True).text
+        call.return_value.output_text = json.dumps(dict(action='general', explanation='Try this.'))
+        assert 'Try this' not in ask('scope', 'tg:2', 'How do I dose it?', mentioned=True).text

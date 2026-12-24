@@ -6,7 +6,8 @@ from unittest.mock import patch
 import pytest
 
 from app.bot_facts import publish, search_terms
-from app.models import User
+from app import db
+from app.models import NotificationConfig, User
 from app.report_answer import interpret
 from app.result_chat import ask, remember
 from app.result_intent import IntentError
@@ -96,6 +97,124 @@ def test_combined_notes(app):
         ans = ask('s', 'u', 'T30 results and registration for Shed GB#3?', mentioned=True)
         assert 'Friday' in ans.text and '99.1%' in ans.text
         assert 'Sunday' not in str(call.call_args.kwargs)
+
+
+@pytest.mark.parametrize('include_report', [False, True])
+def test_synthesis_can_use_all_six_relevant_notes(app, include_report):
+    admin = User.query.one()
+    checks = ['identity', 'purity', 'mass', 'endotoxin', 'appearance', 'labeling']
+    for check in checks:
+        publish(admin, f'Shed GB#3 testing covered {check}.')
+    publish(admin, 'Other GB#3 testing covered moisture.')
+    sources = list(range(1, 7))
+    fact_tool = response('openai', 'admin_facts', {'action': 'fact'})
+    summary = 'The testing covered identity, purity, mass, endotoxin, appearance and labeling.'
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            together(search(), fact_tool) if include_report else fact_tool,
+            response('openai', text=json.dumps({
+                'answer': summary,
+                'sources': sources,
+                'support': {str(key): [1] for key in sources},
+            })),
+        ]
+        question = 'What did Shed GB#3 testing cover?'
+        if include_report:
+            question += ' Also show the T30 results.'
+        answer = ask('s', 'u', question, mentioned=True)
+
+    tool_outputs = [
+        msg['output'] for msg in call.call_args.kwargs['input'] if msg.get('type') == 'function_call_output'
+    ]
+    assert {str(key) for key in sources}.issubset(json.loads(tool_outputs[-1]))
+    assert 'moisture' not in tool_outputs[-1]
+    assert summary in answer.text
+    if include_report:
+        assert '99.1%' in answer.text and answer.context['report_sources'] == sources
+    else:
+        assert answer.context['query']['cited'] == sources
+
+
+def test_parallel_note_lookups_respect_the_shared_limit(app):
+    admin = User.query.one()
+    db.session.add(NotificationConfig(key='qa_limit_facts', value='3'))
+    db.session.commit()
+    for detail in [
+        'Couriers collect samples.',
+        'Couriers return forms.',
+        'Warehouses receive boxes.',
+        'Warehouses verify labels.',
+        'Warehouses record receipts.',
+    ]:
+        publish(admin, detail)
+    courier = response('openai', 'admin_facts', {'action': 'fact', 'semantic_terms': ['couriers']})
+    warehouse = response('openai', 'admin_facts', {'action': 'fact', 'semantic_terms': ['warehouses']})
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            together(courier, warehouse),
+            response('openai', text='{"answer":"Couriers collect samples.","sources":[1]}'),
+        ]
+        answer = ask('s', 'u', 'How does it work?', mentioned=True)
+
+    outputs = [
+        json.loads(msg['output'])
+        for msg in call.call_args.kwargs['input']
+        if msg.get('type') == 'function_call_output'
+    ]
+    assert [len(output) for output in outputs] == [2, 1]
+    assert answer.text == 'Couriers collect samples.'
+
+
+def test_general_definition_and_batch_policy_get_independent_note_lookups(app):
+    admin = User.query.one()
+    db.session.add(NotificationConfig(key='qa_limit_facts', value='2'))
+    db.session.commit()
+    publish(admin, 'Endotoxin can be measured using a dedicated assay.')
+    publish(admin, 'Endotoxin is a bacterial component.')
+    publish(admin, 'Shed GB#3 tested for endotoxin on qualifying items.')
+    publish(admin, 'Other GB#3 tested for endotoxin on every item.')
+    definition = response('openai', 'admin_facts', {
+        'action': 'fact', 'fact_scope': 'general', 'terms': ['endotoxin'],
+    })
+    policy = response('openai', 'admin_facts', {'action': 'fact'})
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            together(definition, policy),
+            response('openai', text=json.dumps({
+                'answer': 'The batch tested for endotoxin on qualifying items. Endotoxin is a bacterial component.',
+                'sources': [2, 3],
+                'support': {'2': [1], '3': [1]},
+            })),
+        ]
+        question = 'Did Shed GB#3 test qualifying items, and what is endotoxin?'
+        answer = ask('s', 'u', question, mentioned=True)
+
+    outputs = [
+        json.loads(msg['output'])
+        for msg in call.call_args.kwargs['input']
+        if msg.get('type') == 'function_call_output'
+    ]
+    assert set(outputs[0]) == {'2'}
+    assert set(outputs[1]) == {'3'}
+    assert answer.context['query']['tags'] == ['shed gb 3']
+    assert answer.context['query']['cited'] == [2, 3]
+
+
+def test_explicit_mpe_uses_the_existing_coverage_index(app):
+    publish(User.query.one(), 'M/P/E is shorthand for mass, purity and endotoxin.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'fact', 'fact_scope': 'general'}),
+            response('openai', text='{"answer":"It means mass, purity and endotoxin.","sources":[1]}'),
+        ]
+        answer = ask('s', 'u', 'What is M/P/E?', mentioned=True)
+
+    assert answer.text == 'It means mass, purity and endotoxin.'
+    assert answer.context['query']['cited'] == [1]
 
 
 def test_no_numeric_reassignment():
@@ -417,6 +536,61 @@ def test_native_fact_word_forms(app, term, stored):
         answer = ask('s', 'dc:2', f'What is a {term}?', mentioned=True)
         assert note in str(call.call_args.kwargs['input'])
         assert answer.context['query']['cited'] == [1]
+
+
+@pytest.mark.parametrize('question', ["Who's your deputy?", 'Who are your deputies?'])
+def test_planner_can_ground_an_informal_question_in_public_notes(app, question):
+    note = 'Wren and Juniper1 are your deputies and Finch is your courier.'
+    publish(User.query.one(), note)
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'fact'}),
+            response('openai', text=json.dumps({
+                'answer': 'Wren and Juniper1 are my deputies!',
+                'sources': [1],
+                'support': {'1': [1]},
+            })),
+        ]
+        answer = ask('s', 'dc:1', question, mentioned=True)
+
+    plan, synthesis = [call.kwargs for call in call.call_args_list]
+    assert json.loads(plan['input'])['context']['matches_public_note_vocabulary'] is True
+    assert note not in plan['input']
+    evidence = next(msg for msg in synthesis['input'] if msg.get('type') == 'function_call_output')
+    assert json.loads(evidence['output']) == {'1': [note]}
+    assert answer.text == 'Wren and Juniper1 are my deputies!'
+
+
+def test_failed_informal_synthesis_does_not_send_the_note_as_a_reply(app):
+    publish(User.query.one(), 'Wren is your archivist and Finch is your courier.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [response('openai', 'admin_facts', {'action': 'fact'}), TimeoutError()]
+        answer = ask('s', 'tg:1', "Who's your archivist?", mentioned=True)
+
+    assert 'Please try again' in answer.text
+    assert 'Wren' not in answer.text and 'Finch' not in answer.text
+    assert answer.context['query']['cited'] == []
+
+
+def test_planner_can_switch_from_an_unresolved_report_lookup_to_notes(app):
+    publish(User.query.one(), 'Lantern is our nickname for the volunteer help desk.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            search(),
+            response('openai', 'admin_facts', {'action': 'fact'}),
+            response('openai', text=json.dumps({
+                'answer': 'Lantern is what we call the volunteer help desk.',
+                'sources': [1],
+                'support': {'1': [1]},
+            })),
+        ]
+        answer = ask('s', 'dc:1', 'What is Lantern?', mentioned=True)
+
+    assert answer.text == 'Lantern is what we call the volunteer help desk.'
+    assert call.call_count == 3
 
 
 @pytest.mark.parametrize('plan', ['{"action":"general","topic":"lab calibration"}', '{"action":"general"}'])

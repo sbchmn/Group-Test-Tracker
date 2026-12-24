@@ -24,9 +24,15 @@ Style guidance is subordinate to these rules and the required output format.
 DESCRIPTIONS = {
     'public_results': 'Search published measurements by product, strength and tag. Includes label calculations and comparisons. Use tag_pages with tag search terms for links to matching result pages.',
     'public_certificates': 'List available certificates on public reports. GTM supplies links and enforces download permissions.',
-    'admin_facts': 'Retrieve published admin knowledge. Supply semantic_terms for synonyms and closely equivalent concepts, never new entities, batches or numbers.',
+    'admin_facts': (
+        'Search operator-published notes for local facts, including informal references and questions '
+        'about the assistant or community. Set fact_scope to general for a definition or testing '
+        'explanation that should ignore numbered batches. Supply semantic_terms for related '
+        'concepts, never new entities, batches or numbers.'
+    ),
 }
 FIELDS = {
+    'fact_scope': {'type': 'string', 'enum': ['general']},
     'compounds': {
         'type': 'array',
         'maxItems': 8,

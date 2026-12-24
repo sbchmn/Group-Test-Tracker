@@ -37,7 +37,12 @@ Use semantic_terms on admin_facts to include synonyms for the question's key con
   Conversation wording alone does not imply retaining a product. Resolve references using
   the supplied context. Never supply result IDs, omitted IDs or inferred batch numbers.
 - public_certificates: certificate availability for matching published reports, no file contents.
-- admin_facts: relevant published background, local terminology, events, policies and expectations.
+- admin_facts: operator-published knowledge on any topic, including community language, informal
+  references, facts about the assistant or community, events and policies.
+  For a general definition or testing explanation, use fact_scope=general and put the exact subject
+  phrases from the question in terms. Use semantic_terms for related technical vocabulary. When the
+  question also asks about a numbered batch, make a second admin_facts call for that batch without
+  fact_scope so its policy is retrieved independently.
 Community context: A buy is a group purchasing event. GB, group buy and buy are synonyms.
 Flash Buys and AirDrops are types of group buy. Flash Buy reports share one "Flash Buy"
 tag across products and dates. An event, its results page, and the individual reports on it
@@ -52,6 +57,9 @@ a numbered event from a product code or date. A follow-up may change scope or to
 For interpreting whether a result meets a stated requirement request BOTH public_results and admin_facts.
 For definitions and unfamiliar community vocabulary, check admin_facts using the user's own
 terms even if a familiar meaning exists elsewhere. Do not assume an unrelated domain.
+If matches_public_note_vocabulary is true, check admin_facts before treating an informal or
+ambiguous question as unrelated or asking for report filters. A vocabulary match is only a lead.
+Use the lookup to decide whether the notes actually answer the question.
 For explanations requiring no local evidence return a general action. Do not use general knowledge for local claims.
 GTM executes the validated action, applies visibility rules and supplies the evidence to an answer step.
 Choose one action from this catalog:
@@ -194,6 +202,10 @@ def validate(raw):
         if data['result_scope'] not in RESULT_SCOPES:
             raise IntentError('invalid_result_scope')
         out['result_scope'] = data['result_scope']
+    if 'fact_scope' in data:
+        if data['fact_scope'] != 'general':
+            raise IntentError('invalid_fact_scope')
+        out['fact_scope'] = data['fact_scope']
     if 'lookups' in data:
         lookups = data['lookups']
         if (

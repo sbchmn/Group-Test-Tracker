@@ -497,6 +497,11 @@ def _review(q, cat):
 def _answer(query, config, selected=None, background='', clarification=None):
     cat = configured(config)
     q = dict(query)
+    # A standalone listing has no findings to interpret. Keep the original page
+    # size for existing buttons, including those from a mixed fact/list answer.
+    if q.get('action') == 'list' and (q.get('offset') or 'admin_facts' not in q.get('lookups', [])):
+        if q.pop('interpret_results', False):
+            q.setdefault('report_limit', 4)
     review = _review(q, cat) if q.get('review') else ''
     q.pop('review', None)
     answer = _combined(q, config, cat) if 'parts' in q else _search(q, config, cat)
@@ -520,7 +525,49 @@ def _add_background(answer, explanation):
             answer.lookup['background'] = explanation
 
 
+def _page_directory(q, config):
+    # One row per visible tag with a published result. No attachment or report bodies.
+    rows = (
+        eligible().join(PublicResult.tags).filter(VISIBLE)
+        .with_entities(Tag.id, Tag.name).distinct().order_by(Tag.name, Tag.id).yield_per(64)
+    )
+    offset = q.get('offset', 0)
+    page = []
+    total = 0
+    for key, name in rows:
+        normalized = norm(name)
+        if any(contains(normalized, term) for term in q.get('exclusions', [])):
+            continue
+        if q['tags'] and not any(contains(normalized, term) for term in q['tags']):
+            continue
+        if offset <= total < offset + 8:
+            page.append((key, name))
+        total += 1
+    if not page:
+        return Answer('No matching public tag pages are available.', status='empty', context={'query': q})
+    end = offset + len(page)
+    answer = Answer(
+        f'Public tag result pages ({offset + 1}–{end} of {total})',
+        context={'query': q},
+    )
+    for key, name in page:
+        url = public_url('main.tag_results', config=config, fallback=False, tag_id=key)
+        if url:
+            answer.links.append((name, url))
+        else:
+            answer.text += '\n' + name
+    if not answer.links:
+        answer.text += '\nResult links are unavailable. Ask an administrator to configure the public service URL.'
+    if end < total:
+        choice = f'page:{end}'
+        answer.choices = [('More pages', choice)]
+        answer.context['allowed'] = {choice: 'More pages'}
+    return answer
+
+
 def _search(q, config, cat):
+    if q.get('action') == 'tag_pages':
+        return _page_directory(q, config)
     if 'facts' in q:
         notes = bot_facts.notes_for(q['facts'][:2])
         q['cited'] = list(notes)
@@ -615,9 +662,7 @@ def _search(q, config, cat):
         strengths = sorted({p['strength'] for _, p in matches if p['strength']})
         if len(strengths) > 1:
             return _choices(q, 'strength', dict(enumerate(strengths)), 'Which strength?')
-    limit = 8 if action == 'list' else 4
-    if q.get('interpret_results'):
-        limit = q.get('report_limit', 4)
+    limit = q.get('report_limit', 8 if action == 'list' and not q.get('interpret_results') else 4)
     offset = q.get('offset', 0)
     shown = matches[offset : offset + limit]
     if not shown:
@@ -1165,6 +1210,13 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
     ):
         turn.event('Refinement declined', reason='filter_conflict')
         return _recheck(turn.initial_answer, config)
+    if any(q.get('action') == 'tag_pages' for q in queries):
+        if len(queries) == 1 and not fact_calls:
+            return _answer(queries[0], config)
+        return _resolve(
+            question, Answer('Choose a page directory or a detailed lookup.', status='clarify'),
+            queries, config, turn,
+        )
     if len(queries) > turn.limits['reports']:
         return _resolve(
             question,

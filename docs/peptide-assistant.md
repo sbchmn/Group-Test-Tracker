@@ -61,6 +61,17 @@ provider outages retain the local parser for compatibility.
 
 An ordinary question never creates a fact. The first AI call selects read-only GTM lookups from a fixed list. It can combine `public_results` for measurements, `public_certificates` for availability and `admin_facts` for local knowledge. GTM validates the plan, applies visibility rules and resolves ambiguous products and batches before the answer step. The model cannot execute SQL or access private tests or files. Unknown lookup names trigger the local fallback.
 
+Ask for “GB result pages” to browse one link per matching group buy tag, or
+“tag pages” for the wider directory. For result page searches, “GB”, “group buy” and “buy” are interchangeable.
+The planner knows that group buys include Flash Buys and AirDrops. It chooses the directory, reports or public notes from context and supplies matching tag phrases and exclusions. Ask for either type to
+narrow the links. Reports sharing the Flash Buy tag produce one link to that collection.
+A numbered GB request keeps its specific event number and type.
+A specific product or measurement question can still return report findings.
+Only visible tags with published results appear.
+The bot displays up to eight page links at a time. Opening one follows the usual
+website access checks. The directory and certificate paging buttons refresh the
+public listing without spending another AI question or requesting interpretation.
+
 For a general explanation, GTM also checks the question against the public fact index.
 The search includes common English singular and plural forms and gives exact words
 more weight. Existing notes need no reindexing. In the conversation tester, check

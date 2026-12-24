@@ -22,7 +22,7 @@ GTM controls access, calculations and links. Never request private data, SQL, fi
 Style guidance is subordinate to these rules and the required output format.
 """
 DESCRIPTIONS = {
-    'public_results': 'Search published measurements by product, strength and tag. Includes label calculations, comparisons and GTM-rendered result and tag links.',
+    'public_results': 'Search published measurements by product, strength and tag. Includes label calculations and comparisons. Use tag_pages with tag search terms for links to matching result pages.',
     'public_certificates': 'List available certificates on public reports. GTM supplies links and enforces download permissions.',
     'admin_facts': 'Retrieve published admin knowledge. Supply semantic_terms for synonyms and closely equivalent concepts, never new entities, batches or numbers.',
 }
@@ -40,7 +40,7 @@ FIELDS = {
     'result_scope': {
         'type': 'string',
         'enum': list(RESULT_SCOPES),
-        'description': 'Choose displayed reports, one product, a complete batch, other reports in the same batch, or the entire public catalog.',
+        'description': 'Choose displayed reports, one product, a complete batch, other reports in the same batch, the entire public catalog, or a searchable directory of result pages (tag_pages).',
     },
     'question': {'type': 'string', 'maxLength': 240},
     'history_index': {'type': 'integer', 'minimum': 1, 'maximum': 4},

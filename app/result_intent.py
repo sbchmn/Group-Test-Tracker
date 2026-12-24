@@ -276,7 +276,9 @@ SEARCH_WORDS = frozenset(
     'do you we have has got there is can i find me give get please what which any about how did '
     'show list results result reports report coa coas certificates certificate for from of the a an '
     'are were available public published in on at all links link latest previous batch compare and vs '
-    'versus turn out endo endotoxin m/p purity net content identity mass look quality good'.split()
+    'versus turn out endo endotoxin m/p purity net content identity mass look quality good '
+    'thanks thank could would was tell also check whether details findings readings measurements '
+    'values numbers it its that this those these them one same just only'.split()
 )
 
 
@@ -350,18 +352,21 @@ def interpret(text, parsed, ai, cat, context):
             )
         )
     )
-    # An explicit uncatalogued subject starts a fresh lookup, even if the
-    # request also contains a detail word that ordinarily implies a follow-up.
-    if follow and findings and not hits and not batches and not AMOUNT.search(text):
-        terms = [ai.get('alias', ''), *ai.get('terms', [])]
-        if any(
-            term
-            and contains(text, norm(term))
-            and not wants_findings(norm(term))
-            and not set(norm(term).split()) & SEARCH_WORDS
-            for term in terms
-        ) or re.search(r'\b\d+\s*[a-z]{2,}\b', text):
-            follow = False
+    # Resolve explicit search subjects before inheriting an old product or
+    # strength. The planner may supply no terms, even on a valid tool call.
+    if not hits and ALL.fullmatch(text) and (not follow or re.search(r'\b(?:all|every)\b', text)):
+        return {'action': 'list', 'all': True}
+    if follow and not hits and not context.get('restored_topic') and not (older or newer):
+        subject = discover(text, ai, batches)
+        if subject and not any(contains(text, word) for word in ORDINAL):
+            phrase = subject['discovery']
+            hints = [ai.get('alias', ''), *ai.get('terms', [])]
+            if (
+                any(product_words(term) == phrase for term in hints)
+                or (re.search(r'\d', phrase) and not re.fullmatch(r'\d+ s', phrase))
+                or re.search(r'\b(?:results?|certificates?|coas?|reports?) for\b', text)
+            ):
+                follow = False
     q = {k: previous[k] for k in FILTERS if follow and k in previous}
     if follow and context.get('allowed'):
         for choice, label in context['allowed'].items():
@@ -524,8 +529,6 @@ def interpret(text, parsed, ai, cat, context):
                 q['tags'] = [norm(tag)]
                 break
     if not hits and not any(q.get(k) for k in ('name', 'selection', 'discovery')):
-        if ALL.fullmatch(text):
-            return {'action': 'list', 'all': True}
         options = suggest(text, ai, cat)
         if options:
             q['options'] = options
@@ -535,7 +538,7 @@ def interpret(text, parsed, ai, cat, context):
                 return {}
             if discovery:
                 q.update(discovery)
-                if not batches and q.get('tags') == [discovery['discovery']]:
+                if not batches and [product_words(t) for t in q.get('tags', [])] == [discovery['discovery']]:
                     q.pop('tags')
             elif not q.get('tags'):
                 return {}

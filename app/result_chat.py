@@ -401,6 +401,9 @@ def _missing(q, cat):
                 broader.pop('tag_id', None)
             if _lookup(broader, cat):
                 return _choices(q, 'drop', {key: labels[key]}, prompt)
+    # An unmatched free-text phrase is not a verified product to remember.
+    if q.get('discovery'):
+        return Answer(prompt)
     return Answer(prompt, context={'query': q})
 
 

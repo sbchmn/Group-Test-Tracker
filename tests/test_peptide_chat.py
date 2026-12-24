@@ -750,14 +750,24 @@ def test_findings_followup_preserves_complementary_reports(app):
     assert details.links == menu.links
 
 
-def test_new_result_subject_replaces_displayed_report(app):
+@pytest.mark.parametrize(
+    'payload', ['{"action":"search","terms":["Delta 42"]}', '{"action":"search","continuation":true}', 'bad']
+)
+def test_new_result_subject_replaces_displayed_report(app, payload):
     first = question('T30 from Shed GB3')
     remember('s', 1, first)
-    db.session.add(
-        PublicResult(title='Delta-42', created_by=1, item_results=[{'name': 'Identity', 'result': 'Confirmed'}])
+    row = PublicResult(
+        title='Delta-42 20mg', created_by=1, item_results=[{'name': 'Identity', 'result': 'Confirmed'}]
     )
+    db.session.add(row)
+    apply_tags_to_record(row, 'Shed GB#3')
     db.session.commit()
-    answer = question(
-        'Any results available for Delta 42?', '{"action":"search","terms":["Delta 42"]}', reply=1
-    )
-    assert 'Confirmed' in answer.text and 'Tirz' not in answer.text
+    for prompt in (
+        'Any results available for Delta 42?',
+        'Any Delta 42 20mg results?',
+        'Any Delta 42 results from Shed GB3?',
+    ):
+        answer = question(prompt, payload, reply=1)
+        assert 'Confirmed' in answer.text and 'Tirz' not in answer.text
+    miss = question('Any Delta 42 30mg results from Shed GB3?', payload, reply=1)
+    assert not miss.links and not miss.context

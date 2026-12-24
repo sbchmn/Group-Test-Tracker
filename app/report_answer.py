@@ -82,7 +82,7 @@ def evidence(answer):
                     score += 2
                 ranked.append((score, row.id, row.body))
                 ranked.sort(reverse=True)
-                del ranked[3:]
+                del ranked[answer.context['query'].get('fact_limit', 3) :]
             notes = {key: body for _, key, body in ranked}
     return {'reports': answer.reports, 'notes': notes}
 

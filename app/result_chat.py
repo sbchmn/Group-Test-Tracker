@@ -8,6 +8,8 @@ from datetime import datetime, timedelta
 from sqlalchemy import case
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 
+from . import assistant_memory, assistant_tools
+from .assistant_runtime import Turn, active, limits
 from . import bot_facts, db, report_answer
 from .models import NotificationConfig, PublicResult, ResultAttachment, ResultChatState
 from .peptides import AMOUNT, BATCH, amount, configured, contains, norm
@@ -84,19 +86,27 @@ def _reserve(user, config):
 
 def remember(scope, message_id, answer, *, commit=True):
     if message_id and answer.context:
-        db.session.add(
-            ResultChatState(
-                key=f'reply:{scope}:{message_id}',
-                context={**answer.context, 'private': answer.private},
-                expires_at=datetime.utcnow() + timedelta(minutes=15),
-            )
+        state = ResultChatState(
+            key=f'reply:{scope}:{message_id}',
+            context={**answer.context, 'private': answer.private},
+            expires_at=datetime.utcnow() + timedelta(minutes=15),
         )
+        db.session.add(state)
         if commit:
+            snapshot = assistant_memory.snapshot(state)
             db.session.commit()
+            assistant_memory.cache_exchange(scope, snapshot)
 
 
 def _parse(question, model, *, hints, settings):
-    return validate(_complete(question, model, PROMPT + json.dumps(hints), settings))
+    plan = validate(_complete(question, model, PROMPT + json.dumps(hints), settings))
+    turn = active.get()
+    if turn and not turn.pending:
+        requested = plan.get('lookups', [])
+        if len(requested) > turn.limits['tools']:
+            raise IntentError('tool_budget')
+        turn.stats['tools'] += len(requested)
+    return plan
 
 
 def _complete(question, model, prompt, settings):
@@ -104,23 +114,31 @@ def _complete(question, model, prompt, settings):
     config['model'] = model or config['model']
     # Release the settings read transaction before waiting for network I/O.
     db.session.commit()
-    client = build_provider(config).client.with_options(timeout=10)
-    messages = [{'role': 'user', 'content': question}]
-    if config['name'] == 'anthropic':
-        response = client.messages.create(
-            model=config['model'], system=prompt, messages=messages, max_tokens=650
+    turn = active.get() or Turn()
+    if turn.stats['calls'] >= turn.limits['calls'] or turn.remaining() <= 0:
+        raise IntentError('call_budget')
+    turn.stats['calls'] += 1
+    turn.stats['missing_usage'] += 1
+    turn.stats.update(provider=config['name'], model=config['model'])
+    client = build_provider(config).client.with_options(timeout=min(10, turn.remaining()), max_retries=0)
+    try:
+        return assistant_tools.complete(client, config, turn, question, prompt)
+    except Exception as exc:
+        # Some text-only models reject tool registration before generation.
+        # Retry only an explicit capability rejection, never a timeout or 429.
+        if not (
+            prompt.startswith(PROMPT)
+            and getattr(exc, 'status_code', None) in (400, 422)
+            and 'tool' in str(exc).lower()
+            and re.search(r'not support|unsupported|does not allow', str(exc), re.I)
+        ):
+            raise
+        _ai_fallback(settings, 'public_result_parser', IntentError('tools_unsupported'))
+        fallback = prompt.replace(
+            'Use native tools for local evidence, one call per source.',
+            'Return JSON only. Use a lookups array of source names and one action for the whole question.',
         )
-        raw = response.content[0].text
-    elif config['name'] == 'xai':
-        response = client.chat.completions.create(
-            model=config['model'], messages=[{'role': 'system', 'content': prompt}, *messages], max_tokens=650
-        )
-        raw = response.choices[0].message.content
-    else:
-        raw = client.responses.create(
-            model=config['model'], instructions=prompt, input=question, store=False, max_output_tokens=600
-        ).output_text
-    return raw
+        return _complete(question, model, fallback, settings)
 
 
 FACT_PROMPT = (
@@ -147,6 +165,8 @@ def _compose_fact(question, query, notes, prior, config):
         'previous_sources': [key for key in prior.get('cited', []) if key in notes],
         'notes': bot_facts.sentences(notes),
     }
+    if active.get():
+        active.get().event('Retrieved public notes', evidence=data)
     raw = _complete(json.dumps(data, ensure_ascii=False), config.get('qa_model'), FACT_PROMPT, config)
     try:
         result = json.loads(raw)
@@ -204,6 +224,14 @@ def _compose_fact(question, query, notes, prior, config):
 
 
 def _ai_fallback(config, operation, exc):
+    turn = active.get()
+    if turn:
+        turn.stats['fallbacks'] += 1
+        turn.event(
+            'Fallback',
+            operation=operation,
+            reason=str(exc) if isinstance(exc, IntentError) else type(exc).__name__,
+        )
     provider = (config.get('result_analysis_provider') or 'openai').strip().lower()
     if provider not in PROVIDERS:
         provider = 'openai'
@@ -220,6 +248,8 @@ def _ai_fallback(config, operation, exc):
 def _fact_answer(question, query, notes, prior, config):
     try:
         text, cited = _compose_fact(question, query, notes, prior, config)
+    except assistant_tools.MoreEvidence:
+        raise
     except Exception as exc:
         _ai_fallback(config, 'public_fact_answer', exc)
         if bot_facts.MPE.search(norm(question)):
@@ -455,6 +485,8 @@ def _search(q, config, cat):
         if len(strengths) > 1:
             return _choices(q, 'strength', dict(enumerate(strengths)), 'Which strength?')
     limit = 8 if action == 'list' else 4
+    if q.get('interpret_results'):
+        limit = q.get('report_limit', 4)
     offset = q.get('offset', 0)
     shown = matches[offset : offset + limit]
     if not shown:
@@ -572,6 +604,8 @@ def _general_answer(question, ai, prior, config):
             )
         ):
             raise IntentError('invalid_general_answer')
+    except assistant_tools.MoreEvidence:
+        raise
     except Exception as exc:
         _ai_fallback(config, 'public_general_answer', exc)
         return Answer('I couldn’t verify a general explanation right now. Please try again later.')
@@ -584,6 +618,8 @@ def _report_answer(question, answer, config):
     if not answer.reports:
         return answer
     data = report_answer.evidence(answer)
+    if active.get():
+        active.get().event('Retrieved published reports', evidence=data)
     try:
         raw = _complete(
             json.dumps(
@@ -594,6 +630,8 @@ def _report_answer(question, answer, config):
             config,
         )
         summary, cited = report_answer.interpret(raw, data)
+    except assistant_tools.MoreEvidence:
+        raise
     except Exception as exc:
         _ai_fallback(config, 'public_report_answer', exc)
         cited = []
@@ -620,20 +658,51 @@ ASSESS = re.compile(
 )
 
 
-def ask(scope, user, question='', reply=None, choice=None, mentioned=False):
+def ask(scope, user, question='', reply=None, choice=None, mentioned=False, *, trace=None):
+    turn = Turn(trace)
+    token = active.set(turn)
+    try:
+        answer = _ask(scope, user, question, reply, choice, mentioned)
+        if answer:
+            turn.event(
+                'Delivery',
+                query=answer.context.get('query'),
+                result_ids=answer.context.get('ids', []),
+                validation='local fallback' if turn.stats['fallbacks'] else 'completed',
+            )
+        return answer
+    finally:
+        active.reset(token)
+        try:
+            turn.finish()
+        except (OSError, ValueError, TypeError):
+            from flask import current_app
+
+            current_app.logger.warning('Assistant usage recording unavailable')
+
+
+def _ask(scope, user, question, reply, choice, mentioned):
     state = None
     now = datetime.utcnow()
+    prefetched = None
+    # Column rows survive the quota commit without ORM refresh queries.
+    states = db.session.query(ResultChatState.key, ResultChatState.expires_at, ResultChatState.context)
     if reply:
-        state = db.session.get(ResultChatState, f'reply:{scope}:{reply}')
+        state = states.filter(ResultChatState.key == f'reply:{scope}:{reply}').first()
     elif mentioned:
-        state = (
-            ResultChatState.query.filter(
+        cached = assistant_memory.redis_url()
+        recent = (
+            states.filter(
                 ResultChatState.expires_at > now,
                 ResultChatState.key.startswith(f'reply:{scope}:', autoescape=True),
             )
             .order_by(ResultChatState.expires_at.desc())
-            .first()
+            .limit(1 if cached else 4)
+            .all()
         )
+        state = recent[0] if recent else None
+        if not cached:
+            prefetched = recent[1:]
     context = state.context if state and state.expires_at > datetime.utcnow() else {}
     if context and ('action' not in context.get('query', {}) or 'terms' in context['query']):
         context = {}
@@ -646,6 +715,14 @@ def ask(scope, user, question='', reply=None, choice=None, mentioned=False):
     config = dict(db.session.query(key, NotificationConfig.value).filter(db.or_(*filters)).all())
     if config.get('qa_enabled') != 'true' or not entitlement_enabled('result_analysis'):
         return None
+    turn = active.get()
+    turn.settings = config
+    turn.limits = limits(config)
+    cutoff = assistant_memory.cutoff(turn.limits['minutes'])
+    if state and not choice and (state.expires_at <= cutoff or not turn.limits['messages']):
+        context = {}
+        if not mentioned:
+            return None
     if choice:
         answer = _answer(select(context, choice), config)
         if answer.reports and _reserve(user, config):
@@ -670,7 +747,14 @@ def ask(scope, user, question='', reply=None, choice=None, mentioned=False):
             and not db.session.scalar(eligible().filter(PublicResult.id.in_(context['ids'])).exists().select())
         ):
             prior = {}
+            context = {'private': context.get('private')}
+        history = (
+            assistant_memory.history(scope, state, turn.limits['messages'] // 2, cutoff, prefetched)
+            if prior
+            else []
+        )
         hints = {
+            'recent_newest_first': history,
             'explicit': parsed,
             'prior': {
                 k: prior[k] for k in ('name', 'strength', 'form', 'report', 'action', 'topics') if k in prior
@@ -681,7 +765,17 @@ def ask(scope, user, question='', reply=None, choice=None, mentioned=False):
         except Exception as exc:
             _ai_fallback(config, 'public_result_parser', exc)
             ai = {}
-        answer = _local_answer(question, text, parsed, ai, cat, context, prior, config)
+        index = ai.get('history_index', 1)
+        if 1 < index <= len(history) and not parsed['hits'] and not BATCH.search(text):
+            prior = {**history[index - 1]['subject'], 'action': history[index - 1]['action']}
+            context = {'query': prior, 'private': context.get('private')}
+            ai['continuation'] = True
+        turn.event('Validated intent', plan=ai)
+        try:
+            answer = _local_answer(question, text, parsed, ai, cat, context, prior, config)
+        except assistant_tools.MoreEvidence:
+            ai = validate(json.dumps(turn.plan))
+            answer = _local_answer(question, text, parsed, ai, cat, context, prior, config)
     answer.private = config.get('qa_private') == 'true' or bool(context.get('private'))
     return answer
 
@@ -730,6 +824,10 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
         if reports:
             query['lookups'] = sorted(lookups)
         query['interpret_results'] = True
+        if active.get() and active.get().limits['reports'] != 4:
+            query['report_limit'] = active.get().limits['reports']
+        if active.get() and active.get().limits['facts'] < 3:
+            query['fact_limit'] = active.get().limits['facts']
         if not follow_up and not re.search(r'\b(?:purity|net content|mass|appearance|sterility)\b', text):
             query.pop('finding', None)
     if (

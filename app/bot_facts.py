@@ -7,6 +7,7 @@ from hashlib import sha256
 from sqlalchemy.exc import IntegrityError
 
 from . import db
+from .assistant_runtime import active
 from .models import BotFactTerm, PublicBotFact, User
 from .peptides import BATCH, norm
 from .result_intent import IntentError
@@ -275,7 +276,15 @@ def lookup(text, cat, context, ai):
     ranked = []
     # A topic is a ranking signal within a batch. Coverage and qualifying
     # products, for example, can be published in separate notes.
-    candidates = _candidates(batch, topics, terms, requested, cat)
+    # Semantic expansion is supplied by the planner in the same call. Restrict
+    # expansion to words, never identifiers, numbers or additional products.
+    semantic = set()
+    if action == 'fact':
+        for phrase in ai.get('semantic_terms', [])[:6]:
+            if re.fullmatch(r'[a-zA-Z ]{3,50}', phrase) and not cat.parse(norm(phrase))['hits']:
+                semantic.update(tokens(norm(phrase)))
+    semantic -= terms
+    candidates = _candidates(batch, topics, terms | semantic, requested, cat)
     if previous and not batch and not requested and not topics and not (terms - {'else', 'more'}):
         candidates = db.session.query(PublicBotFact.id, PublicBotFact.body).filter(
             PublicBotFact.id.in_(previous)
@@ -307,6 +316,7 @@ def lookup(text, cat, context, ai):
             for a in requested
         ):
             continue
+        related = semantic & tokens(body)
         overlap = terms & tokens(body)
         if group and group_name(body) == group:
             overlap.add('matched group')
@@ -315,13 +325,13 @@ def lookup(text, cat, context, ai):
             or topics
             or row.id in previous
             or (action == 'fact' and requested)
-        ) and (not overlap or (action != 'fact' and len(overlap) < min(2, len(terms)))):
+        ) and (not (overlap or related) or (action != 'fact' and len(overlap) < min(2, len(terms)))):
             continue
         if 'origin' in topics and not (
             overlap - {'history', 'origins', 'start', 'started', 'founded'} or requested or batch
         ):
             continue
-        score = 4 * len(matched) + len(overlap) + int(row.id in previous)
+        score = 4 * len(matched) + min(2, len(related)) * 0.75 + len(overlap) + int(row.id in previous)
         if guarantee_only and GUARANTEE.search(body):
             score += 4
         # Model-proposed search terms can boost matches, never broaden the candidate set.
@@ -332,7 +342,7 @@ def lookup(text, cat, context, ai):
             score -= 10
         ranked.append((score, row.id, row.body))
         ranked.sort(reverse=True)
-        del ranked[6:]
+        del ranked[active.get().limits['facts'] if active.get() else 6 :]
     if not ranked:
         return ({'action': 'fact', 'facts': []}, {}) if topics or policy or action == 'fact' else None
     if guarantee_only:

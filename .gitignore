@@ -23,3 +23,4 @@ test_output.txt
 
 # Generated review screenshots (keep review scripts and written reports)
 /docs/reviews/**/*.[pP][nN][gG]
+instance/assistant-usage.jsonl

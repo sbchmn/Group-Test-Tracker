@@ -566,8 +566,10 @@ In Admin → Settings → Built-in Bot Commands, enable public result conversati
 and configure the public results chat and topic restrictions. Conversations start
 disabled. Configure the public service URL and the active Result Analysis provider
 and key. A blank conversation model uses that provider's configured model. The
-provider classifies questions before local lookup. A second call can explain general
-concepts, combine relevant public notes or interpret the selected public report details.
+provider can request public results, certificate availability and admin notes through
+read-only tools. GTM can supply additional evidence before the final answer. Open
+**Result Analysis → Assistant settings, usage and testing** to preview answers,
+inspect public evidence, set usage limits and enter model rates for cost estimates.
 The app keeps certificate files and private test records out of the prompt and builds links locally.
 Public replies can include findings even when opening a page requires login.
 Private mode uses Telegram ephemeral group responses and Discord direct messages.

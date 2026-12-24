@@ -47,6 +47,7 @@ def compact(context):
             'strength_options',
             'form',
             'tags',
+            'exclusions',
             'topics',
             'report',
             'finding',

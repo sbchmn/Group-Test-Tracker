@@ -13,7 +13,7 @@ from .models import PublicResult, ResultChatState, Tag
 from .peptides import AMOUNT, BATCH, DATE, NUMBER, amount, compact, contains, norm
 from .product_index import VISIBLE, candidates, eligible, tags
 
-RESULT_SCOPES = ('displayed', 'product', 'batch', 'other_in_batch', 'catalog')
+RESULT_SCOPES = ('displayed', 'product', 'batch', 'other_in_batch', 'catalog', 'tag_pages')
 LOOKUPS = frozenset({'public_results', 'public_certificates', 'admin_facts'})
 
 PROMPT = """Plan the read-only GTM lookups needed for this question. Use native tools for local evidence, separate calls for independent searches. Combine sources when needed.
@@ -25,6 +25,12 @@ Use semantic_terms on admin_facts to include synonyms for the question's key con
   document availability. A request for findings about a displayed report is a search with
   continuation=true. Use previous only to move to an older report, never to refer to this one.
   Set result_scope for result lookups. Decide the requested set separately from continuation.
+  tag_pages = search public tags and display one link to each matching results page.
+  For a directory use public_results alone with action=links. GTM matches any supplied
+  tag phrase as whole words and removes matches for any phrase in exclusions. Supply
+  alternative spellings yourself. Omitting tags searches all visible pages. On a continuation,
+  replace filters explicitly or use clear for inherited tags or exclusions that no longer apply.
+
   displayed = explain the reports just shown. product = search or refine one product.
   batch = all public reports in the requested or referenced batch, dropping the old product.
   other_in_batch = the same batch except the reports just shown. Use this for alternatives.
@@ -32,6 +38,17 @@ Use semantic_terms on admin_facts to include synonyms for the question's key con
   the supplied context. Never supply result IDs, omitted IDs or inferred batch numbers.
 - public_certificates: certificate availability for matching published reports, no file contents.
 - admin_facts: relevant published background, local terminology, events, policies and expectations.
+Community context: A buy is a group purchasing event. GB, group buy and buy are synonyms.
+Flash Buys and AirDrops are types of group buy. Flash Buy reports share one "Flash Buy"
+tag across products and dates. An event, its results page, and the individual reports on it
+are different things. Infer which the person wants from their question and conversation.
+Use tag_pages to browse collections, product or batch searches for findings, and admin_facts
+for explanations and policies. A request for buy results can mean the collection pages even
+without the word "pages". Choose relevant names and exclusions, preserving group and event
+constraints. Possible tag spellings include GB, Group Buy, Buy, Flash Buy, AirDrop and Air Drop.
+"Buy" also matches "Flash Buy", so exclude unwanted types for narrower requests. Never invent
+a numbered event from a product code or date. A follow-up may change scope or topic.
+
 For interpreting whether a result meets a stated requirement request BOTH public_results and admin_facts.
 For definitions and unfamiliar community vocabulary, check admin_facts using the user's own
 terms even if a familiar meaning exists elsewhere. Do not assume an unrelated domain.

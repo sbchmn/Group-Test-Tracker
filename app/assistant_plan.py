@@ -68,6 +68,28 @@ def tags_for(text, plan, prior):
     return list(dict.fromkeys(explicit))
 
 
+def _page_query(text, plan, prior):
+    """Validate model-selected directory filters without inferring categories from prose."""
+    if plan.get('compounds') or plan.get('strength') or plan.get('report'):
+        return {'ask': 'Do you want links to whole tag pages or individual matching reports?'}
+    previous = prior if plan.get('continuation') else {}
+    numbers = set(re.findall(r'\d+', text))
+    for label in previous.get('tags', []) + previous.get('exclusions', []):
+        numbers.update(re.findall(r'\d+', label))
+    query = {'action': 'tag_pages'}
+    for key in ('tags', 'exclusions'):
+        phrases = plan.get(key, [])
+        if key == 'tags' and not phrases and plan.get('batch'):
+            phrases = [plan['batch']]
+        if not phrases and key not in plan.get('clear', []) and key not in plan.get('replace', []):
+            phrases = previous.get(key, [])
+        terms = list(dict.fromkeys(norm(phrase) for phrase in phrases))
+        if any(not term or not numbers.issuperset(re.findall(r'\d+', term)) for term in terms):
+            return {'ask': 'Which group or tag should I look for?'}
+        query[key] = terms
+    return query
+
+
 def compile_query(text, parsed, plan, cat, context, source):
     prior = context.get('query', {})
     action = plan['action']
@@ -78,9 +100,11 @@ def compile_query(text, parsed, plan, cat, context, source):
         'certificates',
         'availability',
     )
-    tags = tags_for(text, plan, prior)
     if action in ('clarify', 'unrelated', 'general', 'fact'):
         return {'ask': 'Which product, report or batch do you mean?'}
+    if scope == 'tag_pages':
+        return _page_query(text, plan, prior)
+    tags = tags_for(text, plan, prior)
     if scope == 'catalog':
         if parsed['hits'] or tags or plan.get('terms') or plan.get('alias') or AMOUNT.search(text):
             return {'ask': 'Which product or batch should I use?'}

@@ -469,3 +469,178 @@ def test_topic_hint_does_not_hide_differently_worded_evidence(app, native):
         answer = ask('s', 'tg:2', 'What testing is included?', mentioned=True)
         assert note in str(call.call_args.kwargs['input'])
         assert answer.context['query']['cited'] == [1]
+
+
+def test_certificate_pages_do_not_request_findings(app):
+    from app import db
+    from app.models import NotificationConfig
+
+    db.session.add(NotificationConfig(key='qa_limit_reports', value='2'))
+    db.session.commit()
+    with (
+        patch('app.result_chat.build_provider') as build,
+        patch('app.result_chat._reserve', return_value=True) as reserve,
+    ):
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'public_certificates', {
+                'action': 'list', 'result_scope': 'catalog', 'interpret_results': True,
+            }),
+            compose('No measurements are shown.'),
+            compose('No measurements are shown.'),
+        ]
+        first = ask('s', 'tg:1', 'List all certificates', mentioned=True)
+        assert first.text.startswith('I found 2 certificates') and '1–2 of 4' in first.text
+        assert not first.context['query'].get('interpret_results')
+        # Replay a button issued before the fix as well.
+        first.context['query']['interpret_results'] = True
+        first.context['query']['lookups'] = ['admin_facts', 'public_certificates']
+        remember('s', 1, first)
+        last = ask('s', 'tg:1', reply=1, choice='page:2')
+        assert last.text.startswith('I found 2 certificates') and '3–4 of 4' in last.text
+        assert not last.choices and last.links
+        assert sorted(first.context['ids'] + last.context['ids']) == [1, 2, 4, 5]
+        assert call.call_count == reserve.call_count == 1
+
+
+def test_batch_page_directory_only_links_visible_published_tags(app):
+    from app import db
+    from app.models import PublicResult, Tag
+    from app.routes import apply_tags_to_record
+
+    apply_tags_to_record(db.session.get(PublicResult, 3), 'Draft GB#2')
+    apply_tags_to_record(db.session.get(PublicResult, 5), 'Shed GB#4, Testing')
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            search(action='links', result_scope='tag_pages', tags=['GB']),
+            search(action='links', result_scope='tag_pages', tags=['Shed']),
+            search(action='links', result_scope='tag_pages'),
+            search(action='links', result_scope='tag_pages', tags=['Testing']),
+        ]
+        directory = ask('s', 'tg:2', 'Can I get a list of GB results pages?', mentioned=True)
+        labels = {name for name, _ in directory.links}
+        assert labels == {'Shed GB#3', 'Other GB #3', 'Shed GB#4'}
+        assert len(directory.links) == 3 and not directory.reports
+        for name, url in directory.links:
+            tag = Tag.query.filter_by(name=name).one()
+            assert url == f'https://example.org/public-results/tag/{tag.id}'
+        remember('s', 1, directory)
+        shed = ask('s', 'tg:2', 'Just Shed please', reply=1)
+        assert set(dict(shed.links)) == {'Shed GB#3', 'Shed GB#4'}
+        tags = ask('other', 'dc:1', 'List tag pages', mentioned=True)
+        assert set(dict(tags.links)) == labels | {'Testing'}
+        testing = ask('new', 'dc:1', 'Show Testing pages', mentioned=True)
+        assert list(dict(testing.links)) == ['Testing']
+        assert call.call_count == 4
+
+
+def test_batch_page_buttons_preserve_directory_and_visibility(app):
+    from app import db
+    from app.models import PublicResult, Tag
+    from app.routes import apply_tags_to_record
+
+    row = db.session.get(PublicResult, 5)
+    apply_tags_to_record(row, ', '.join(f'Alpha GB#{n}' for n in range(1, 10)))
+    db.session.commit()
+    with patch('app.result_chat._complete') as call:
+        call.return_value = '{"action":"links","result_scope":"tag_pages","tags":["Alpha"]}'
+        first = ask('s', 'dc:1', 'List Alpha GB pages', mentioned=True)
+        assert len(first.links) == 8 and first.choices == [('More pages', 'page:8')]
+        remember('s', 1, first)
+        last = ask('s', 'dc:1', reply=1, choice='page:8')
+        assert list(dict(last.links)) == ['Alpha GB#9'] and not last.choices
+        Tag.query.filter_by(name='Alpha GB#9').one().hidden_from_bots = True
+        db.session.commit()
+        withdrawn = ask('s', 'dc:1', reply=1, choice='page:8')
+        assert not withdrawn.links and 'Alpha GB#9' not in withdrawn.text
+        assert call.call_count == 1
+
+
+def test_buy_page_aliases_and_subtypes(app):
+    from app import db
+    from app.models import PublicResult
+    from app.routes import apply_tags_to_record
+
+    apply_tags_to_record(
+        db.session.get(PublicResult, 5),
+        'Shed Group Buy #4, Shed Buy #5, Shed Flash Buy #3, Shed AirDrop, Testing',
+    )
+    db.session.commit()
+    regular = {'Shed GB#3', 'Shed Group Buy #4', 'Shed Buy #5', 'Other GB #3'}
+    all_buys = regular | {'Shed Flash Buy #3', 'Shed AirDrop'}
+    broad = ['GB', 'Group Buy', 'Buy', 'Flash Buy', 'AirDrop', 'Air Drop']
+    cases = [
+        ('GB', broad, [], all_buys),
+        ('group buys', broad, [], all_buys),
+        ('buys', broad, [], all_buys),
+        ('Shed buys', [f'Shed {t}' for t in broad], [], all_buys - {'Other GB #3'}),
+        ('regular buys only', ['GB', 'Buy'], ['Flash Buy'], regular),
+        ('Flash Buys', ['Flash Buy'], [], {'Shed Flash Buy #3'}),
+        ('air drops', ['AirDrop', 'Air Drop'], [], {'Shed AirDrop'}),
+        ('Shed buy #3', ['Shed GB #3'], [], {'Shed GB#3'}),
+        ('Shed GB #5', ['Shed GB #5', 'Shed Buy #5'], [], {'Shed Buy #5'}),
+        ('GB #3', ['GB #3'], [], {'Shed GB#3', 'Other GB #3'}),
+    ]
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        for i, (term, filters, exclusions, expected) in enumerate(cases):
+            call.return_value = search(
+                action='links', result_scope='tag_pages', tags=filters, exclusions=exclusions
+            )
+            answer = ask(f'buy-{i}', f'tg:{i}', f'Results for {term}?', mentioned=True)
+            assert set(dict(answer.links)) == expected, term
+            assert not answer.reports
+        assert call.call_count == len(cases)
+
+
+def test_flash_buy_collection_links_once_for_multiple_products(app):
+    from app import db
+    from app.models import PublicResult, Tag
+    from app.routes import apply_tags_to_record
+
+    for title in ('R30 Flash Buy (08/2026)', 'T30 Flash Buy #4'):
+        row = PublicResult(title=title, created_by=1)
+        db.session.add(row)
+        apply_tags_to_record(row, 'Flash Buy')
+    db.session.commit()
+    tag_id = Tag.query.filter_by(name='Flash Buy').one().id
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.return_value = search(action='links', result_scope='tag_pages', tags=['Flash Buy'])
+        answer = ask('s', 'dc:1', 'What results are there for flash buys?', mentioned=True)
+        assert answer.links == [('Flash Buy', f'https://example.org/public-results/tag/{tag_id}')]
+        assert not answer.choices and '1–1 of 1' in answer.text
+        assert call.call_count == 1
+
+
+def test_directory_follows_model_selection_across_topic_changes(app):
+    from app import db
+    from app.models import PublicResult
+    from app.routes import apply_tags_to_record
+
+    apply_tags_to_record(db.session.get(PublicResult, 5), 'Flash Buy, AirDrop')
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            search(action='links', result_scope='tag_pages', tags=['GB', 'AirDrop'], exclusions=['Flash Buy']),
+            search(action='links', result_scope='tag_pages', continuation=True,
+                   tags=['Flash Buy'], clear=['exclusions']),
+            search(action='links', result_scope='tag_pages', tags=['GB']),
+            search(interpret_results=False, tags=['Shed GB#3']),
+        ]
+        first = ask('s', 'tg:1', 'Show buys except Flash Buys', mentioned=True)
+        assert set(dict(first.links)) == {'Shed GB#3', 'Other GB #3', 'AirDrop'}
+        remember('s', 1, first)
+        second = ask('s', 'tg:1', 'Forget GB#3. Show the ones we skipped.', reply=1)
+        assert list(dict(second.links)) == ['Flash Buy']
+        assert 'exclusions' in str(call.call_args.kwargs['input'])
+        remember('s', 2, second)
+        third = ask('s', 'tg:1', 'Just numbered GB pages', reply=2)
+        assert set(dict(third.links)) == {'Shed GB#3', 'Other GB #3'}
+        remember('s', 3, third)
+        findings = ask('s', 'tg:1', 'What were the readings for T30 in Shed GB#3?', reply=3)
+        assert '99.1%' in findings.text and '0.1 EU/mL' in findings.text
+        assert call.call_count == 4

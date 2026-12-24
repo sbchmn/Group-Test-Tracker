@@ -7,7 +7,7 @@ import pytest
 
 from app.bot_facts import publish, search_terms
 from app import db
-from app.models import NotificationConfig, User
+from app.models import NotificationConfig, PublicResult, User
 from app.report_answer import interpret
 from app.result_chat import ask, remember
 from app.result_intent import IntentError
@@ -97,6 +97,36 @@ def test_combined_notes(app):
         ans = ask('s', 'u', 'T30 results and registration for Shed GB#3?', mentioned=True)
         assert 'Friday' in ans.text and '99.1%' in ans.text
         assert 'Sunday' not in str(call.call_args.kwargs)
+
+
+def test_a_report_no_match_does_not_discard_the_notes_answer(app):
+    from app.telegram_result_chat import current
+
+    admin = User.query.one()
+    publish(admin, 'Registration for Shed GB#3 closed on Friday.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            together(search(), response('openai', 'admin_facts', {'action': 'fact'})),
+            response('openai', text='{"answer":"Registration closed on Friday.","sources":[1]}'),
+        ]
+        question = 'Do we have R30 results and when did registration close for Shed GB#3?'
+        answer = ask('s', 'tg:1', question, mentioned=True)
+
+    assert 'Registration closed on Friday.' in answer.text
+    assert 'no published results' in answer.text
+    workflow = {
+        'chat': '-100', 'chat_type': 'group', 'thread': None, 'user': '1', 'private': False,
+        'lookup': answer.lookup, 'context': answer.context, 'text': answer.text, 'links': [],
+    }
+    assert current(workflow)
+    db.session.add(PublicResult(
+        title='Retatrutide 30mg', created_by=admin.id, publication_status='published',
+        tags=PublicResult.query.filter_by(title='Tirz 300').one().tags[:],
+        item_results=[{'name': 'Reading', 'result': 'Published finding'}],
+    ))
+    db.session.commit()
+    assert not current(workflow)
 
 
 @pytest.mark.parametrize('include_report', [False, True])
@@ -324,6 +354,61 @@ def test_model_report_references():
     for value in ('{report_2.measurement_1}', 'Fill was {report_1.measurement_1}', 'Fill was 99%'):
         with pytest.raises(IntentError):
             interpret(compose(value).output_text, data)
+
+
+@pytest.mark.parametrize('planner_available', [True, False])
+def test_telegram_explains_qualified_report_reading_and_followup(app, planner_available):
+    from app.telegram_result_chat import current, handle
+
+    row = PublicResult(
+        title='Test R20 #5',
+        created_by=User.query.one().id,
+        publication_status='published',
+        item_results=[{'name': 'Endotoxin', 'result': 'NMT 0.05 EU/mL'}],
+    )
+    db.session.add(row)
+    db.session.commit()
+    chat = {'id': -100, 'type': 'supergroup'}
+    config = {
+        'qa_enabled': 'true',
+        'telegram_bot_username': 'BotName',
+        'builtin_publicresults_allow_non_private': 'true',
+    }
+    first_turn = [search(interpret_results=False), compose('Endotoxin was less than 0.05 EU/mL.')]
+    if not planner_available:
+        first_turn = [TimeoutError()]
+    with (
+        patch('app.result_chat.build_provider') as build,
+        patch('app.telegram_result_chat.send_telegram_interactive_message', side_effect=[17, 18]) as send,
+    ):
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            *first_turn,
+            search(result_scope='displayed', interpret_results=True),
+            compose('This is an upper bound.\n{report_1.measurement_1.meaning}'),
+        ]
+        assert handle({
+            'chat': chat,
+            'text': '@BotName What are the results for R20 and how do they look?',
+            'entities': [{'type': 'mention', 'offset': 0, 'length': 8}],
+        }, {'id': 1}, config, None)
+        assert handle({
+            'chat': chat,
+            'text': 'What does that result mean?',
+            'reply_to_message': {'message_id': 17},
+        }, {'id': 1}, config, None)
+
+    first, followup = send.call_args_list
+    for delivered in (first, followup):
+        text = delivered.args[1]
+        workflow = delivered.kwargs['continuation']
+        assert 'no more than 0.05 EU/mL' in text and 'NMT 0.05 EU/mL' in text
+        assert 'less than 0.05 EU/mL' not in text
+        assert workflow['context']['ids'] == [row.id] and current(workflow)
+    assert 'This is an upper bound.' in followup.args[1]
+    row.publication_status = 'pending'
+    db.session.commit()
+    assert not current(followup.kwargs['continuation'])
 
 
 def test_clarification_keeps_original_batch(app):
@@ -621,6 +706,93 @@ def test_invalid_optional_response_never_quotes_unverified_match(app):
         assert 'couldn’t verify' in answer.text
         assert note not in answer.text and 'Unverified' not in answer.text
         assert call.call_count == 2
+
+
+@pytest.mark.parametrize('action', ['general', 'fact'])
+def test_explaining_how_to_read_tests_can_continue_after_a_note_only_reply(app, action):
+    note = 'M/P/E means mass, purity and endotoxin testing.'
+    publish(User.query.one(), note)
+    explanation = (
+        'Mass checks agreement with the expected molecule. Purity describes the share of the detected signal '
+        'attributed to it. Endotoxin uses its own units and acceptance criteria. Read each result separately '
+        'and compare it with a criterion for that method and unit.'
+    )
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'fact', 'fact_scope': 'general'}),
+            response('openai', text=json.dumps({'answer': note, 'sources': [1]})),
+            response('openai', 'admin_facts', {'action': action, 'fact_scope': 'general', 'topic': 'coverage'}),
+            response('openai', text=json.dumps({'answer': '', 'sources': [], 'background': explanation})),
+        ]
+        overview = ask('s', 'tg:1', 'What is M/P/E?', mentioned=True)
+        remember('s', 17, overview)
+        answer = ask('s', 'tg:1', 'How should I interpret M/P/E test results?', reply=17)
+
+    assert answer.text == explanation and not answer.links
+    assert answer.context['query']['cited'] == []
+    assert note in str(call.call_args.kwargs['input'])
+    assert call.call_count == 4
+
+
+def test_batch_questions_cannot_use_the_general_explanation_fallback(app):
+    publish(User.query.one(), 'M/P/E means mass, purity and endotoxin testing.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'general', 'fact_scope': 'general', 'topic': 'coverage'}),
+            response('openai', text='{"answer":"","sources":[]}'),
+        ]
+        answer = ask('s', 'tg:1', 'How should I interpret M/P/E test results for Shed GB#3?', mentioned=True)
+
+    assert 'enough information in the public notes' in answer.text
+    assert call.call_count == 2
+
+
+@pytest.mark.parametrize('available_notes', [True, False])
+def test_practical_conversation_can_answer_with_or_without_a_matching_note(app, available_notes):
+    note = 'For ETH payments, double-check the recipient’s address.'
+    if available_notes:
+        publish(User.query.one(), note)
+    guidance = (
+        'Check whether Cash App offers ETH withdrawals on the recipient’s network for your account. '
+        'Availability can vary. If it only offers Bitcoin, use a service that supports sending ETH.'
+    )
+    answer_text = 'The group’s payment note says to double-check the recipient’s address.' if available_notes else ''
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'fact', 'topic': 'ETH transfers'}),
+            response('openai', text=json.dumps({
+                'answer': answer_text,
+                'sources': [1] if available_notes else [],
+                'support': {'1': [1]} if available_notes else {},
+                'background': guidance,
+            })),
+        ]
+        answer = ask('s', 'tg:1', 'How do I use Cash App to send ETH to an ETH address?', mentioned=True)
+
+    assert answer.text == '\n\n'.join(filter(None, (answer_text, guidance)))
+    assert answer.context['query']['cited'] == ([1] if available_notes else [])
+    assert answer.context['query']['goal'] == 'ETH transfers'
+    assert call.call_count == 2
+
+
+def test_rejected_background_preserves_the_sourced_part_of_the_reply(app):
+    note = 'For ETH payments, double-check the recipient’s address.'
+    publish(User.query.one(), note)
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'fact'}),
+            response('openai', text=json.dumps({
+                'answer': note, 'sources': [1], 'background': 'Send it to 0x123abc.',
+            })),
+        ]
+        answer = ask('s', 'tg:1', 'What should I know about ETH payments?', mentioned=True)
+
+    assert answer.text == note
+    assert answer.context['query']['cited'] == [1]
 
 
 def test_no_inflections_for_product_codes():

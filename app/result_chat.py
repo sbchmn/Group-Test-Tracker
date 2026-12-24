@@ -153,7 +153,9 @@ Do not name participants or describe procedures unless needed to answer the ques
 M/P/E means mass, purity and endotoxin testing. MOQ means minimum order quantity.
 Never give medical advice, links, or claim a certificate or measured value from an admin note.
 If several groups could match, ask which one. Return a JSON object with "answer", "sources" and
-"support". If unsupported, return an empty answer and no sources."""
+"support". Every nonempty answer needs at least one supporting note ID in sources.
+Use at most 1,100 characters. Avoid links, commands, mentions and angle brackets.
+If unsupported, return an empty answer and no sources."""
 )
 
 
@@ -192,8 +194,14 @@ def _compose_fact(question, query, notes, prior, config):
         return bot_facts.MPE_DEFINITION, []
     if not answer and not sources:
         return 'I don’t have enough information in the public notes to answer that.', []
-    if not answer or not sources or len(answer) > 1100 or re.search(r'https?://|www\.|@|[<>]|^/', answer, re.I):
-        raise IntentError('invalid_fact_answer')
+    if not answer:
+        raise IntentError('empty_fact_answer_with_sources')
+    if not sources:
+        raise IntentError('missing_fact_sources')
+    if len(answer) > 1100:
+        raise IntentError('fact_answer_too_long')
+    if re.search(r'https?://|www\.|@|[<>]|^/', answer, re.I):
+        raise IntentError('disallowed_fact_format')
     if bot_facts.SOURCE_LABEL.search(answer):
         raise IntentError('visible_fact_source')
     cited = bot_facts.supported_text(result, notes)

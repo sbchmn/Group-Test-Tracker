@@ -28,7 +28,7 @@ Return JSON only with "answer" (up to 400 characters), "sources" and "support". 
 )
 
 
-def openai_format(notes):
+def openai_format(notes, kind='report'):
     """Strict outputs require a closed object, including every supplied note key."""
     indexes = {'type': 'array', 'items': {'type': 'integer'}}
     support = {str(key): indexes for key in notes}
@@ -44,7 +44,7 @@ def openai_format(notes):
     }
     return {
         'type': 'json_schema',
-        'name': 'public_report_answer',
+        'name': f'public_{kind}_answer',
         'strict': True,
         'schema': {
             'type': 'object',
@@ -153,12 +153,6 @@ def interpret(raw, data):
         raise IntentError('invalid_report_answer')
     if bot_facts.MPE.search(norm(text)) and re.search(r'\b(?:microbial|potency)\b', text, re.I):
         raise IntentError('invalid_report_terminology')
-    # The strict schema requires empty placeholders for unused notes.
-    refs = result.get('support')
-    if isinstance(refs, dict):
-        for key in data['notes']:
-            if key not in sources and refs.get(str(key)) == []:
-                del refs[str(key)]
     support = (
         json.dumps(data['reports'], ensure_ascii=False) + ' ' + bot_facts.supported_text(result, data['notes'])
     )

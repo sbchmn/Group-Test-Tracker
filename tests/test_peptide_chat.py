@@ -771,3 +771,37 @@ def test_new_result_subject_replaces_displayed_report(app, payload):
         assert 'Confirmed' in answer.text and 'Tirz' not in answer.text
     miss = question('Any Delta 42 30mg results from Shed GB3?', payload, reply=1)
     assert not miss.links and not miss.context
+
+
+def test_batch_inventory_after_product_needs_addressing_and_resets_filters(market):
+    from app.telegram_result_chat import handle
+
+    cfg = {'qa_enabled': 'true', 'telegram_bot_username': 'BotName'}
+
+    def send(text, reply=None):
+        message = {'chat': {'id': -100, 'type': 'supergroup'}, 'text': text}
+        if '@BotName' in text:
+            message['entities'] = [{'type': 'mention', 'offset': text.index('@BotName'), 'length': 8}]
+        if reply:
+            message['reply_to_message'] = {'message_id': reply}
+        return handle(message, {'id': 5}, cfg, None)
+
+    with (
+        patch('app.result_chat._parse', return_value={'action': 'search', 'continuation': True}) as parse,
+        patch('app.telegram_result_chat.send_telegram_interactive_message', side_effect=[10, 11, 12]) as post,
+    ):
+        assert send('Tell me about the reta from GB#3 @BotName')
+        assert 'R30 Flash Buy' in post.call_args.args[1] and 'Test Tirz' not in post.call_args.args[1]
+        question_text = 'What results are available for GB#3?'
+        assert not send(question_text)
+        assert parse.call_count == 1
+        assert send(question_text, 10)
+        assert 'name' not in post.call_args.kwargs['continuation']['context']['query']
+        page = post.call_args.kwargs['continuation']['context']
+        assert len(page['ids']) == 4
+        choice = next(key for key in page['allowed'] if key.startswith('page:'))
+        more = ask('tg:5:-100:None', 'tg:5', reply=11, choice=choice)
+        assert 'Test Tirz' in more.text
+        assert len(set(page['ids'] + more.context['ids'])) == 7
+        assert send('What about GB#4?', 10)
+        assert 'retatrutide' in post.call_args.args[1]

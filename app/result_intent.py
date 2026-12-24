@@ -358,6 +358,17 @@ def interpret(text, parsed, ai, cat, context):
         return {'action': 'list', 'all': True}
     if follow and not hits and not context.get('restored_topic') and not (older or newer):
         subject = discover(text, ai, batches)
+        # A standalone batch inventory has its own scope. Short refinements
+        # such as "what about GB4?" still carry the previous product.
+        if (
+            batches
+            and subject == {}
+            and not AMOUNT.search(text)
+            and re.search(r'\b(?:results?|reports?|certificates?|coas?)\b', text)
+            and not FOLLOW.search(text)
+            and not any(re.search(pattern, text) for pattern in REPORTS.values())
+        ):
+            follow = False
         if subject and not any(contains(text, word) for word in ORDINAL):
             phrase = subject['discovery']
             hints = [ai.get('alias', ''), *ai.get('terms', [])]

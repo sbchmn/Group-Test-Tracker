@@ -3,7 +3,7 @@
 import json
 
 from . import report_answer
-from .result_intent import ACTIONS, PROMPT, IntentError, validate
+from .result_intent import ACTIONS, EVIDENCE_PROMPT, PROMPT, IntentError, validate
 
 POLICY = """You are GTM's public results assistant. Answer naturally and directly in the user's language.
 Use GTM tools for all local claims. Only published measurements establish findings. Public notes
@@ -184,8 +184,10 @@ def complete(client, config, turn, question, prompt):
         instructions += (
             ' If another available source is needed for this same question, call it before answering.'
         )
-    report = provider == 'openai' and prompt == report_answer.PROMPT
-    if report:
+    evidence_kind = None
+    if provider == 'openai' and prompt.startswith(EVIDENCE_PROMPT):
+        evidence_kind = 'report' if prompt == report_answer.PROMPT else 'fact'
+    if evidence_kind:
         instructions += ' In support, include every supplied note ID. Use [] for unused notes and cite only used notes in sources.'
     turn.event('Plan' if planning else 'Compose', instructions=instructions, available=names)
     conversation = messages(provider, turn, question)
@@ -200,8 +202,10 @@ def complete(client, config, turn, question, prompt):
             **params, messages=[{'role': 'system', 'content': instructions}, *conversation], max_tokens=cap
         )
     else:
-        if report:
-            params['text'] = {'format': report_answer.openai_format(json.loads(question)['notes'])}
+        if evidence_kind:
+            params['text'] = {
+                'format': report_answer.openai_format(json.loads(question)['notes'], evidence_kind)
+            }
         response = client.responses.create(
             **params,
             instructions=instructions,
@@ -212,21 +216,21 @@ def complete(client, config, turn, question, prompt):
     turn.usage(response)
     if turn.remaining() <= 0:
         raise IntentError('time_budget')
-    if report:
+    if evidence_kind:
         if getattr(response, 'status', None) == 'incomplete':
             reason = getattr(getattr(response, 'incomplete_details', None), 'reason', None)
             if reason == 'max_output_tokens':
-                raise IntentError('report_token_limit')
+                raise IntentError(f'{evidence_kind}_token_limit')
             if reason == 'content_filter':
-                raise IntentError('report_content_filter')
-            raise IntentError('incomplete_report_response')
+                raise IntentError(f'{evidence_kind}_content_filter')
+            raise IntentError(f'incomplete_{evidence_kind}_response')
         if any(
             block.type == 'refusal'
             for item in getattr(response, 'output', [])
             if item.type == 'message'
             for block in item.content
         ):
-            raise IntentError('report_refusal')
+            raise IntentError(f'{evidence_kind}_refusal')
     raw, calls = unpack(provider, response)
     if calls:
         raw = plan(turn, calls, names)

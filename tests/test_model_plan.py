@@ -678,6 +678,48 @@ def test_invalid_optional_response_never_quotes_unverified_match(app):
         assert call.call_count == 2
 
 
+@pytest.mark.parametrize('action', ['general', 'fact'])
+def test_explaining_how_to_read_tests_can_continue_after_a_note_only_reply(app, action):
+    note = 'M/P/E means mass, purity and endotoxin testing.'
+    publish(User.query.one(), note)
+    explanation = (
+        'Mass checks agreement with the expected molecule. Purity describes the share of the detected signal '
+        'attributed to it. Endotoxin uses its own units and acceptance criteria. Read each result separately '
+        'and compare it with a criterion for that method and unit.'
+    )
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'fact', 'fact_scope': 'general'}),
+            response('openai', text=json.dumps({'answer': note, 'sources': [1]})),
+            response('openai', 'admin_facts', {'action': action, 'fact_scope': 'general', 'topic': 'coverage'}),
+            response('openai', text='{"answer":"","sources":[]}'),
+            response('openai', text=json.dumps({'answer': explanation})),
+        ]
+        overview = ask('s', 'tg:1', 'What is M/P/E?', mentioned=True)
+        remember('s', 17, overview)
+        answer = ask('s', 'tg:1', 'How should I interpret M/P/E test results?', reply=17)
+
+    assert answer.text == explanation and not answer.links
+    assert answer.context['query']['action'] == 'general'
+    assert note in str(call.call_args_list[-2].kwargs['input'])
+    assert note not in call.call_args.kwargs['input']
+
+
+def test_batch_questions_cannot_use_the_general_explanation_fallback(app):
+    publish(User.query.one(), 'M/P/E means mass, purity and endotoxin testing.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'general', 'fact_scope': 'general', 'topic': 'coverage'}),
+            response('openai', text='{"answer":"","sources":[]}'),
+        ]
+        answer = ask('s', 'tg:1', 'How should I interpret M/P/E test results for Shed GB#3?', mentioned=True)
+
+    assert 'enough information in the public notes' in answer.text
+    assert call.call_count == 2
+
+
 def test_no_inflections_for_product_codes():
     terms, variants = search_terms('r30 t30 5amino 30mg')
     assert terms == {'r30', 't30', '5amino', '30mg'}

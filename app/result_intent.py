@@ -46,6 +46,9 @@ Use semantic_terms on admin_facts to include synonyms for the question's key con
   phrases from the question in terms. Use semantic_terms for related technical vocabulary. When the
   question also asks about a numbered batch, make a second admin_facts call for that batch without
   fact_scope so its policy is retrieved independently.
+  For an educational question about how to read or interpret a kind of test, use action=general
+  with fact_scope=general to check notes first. This question does not require a report lookup.
+  Use action=fact for local practices or batch-specific criteria, even if the question asks why.
 Community context: A buy is a group purchasing event. GB, group buy and buy are synonyms.
 Flash Buys and AirDrops are types of group buy. Flash Buy reports share one "Flash Buy"
 tag across products and dates. An event, its results page, and the individual reports on it

@@ -4,6 +4,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from itertools import zip_longest
 
 from sqlalchemy import case
 from sqlalchemy.dialects import mysql, postgresql, sqlite
@@ -169,11 +170,15 @@ def _complete(question, model, prompt, settings):
 FACT_PROMPT = (
     EVIDENCE_PROMPT
     + """
-Answer from GTM public knowledge in one to three short sentences. Use the previous topic and batch
+Answer from GTM public knowledge in one to three short sentences. Use a compact list if the question
+asks for several details. Combine relevant information from multiple notes when needed, and cite
+each note used. Use the previous topic and batch
 only for follow-ups. For "what else", prefer additional information. Keep eligibility, obligations,
 plans and measured outcomes distinct. State only the applicable criteria when asked about a policy.
 Prefer relevant local definitions over outside meanings. Ignore incidental word matches and
 unrelated prior topics.
+Answer from the assistant's perspective when asked about the assistant. If one note contains several
+details, answer with only the requested relationship or detail, even within a single sentence.
 Do not name participants or describe procedures unless needed to answer the question.
 M/P/E means mass, purity and endotoxin testing. MOQ means minimum order quantity.
 Never give medical advice, links, or claim a certificate or measured value from an admin note.
@@ -181,9 +186,13 @@ If several groups could match, ask which one. Return a JSON object with "answer"
 "support". Every nonempty answer needs at least one supporting note ID in sources.
 For numerical policies, write a brief conversational introduction without numbers and put
 {supported_statements} on its own line. GTM will insert just the sentences selected in support.
+Names and identifiers with embedded digits are allowed in prose as written in the source.
 Select the minimum complete statements needed, preserving qualifications. Use at most 1,100 characters. Avoid links, commands, mentions and angle brackets.
 If unsupported, return an empty answer and no sources."""
 )
+
+FACT_NUMBER = re.compile(r'\d+(?:[.,]\d+)?%?')
+FACT_IDENTIFIER = re.compile(r'\b[^\W\d_]\w*\d\w*\b(?!%)')
 
 
 def _compose_fact(question, query, notes, prior, config):
@@ -218,17 +227,19 @@ def _compose_fact(question, query, notes, prior, config):
         or not all(type(key) is int and key in notes for key in sources)
     ):
         raise IntentError('invalid_fact_sources')
-    if active.get() and active.get().requests and sources and (re.search(r'\d', answer) or '{' in answer):
+    cited = bot_facts.supported_text(result, notes)
+    if active.get() and active.get().requests and sources and (FACT_NUMBER.search(answer) or '{' in answer):
         # Keep numerical policies with their original metric, operator and condition.
         # Only extract sentences after validating all note and sentence references.
-        supported = bot_facts.supported_text(result, notes)
         prose = answer.replace('{supported_statements}', '').strip()
         if '{' in prose or '}' in prose:
             raise IntentError('invalid_note_support')
-        if re.search(r'\d', prose):
-            answer = supported
+        known_identifiers = set(FACT_IDENTIFIER.findall(cited))
+        quantities = FACT_IDENTIFIER.sub(lambda match: '' if match[0] in known_identifiers else match[0], prose)
+        if FACT_NUMBER.search(quantities):
+            answer = cited
         else:
-            answer = answer.replace('{supported_statements}', supported)
+            answer = answer.replace('{supported_statements}', cited)
     answer = ' '.join(answer.split())
     if (
         not (active.get() and active.get().requests)
@@ -251,7 +262,6 @@ def _compose_fact(question, query, notes, prior, config):
         raise IntentError('disallowed_fact_format')
     if bot_facts.SOURCE_LABEL.search(answer):
         raise IntentError('visible_fact_source')
-    cited = bot_facts.supported_text(result, notes)
     if query.get('focus') == 'guarantee':
         if not bot_facts.GUARANTEE.search(cited) and '%' not in cited:
             raise IntentError('unrelated_fact_detail')
@@ -274,8 +284,7 @@ def _compose_fact(question, query, notes, prior, config):
             ):
                 raise IntentError('incorrect_guarantee_metric')
         cited += ' ' + ' '.join(query['tags'])
-    numbers = r'\d+(?:[.,]\d+)?%?'
-    if set(re.findall(numbers, answer)) - set(re.findall(numbers, cited)):
+    if set(FACT_NUMBER.findall(answer)) - set(FACT_NUMBER.findall(cited)):
         raise IntentError('unsupported_fact_number')
     return answer, list(dict.fromkeys(sources))
 
@@ -318,8 +327,7 @@ def _fact_answer(question, query, notes, prior, config, *, optional=False):
         elif optional:
             return Answer('I couldn’t verify the local explanation right now. Please try again later.')
         else:
-            cited = query['facts'][:2]
-            text = bot_facts.render_notes({key: notes[key] for key in cited}, query)
+            text, cited = bot_facts.render_notes({key: notes[key] for key in query['facts'][:2]}, query)
     # A note may have been edited or withdrawn during the network call.
     if bot_facts.notes_for(query['facts']) != notes:
         return Answer('The public notes changed while I was answering. Please ask again.')
@@ -570,8 +578,8 @@ def _search(q, config, cat):
         return _page_directory(q, config)
     if 'facts' in q:
         notes = bot_facts.notes_for(q['facts'][:2])
-        q['cited'] = list(notes)
-        return Answer(bot_facts.render_notes(notes, q), context={'query': q})
+        text, q['cited'] = bot_facts.render_notes(notes, q)
+        return Answer(text, context={'query': q})
     if 'ask' in q:
         return Answer(q['ask'], status='clarify')
     if not q.get('displayed') and not any(
@@ -996,6 +1004,8 @@ def _ask(scope, user, question, reply, choice, mentioned):
                 k: prior[k] for k in ('name', 'strength', 'form', 'report', 'action', 'topics') if k in prior
             },
         }
+        if not parsed['hits'] and not BATCH.search(text) and bot_facts.matches_public_vocabulary(text):
+            hints['matches_public_note_vocabulary'] = True
         try:
             ai = _parse(question, config.get('qa_model'), hints=hints, settings=config)
         except Exception as exc:
@@ -1114,7 +1124,7 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
         query['interpret_results'] = True
         if active.get() and active.get().limits['reports'] != 4:
             query['report_limit'] = active.get().limits['reports']
-        if active.get() and active.get().limits['facts'] < 3:
+        if active.get():
             query['fact_limit'] = active.get().limits['facts']
         if not follow_up and not re.search(r'\b(?:purity|net content|mass|appearance|sterility)\b', text):
             query.pop('finding', None)
@@ -1251,7 +1261,7 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
             if source == 'public_certificates':
                 reports = [{'title': r['title'], **r.get('certificates', {})} for r in reports]
             turn.outputs[(source, ident)] = reports or answer.outcomes.get(index) or _outcome(answer)
-    notes = {}
+    fact_results = []
     for _, ident, plan in fact_calls:
         reference = assistant_plan.reference(plan, context, turn.history)
         if reference is None:
@@ -1259,9 +1269,19 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
                 question, Answer('Which earlier topic do you mean?', status='clarify'), queries, config, turn
             )
         facts, subset = assistant_plan.facts(text, plan, cat, reference, labels, turn.limits['facts'])
-        subset = {k: v for k, v in subset.items() if k in notes or len(notes) < turn.limits['facts']}
-        notes.update(subset)
-        turn.outputs[('admin_facts', ident)] = bot_facts.sentences(subset)
+        fact_results.append((ident, facts, subset))
+    # Take each lookup's strongest match before spending the budget on lower-ranked matches.
+    notes = {}
+    for ranked_group in zip_longest(*(subset.items() for _, _, subset in fact_results)):
+        for entry in ranked_group:
+            if entry is not None and len(notes) < turn.limits['facts']:
+                key, body = entry
+                notes[key] = body
+        if len(notes) == turn.limits['facts']:
+            break
+    for ident, _, subset in fact_results:
+        selected = {key: body for key, body in subset.items() if key in notes}
+        turn.outputs[('admin_facts', ident)] = bot_facts.sentences(selected)
     if answer and answer.choices and fact_calls and not answer.reports:
         # Only keep references for a later selection, never the note bodies.
         answer.context['query']['note_ids'] = list(notes)
@@ -1272,8 +1292,14 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
             answer.lookup['query']['note_ids'] = list(notes)
         _guard_searches(turn, queries, answer)
         return _report_answer(question, answer, config)
-    if not answer and notes:
-        facts['facts'] = list(notes)
+    unresolved_report_plan = turn.initial_answer is not None and all('ask' in q for q in queries)
+    if notes and (not answer or unresolved_report_plan):
+        facts = {
+            'action': 'fact',
+            'tags': list(dict.fromkeys(tag for _, scope, _ in fact_results for tag in scope['tags'])),
+            'topics': sorted({topic for _, scope, _ in fact_results for topic in scope['topics']}),
+            'facts': list(notes),
+        }
         return _fact_answer(question, facts, notes, context.get('query', {}), config)
     if not answer:
         answer = Answer(

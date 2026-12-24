@@ -115,7 +115,7 @@ TOPICS = {
 STOP = set(
     'about have that what where which when were were why does did are how can who the for from with and tell '
     'please been was there this those them their has had any fact facts know remember admin group items '
-    'reached reach minimum order quantity'.split()
+    'reached reach minimum order quantity you your yours'.split()
 )
 LAB = re.compile(
     r'\b(?:purity|mass|value|reading|measured|results?|certificates?|coas?|net content|turn out|links?)\b'
@@ -147,6 +147,16 @@ def search_terms(text):
         else:
             variants.add(word + 's')
     return terms, variants - terms - STOP
+
+
+def matches_public_vocabulary(text):
+    """Signal that the planner can look up a term without supplying the note itself."""
+    terms, variants = search_terms(text)
+    keys = {'word:' + token[:70] for token in terms | variants}
+    if not keys:
+        return False
+    matches = db.select(BotFactTerm.fact_id).where(BotFactTerm.term.in_(keys))
+    return bool(db.session.scalar(db.select(matches.exists())))
 
 
 def _index_terms(text):
@@ -468,8 +478,11 @@ def focused_notes(notes, query):
 
 
 def render_notes(rows, query):
+    if rows and not any(query.get(key) for key in ('tags', 'topics', 'focus')):
+        return 'I couldn’t put together an answer from the public notes right now. Please try again.', []
     answers = []
-    for body in focused_notes(rows, query).values():
+    cited = []
+    for key, body in focused_notes(rows, query).items():
         body = re.sub(r'(\d+(?:\.\d+)?%) or (?:greater|higher)\b', r'at least \1', body, flags=re.I)
         body = re.sub(
             r'\bM\s*/?\s*P\s*/?\s*E\b(?: testing)?', 'mass, purity and endotoxin testing', body, flags=re.I
@@ -477,4 +490,5 @@ def render_notes(rows, query):
         body = re.sub(r'\b(?:the )?MOQ\b', 'the minimum order quantity', body, flags=re.I)
         if body not in answers:
             answers.append(body)
-    return '\n\n'.join(answers) or 'I don’t have enough information to answer that yet.'
+            cited.append(key)
+    return '\n\n'.join(answers) or 'I don’t have enough information to answer that yet.', cited

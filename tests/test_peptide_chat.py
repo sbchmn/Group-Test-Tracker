@@ -626,3 +626,68 @@ def test_moq_condition_does_not_cross_from_testing_to_guarantee(market):
     with patch('app.result_chat._parse', side_effect=TimeoutError):
         fallback = ask('other', 'dc:1', question_text, mentioned=True)
         assert fallback.text == first.text
+
+
+def test_five_amino_public_result(app):
+    from app.models import NotificationConfig, ResultAttachment, ResultChatState
+
+    db.session.add(NotificationConfig(key='qa_minute', value='20'))
+    title = '5-Amino-1MQ Shed GB#1'
+    row = PublicResult(
+        title=title,
+        created_by=1,
+        item_results=[
+            {'name': 'Purity', 'result': '99.91%'},
+            {'name': 'Net Content', 'result': '53.49 mg'},
+            {'name': 'Identity', 'result': 'Confirmed'},
+        ],
+    )
+    db.session.add(row)
+    apply_tags_to_record(row, '5Amino, M/P, Shed GB#1')
+    db.session.flush()
+    db.session.add(ResultAttachment(public_result_id=row.id, label='Original certificate', storage_key='5.pdf'))
+    db.session.commit()
+
+    for payload in ('{"action":"list"}', '{"action":"search","lookups":["public_results"]}', 'bad'):
+        answer = question('do you have any 5 amino results?', payload)
+        assert title in answer.text and answer.context['ids'] == [row.id]
+        assert title in dict(answer.links)
+        assert not answer.context['query'].get('strength')
+
+    result = question('What were the results for 5Amino in Shed GB#1?', '{"action":"search"}')
+    assert all(value in result.text for value in ('99.91%', '53.49 mg', 'Confirmed'))
+    assert not question('Any 5 amino 53.49 mg results?').links
+
+    # A plausible, unfamiliar numeric alias needs confirmation, never auto-learning.
+    payload = '{"action":"list","alias":"5AM1","candidate":"5-Amino-1MQ"}'
+    menu = question('Any 5AM1 results?', payload)
+    assert not menu.links and '5 amino 1 mq' in dict(menu.choices)
+    assert not ResultChatState.query.filter(ResultChatState.key.startswith('suggest:')).count()
+    assert not question('Any 5AM2 results?', payload.replace('5AM1', '5AM2')).choices
+    row.publication_status = 'pending'
+    db.session.commit()
+    assert not question('Any 5AM1 results?', payload).choices
+    assert not question('Any 5 amino results?').links
+
+
+def test_unlisted_product_discovery(app):
+    from app.peptides import catalog
+
+    assert not catalog().parse('5 amino')['hits']
+    for title, tag in [
+        ('42-Nova-7Q 50 mg', '42Nova'),
+        ('142-Nova-7Q', '142Nova'),
+        ('Other test', '42NovaHidden'),
+        ('42-Nova-7Q hidden', 'Hidden GB#3'),
+    ]:
+        row = PublicResult(title=title, created_by=1)
+        db.session.add(row)
+        apply_tags_to_record(row, tag)
+    db.session.commit()
+    result = question('Do you have any 42 nova results?', '{"action":"list","terms":["42 nova"]}')
+    assert [name for name, _ in result.links] == ['42-Nova-7Q 50 mg']
+    assert not question('Any 42 nova 5 mg results?').links
+    assert not question('Any 42 nova 8q results?').links
+    assert not question('Any 42 nova hidden results?').links
+    unrelated = question('Any 42 nova results?', '{"action":"list","terms":["Tirz"]}')
+    assert unrelated.links == result.links

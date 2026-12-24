@@ -87,6 +87,15 @@ Suggestions are proposed shorthand and candidate names, never whole questions. T
 
 Applying changes rebuilds the SQL index. Run the idempotent backfill again after a large publication, a seed update or changing the text aliases. Newly published and changed titles, missing index rows and changed catalog versions receive live matching until backfill. Tag scope, publication, attachments and accepted findings are checked live. Unindexed, tag-only, ambiguous and blend queries can cost more. A provider outage still allows local matching and refinement. Use `/publicresults` for browsing. Diagnose failures by exception class and aggregate inventory counts. Avoid logging questions, provider payloads, credentials or certificate data.
 
+## Products outside the catalog
+
+When a product is missing from the catalog, the assistant can search published titles and
+bot-visible tags for the requested phrase. Spacing, punctuation and boundaries between
+letters and digits are normalized. Numeric identifiers must match as whole numbers.
+A model-proposed expansion must have a corresponding public match and requires confirmation
+when the wording differs. The choice is scoped to the conversation. It never adds an alias.
+Explicit labeled strengths and batch filters still apply. A measured reading is never a label.
+
 ## Seed provenance and limits
 
 Version 1 contains 54 entries. The name and synonym lookup references in `app/peptides.json` use [PubChem](https://pubchem.ncbi.nlm.nih.gov/), [DailyMed](https://dailymed.nlm.nih.gov/dailymed/) for branded formulations, and [ClinicalTrials.gov](https://clinicaltrials.gov/) for development names. Examples for future verification include [LY3437943](https://clinicaltrials.gov/study/NCT04881760), [LY3298176](https://clinicaltrials.gov/search?term=LY3298176), [CagriSema](https://clinicaltrials.gov/study/NCT05567796), and [Mounjaro](https://dailymed.nlm.nih.gov/dailymed/search.cfm?query=Mounjaro). T and R strength codes come from the installation's requested shorthand. Other shortened names are search conventions and require local review. Reference links are lookup aids. No external catalog is queried during chat.

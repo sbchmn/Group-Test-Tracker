@@ -265,3 +265,26 @@ def test_strict_report_support_and_fences():
     payload['support']['7'] = []
     with pytest.raises(IntentError, match='invalid_note_support'):
         interpret(json.dumps(payload), data)
+
+
+def test_uncatalogued_tool_returns_public_evidence_before_synthesis(app):
+    from app.models import PublicResult
+    from app.routes import apply_tags_to_record
+
+    for title, tags in [('Report Delta', '73Delta'), ('73-Delta withheld', 'Hidden GB#3')]:
+        row = PublicResult(
+            title=title, created_by=1, item_results=[{'name': 'Identity', 'result': 'Confirmed'}]
+        )
+        db.session.add(row)
+        apply_tags_to_record(row, tags)
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'public_results', {'action': 'search', 'terms': ['73 delta']}),
+            response('openai', text='{"answer":"Identity was confirmed.","sources":[],"support":{}}'),
+        ]
+        answer = ask('a', 'u', 'Could you check whether we have any 73 delta results?', mentioned=True)
+        evidence = str(call.call_args.kwargs['input'])
+        assert 'Report Delta' in evidence and 'Confirmed' in evidence and 'withheld' not in evidence
+        assert 'Identity was confirmed.' in answer.text and 'Report Delta' in dict(answer.links)

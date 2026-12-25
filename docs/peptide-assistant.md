@@ -79,13 +79,13 @@ more weight. Existing notes need no reindexing. In the conversation tester, chec
 for the evidence supplied to the model. The model can answer the general part of a
 question after a partial or empty note lookup. Claims about GTM still require evidence.
 
-Each native tool request has its own parameters and results. A second call can
-write an answer after lookup. For interpreted reports the model can select a
-measurement or label calculation by reference. GTM displays measured values
-under their original report, computes label differences locally and rejects
-unbound numeric prose on the scoped path. Admin policies can be rendered from
-the cited sentences to preserve their limits and conditions. These checks do
-not establish that every qualitative assessment is correct.
+Each native tool request has its own parameters and results. The model writes the
+conversational reply in the configured voice. GTM checks citations, numeric policies,
+report values, units, bounds and comparison verdicts against the retrieved evidence.
+After a validation error, GTM can request one corrected reply with the same evidence
+within the remaining time and model call budget. The trace shows **Correction requested**.
+If validation still fails, GTM uses a local fallback. These checks cannot establish
+that every qualitative statement is correct.
 
 The model receives complete matching notes split into sentences. GTM validates the internal note IDs and sentence references, which helps keep qualifications tied to the statements they modify. Scoped results normally get a conversational answer. A request for raw readings, an explicit list or a link can use the local renderer. The model can ask a short question directly or review a lookup outcome with the verified options. GTM checks the question format, revalidates visible choices after generation and builds the buttons. A provider failure or exhausted budget leaves the verified local response available. Selecting a menu option that requests interpretation consumes a question allowance. Only selected public details are sent for interpretation. Certificate files, storage keys, private test records and access links are excluded. Review the provider’s data policies before publishing notes. The expiring follow-up state stores compact topics, filters and ID references.
 
@@ -116,9 +116,12 @@ The application compares the exact ratio before rounding for display. A reading 
 A bound such as NMT or NLT only supports a conclusion when the entire interval
 is on one side of the limit. EU/mg and EU/mL cannot be interchanged.
 
-In a guarantee comparison the model can choose a direct or playful presentation.
-GTM computes the decision and displays each checked metric. A met criterion only
-describes the supplied reading and threshold. It establishes no assurance of safety.
+For comparisons across a batch, GTM computes each product’s verdicts independently.
+The model receives the values, limits, verdicts and supporting note references.
+A missing fill reading leaves that check unverified even when purity is available.
+In a combined **Mass, Purity, & ID** row such as **Pass / 99.49% / Tirzepatide**,
+the percentage supports purity only. A mass status cannot establish a fill percentage.
+Meeting a criterion establishes no assurance of safety.
 
 ## Maintain product identities
 
@@ -251,7 +254,8 @@ required response formats stay separate. Each prompt accepts up to 4,000 charact
 
 **Style and terminology** sets the voice for composed replies in preview and on both platforms.
 A blank setting uses casual, playful wording. Saved guidance replaces that default and applies to factual
-answers as well as banter. Report values, links, menus and local fallback messages remain server-rendered.
+answers as well as banter. GTM supplies links and menus. If an interpretation omits
+published values, GTM can include the original readings below it.
 Reply examples are sent to the composer. Keep them public and free of secrets. Use the facts editor for knowledge. The planner
 can suggest related terms for indexed note retrieval. Literal words, topic,
 batch, product, prior context and synonyms contribute to selection. GTM checks

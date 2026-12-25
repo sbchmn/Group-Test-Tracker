@@ -94,3 +94,93 @@ def test_product_specific_guarantee_matches_label():
 def test_fill_requires_single_valid_label(label, multi_unit):
     data = evidence('90% fill', '27 mg', label=label, multi_unit=multi_unit)
     assert evaluate(data)[0]['passed'] is None
+
+
+@pytest.mark.parametrize('draft', [
+    'Purity missed at 99.90% vs ≥98%.',
+    'Purity never met the bar at 99.90% vs ≥98%.',
+    'Purity passed at 99.90% vs ≤98%.',
+    'Purity passed at 99.90% vs >98%.',
+    'Purity passed at 99.90 mg vs ≥98%.',
+    'Purity passed at 99.90% vs ≥98%. Fill passed too.',
+    'Purity passed at 99.90% vs ≥98%. It failed.',
+    'Purity passed at 99.90% vs ≥98%. See https://example.org.',
+])
+def test_comparison_rejects_wrong_verdict_bound_unit_and_extra_claims(draft):
+    data = evidence('98% purity', '99.90%', 'Purity')
+    raw = json.dumps(dict(answer=draft, sources=[1], support={'1': [1]}))
+    with pytest.raises(IntentError):
+        interpret(raw, data, checks=evaluate(data))
+
+
+def test_comparison_uses_the_actual_policy_sentence():
+    data = evidence('98% purity', '99.90%', 'Purity')
+    data['notes'][1] += ' There were 98 participants.'
+    draft = 'Purity came in at 99.90%, clearing the 98% minimum. Give that vial a medal.'
+    for index in (1, 2):
+        raw = json.dumps(dict(answer=draft, sources=[1], support={'1': [index]}))
+        if index == 1:
+            assert interpret(raw, data, checks=evaluate(data)) == (draft, [1])
+        else:
+            with pytest.raises(IntentError, match='invalid_note_support'):
+                interpret(raw, data, checks=evaluate(data))
+
+
+def test_report_prose_keeps_products_and_bounds_separate():
+    data = evidence('98% purity', '99.90%', 'Purity', title='Sample A')
+    other = evidence('98% purity', 'NMT 0.05 EU/mL', 'Endotoxin', title='Sample B')['reports'][0]
+    other['reference'] = 'report_2'
+    data['reports'].append(other)
+    draft = 'Sample A\nPurity was 99.90%.\nSample B\nEndotoxin was no more than 0.05 EU/mL.'
+    assert interpret(json.dumps(dict(answer=draft)), data) == (draft, [])
+    for change in (('Sample A', 'Sample B'), ('no more than', 'less than'), ('EU/mL', 'EU/mg'),
+                   ('Purity', 'Fill'), ('99.90%', '99.90 mg')):
+        with pytest.raises(IntentError):
+            interpret(json.dumps(dict(answer=draft.replace(*change))), data)
+
+
+@pytest.mark.parametrize('draft', [
+    'At most 98% purity and 90% fill.',
+    'Purity≤98% and fill≥90%.',
+    'At least -98% purity and 90% fill.',
+    'At least 90% purity and 98% fill.',
+    'Greater than 98% purity and 90% fill.',
+    'At least 98% purity.',
+    'At least 98% purity and 90 mg fill.',
+])
+def test_policy_rejects_modified_limits(draft):
+    from app.answer_validation import policy
+
+    note = 'Vendor guaranteed 98% or greater purity and 90% or greater fill.'
+    with pytest.raises(IntentError):
+        policy(draft, note, note)
+
+
+def test_mixed_verdict_uses_verified_numbers_and_keeps_the_models_wording():
+    data = evidence('98% purity and 90% fill', '95.0%', 'Purity')
+    data['reports'][0]['measurements'].append(
+        dict(metric='Net content', value='27 mg', reference='measurement_2')
+    )
+    draft = 'Purity missed at 95.0% vs ≥98%. Fill passed by a whisker at 90.00% vs ≥90%.'
+    raw = json.dumps(dict(answer=draft, sources=[1], support={'1': [1]}))
+    assert interpret(raw, data, checks=evaluate(data)) == (draft, [1])
+
+
+def test_partial_page_cannot_claim_a_whole_batch_pass():
+    data = evidence('98% purity', '99.90%', 'Purity', title='Example A', page={'total': 4})
+    checks = evaluate(data)
+    assert checks[0]['grouped']
+    draft = 'Purity passed at 99.90% vs ≥98%.'
+    raw = json.dumps(dict(answer=draft, sources=[1], support={'1': [1]}))
+    with pytest.raises(IntentError, match='unbound_comparison'):
+        interpret(raw, data, checks=checks)
+    assert render(checks)[0].startswith('Example A\n')
+
+
+def test_report_prose_can_use_explicit_units_from_the_column():
+    data = evidence('90% fill', '31.51', 'Actual (mg)')
+    draft = 'Net content came in at 31.51 mg.'
+    assert interpret(json.dumps(dict(answer=draft)), data) == (draft, [])
+    data['reports'][0]['measurements'][0]['metric'] = 'Actual'
+    with pytest.raises(IntentError):
+        interpret(json.dumps(dict(answer=draft)), data)

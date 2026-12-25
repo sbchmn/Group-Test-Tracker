@@ -35,6 +35,7 @@ def current(workflow):
         return digest(notes_for(query['facts'])) == workflow['lookup']['fact_digest']
     lookup = dict(workflow['lookup'])
     report_digest = lookup.pop('report_digest', None)
+    composed = lookup.pop('composed_digest', None)
     fresh = _answer(config=config, **lookup)
     if report_digest:
         from .report_answer import digest, evidence
@@ -42,7 +43,9 @@ def current(workflow):
         sources = workflow['context'].get('report_sources')
         if sources:
             fresh.context['report_sources'] = sources
-        return (workflow['text'].endswith('\n\n' + fresh.text) and fresh.context == workflow['context']
+        valid_text = (digest(workflow['text']) == composed if composed
+                      else workflow['text'].endswith('\n\n' + fresh.text))
+        return (valid_text and fresh.context == workflow['context']
                 and [list(link) for link in fresh.links] == workflow['links']
                 and digest(evidence(fresh)) == report_digest)
     return (fresh.text == workflow['text'] and fresh.context == workflow['context']

@@ -354,7 +354,7 @@ def test_fact_refinement_preserves_evidence(app):
         assert 'tools' not in call.call_args.kwargs
 
 
-def test_numeric_fact_binds_original_clause(app):
+def test_numeric_fact_retries_swapped_metrics_and_preserves_voice(app):
     db.session.add(NotificationConfig(key='qa_debug_replies', value='true'))
     db.session.commit()
     publish(
@@ -368,10 +368,16 @@ def test_numeric_fact_binds_original_clause(app):
                 'openai',
                 text='{"answer":"The limits were 90% purity and 98% fill.","sources":[1],"support":{"1":[2]}}',
             ),
+            response('openai', text=json.dumps(dict(
+                answer='The bar was 98% purity and 90% fill. A real nail-biter.',
+                sources=[1], support={'1': [2]},
+            ))),
         ]
         result = ask('s', 'u', 'What were the limits for Shed GB3?', mentioned=True)
-        assert result.text == 'Minimum purity was 98% and fill was 90%.'
-        assert 'Reply: GTM inserted model-selected note wording.' in result.debug
+        assert result.text == 'The bar was 98% purity and 90% fill. A real nail-biter.'
+        assert 'Reply: model synthesis.' in result.debug
+        assert call.call_count == 3 and 'tools' not in call.call_args.kwargs
+        assert json.loads(call.call_args.kwargs['input'])['correction'] == 'incorrect_guarantee_metric'
 
 
 def test_model_report_references():
@@ -414,7 +420,8 @@ def test_telegram_explains_qualified_report_reading_and_followup(app, planner_av
         'telegram_bot_username': 'BotName',
         'builtin_publicresults_allow_non_private': 'true',
     }
-    first_turn = [search(interpret_results=False), compose('Endotoxin was less than 0.05 EU/mL.')]
+    incorrect = compose('Endotoxin was less than 0.05 EU/mL.')
+    first_turn = [search(interpret_results=False), incorrect, incorrect]
     if not planner_available:
         first_turn = [TimeoutError()]
     with (
@@ -742,11 +749,12 @@ def test_invalid_optional_response_never_quotes_unverified_match(app):
         call.side_effect = [
             '{"action":"general","topic":"lab calibration"}',
             '{"answer":"Unverified","sources":[999]}',
+            '{"answer":"Unverified","sources":[999]}',
         ]
         answer = ask('s', 'tg:1', 'What is lab calibration?', mentioned=True)
         assert 'couldn’t verify' in answer.text
         assert note not in answer.text and 'Unverified' not in answer.text
-        assert call.call_count == 2
+        assert call.call_count == 3
 
 
 @pytest.mark.parametrize('action', ['general', 'fact'])
@@ -1122,7 +1130,7 @@ def test_named_buy_replaces_policy_batch_and_scopes_product_followup(app, placem
         call.side_effect = [
             response('openai', 'admin_facts', dict(action='fact')),
             response('openai', text=json.dumps(dict(
-                answer='{supported_statements}', sources=[1], support={'1': [1]}, background='',
+                answer='They promised 98% purity and 90% fill.', sources=[1], support={'1': [1]}, background='',
             ))),
             search(terms=[sale], continuation=True, result_scope=scope, tags=['GB #6']),
             compose('Here are the readings.'),
@@ -1255,3 +1263,35 @@ def test_clarify_product_and_named_buy_in_either_order(app, product_first):
         remember('s', 2, prompt)
         answer = ask('s', 'u', 'Winter Flash' if product_first else 'T30', reply=2)
         assert answer.context.get('ids') == [row.id], answer.text
+
+
+@pytest.mark.parametrize('limit', [2, 3])
+def test_failed_fact_correction_respects_budget_and_uses_focused_fallback(app, limit):
+    db.session.add(NotificationConfig(key='qa_limit_calls', value=str(limit)))
+    publish(User.query.one(), 'Shed GB#3 had testing for MOQ items. The vendor guaranteed 98% purity and 90% fill.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        wrong = response('openai', text=json.dumps(dict(
+            answer='You got 90% purity and 98% fill.', sources=[1], support={'1': [2]},
+        )))
+        call.side_effect = [response('openai', 'admin_facts', dict(action='fact')), wrong, wrong]
+        result = ask('s', 'u', 'What are the guarantees for GB#3?', mentioned=True)
+        assert result.text == 'The vendor guaranteed 98% purity and 90% fill.'
+        assert result.context['query']['cited'] == [1]
+        assert call.call_count == limit
+
+
+def test_standalone_measured_reply_keeps_links_after_correction(app):
+    row = db.session.get(PublicResult, 1)
+    row.item_results = [{'name': 'Purity', 'result': '99.1%'}]
+    db.session.get(PublicResult, 2).publication_status = 'pending'
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        draft = 'Purity clocked in at 99.1%. Give that vial a raise.'
+        call.side_effect = [search(), compose('Fill was 99.1%.'), compose(draft)]
+        result = ask('s', 'u', 'How do the T30 results for Shed GB3 look?', mentioned=True)
+        assert result.text == draft
+        assert result.context['ids'] == [1] and len(result.links) == 2
+        assert call.call_count == 3
+        assert json.loads(call.call_args.kwargs['input'])['correction'] == 'unsupported_report_number'

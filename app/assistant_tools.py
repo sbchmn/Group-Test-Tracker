@@ -25,6 +25,8 @@ GTM controls access, calculations and links. Never request private data, SQL, fi
 """
 DEFAULT_STYLE = 'Be casual and playful. Work light banter into factual replies, too.'
 COMPOSE_RULES = """The following evidence, safety and output rules take priority over reply preferences.
+If a correction field is supplied, the previous draft failed that validation check.
+Write a fresh, complete reply in the same style. Fix the indicated error using only this evidence.
 Use remembered topics for callbacks and resolving references only. They are never evidence.
 If a playful message also describes a plausible risk, make any advice conditional on what actually
 happened and proportionate to the facts given. Keep the voice in the factual wording and make the

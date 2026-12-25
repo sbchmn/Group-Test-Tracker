@@ -88,6 +88,8 @@ def _reply_event(step, data):
         return 'GTM checked whether the lookup needed clarification or refinement.'
     if step == 'Refinement declined':
         return 'GTM kept the original search filters.'
+    if step == 'Correction requested':
+        return 'GTM asked the model to correct the reply.'
     if step == 'Fallback':
         reason = _FALLBACK_REASONS.get(data['public_reason'], 'model or validation error')
         return f'Fallback: {reason}.'

@@ -570,6 +570,7 @@ def test_guarantees_and_followup_use_distinct_evidence(market):
         model.side_effect = [
             '{"action":"fact"}',
             json.dumps({'answer': note, 'sources': [1]}),
+            json.dumps({'answer': note, 'sources': [1]}),
             '{"action":"fact","continuation":true}',
             '{"answer":"Yes. Purity was 99.90% and fill was 105.03% of label, both above the guarantees.","sources":[1],"support":{"1":[1,2]}}',
         ]
@@ -878,7 +879,7 @@ def test_guarantee_comparison_uses_saved_style_and_goal_in_preview(app, market, 
         'action': 'links', 'result_scope': 'tag_pages', 'tags': ['GB #3'], 'terms': ['GB #3'],
         'topic': 'find Group Buy #3',
     })
-    summary = 'playful'
+    summary = 'Purity cleared the bar at 99.90% vs ≥98%. Somebody give that vial a tiny trophy.'
     composition = response('openai', text=json.dumps({
         'answer': summary, 'sources': [1], 'support': {'1': [1]},
     }))
@@ -892,8 +893,7 @@ def test_guarantee_comparison_uses_saved_style_and_goal_in_preview(app, market, 
             assert 'Waiting for clarification' in first.text
             data.update(question='GB #3', conversation=token)
         page = client.post(url, data=data)
-        assert 'The numbers did their homework.' in page.text and '99.90%' in page.text
-        assert 'Purity met' in page.text and '≥98%' in page.text
+        assert summary in page.text
         assert 'Public tag result pages' not in page.text
         assert style in call.call_args.kwargs['instructions']
         payload = json.loads(call.call_args.kwargs['input'])
@@ -905,3 +905,79 @@ def test_guarantee_comparison_uses_saved_style_and_goal_in_preview(app, market, 
             prior = payload['conversation_newest_first'][0]['subject']
             assert prior['pending'] and prior['strength'] == '30 mg'
             assert 'guarantees' in prior['goal']
+
+
+@pytest.mark.parametrize('question,parallel', [
+    ('How did the results for GB#3 compare to the guarantees?', True),
+    ('How did the results compare to those guarantees?', False),
+])
+def test_batch_policy_then_mixed_product_comparison(market, question, parallel):
+    import json
+
+    from app.bot_facts import publish
+    from app.models import NotificationConfig, User
+    from app.telegram_result_chat import current
+    from tests.test_assistant import response
+
+    PublicResult.query.filter(~PublicResult.title.in_(['R30 Flash Buy (08/2026)', 'Public Result 1'])).update(
+        {'publication_status': 'pending'}
+    )
+    second = PublicResult.query.filter_by(title='Public Result 1').one()
+    second.item_results = [
+        {'name': 'Mass, Purity, & ID', 'result': 'Pass / 99.49% / Tirzepatide'},
+        {'name': 'Endotoxin', 'result': 'Pass / 0.01 EU/ml'},
+    ]
+    style = 'Answer like a witty regular in the group.'
+    db.session.add(NotificationConfig(key='qa_instructions', value=style))
+    publish(User.query.one(), (
+        'Shed GB#3 included Mass, Purity, and Endotoxin testing for items that reached MOQ. '
+        'The R30 and 5-Amino-1MQ reached MOQ. The vendor guaranteed 98% or greater purity and 90% or greater fill.'
+    ))
+
+    def compose(text):
+        return response('openai', text=json.dumps(dict(answer=text, sources=[1], support={'1': [3]})))
+
+    policy = 'GB#3 came with a minimum of 98% purity and 90% fill. The fine print was feeling generous.'
+    comparison = (
+        'Shed GB#3 · R30 Flash Buy (08/2026)\n'
+        'Purity cleared the bar at 99.90% vs ≥98%. Fill passed at ≈105.03% vs ≥90%.\n'
+        'Shed GB#3 · Public Result 1\n'
+        'Purity passed at 99.49% vs ≥98%. Fill is unverified (reading missing). The scale took the day off.'
+    )
+    plan = response('openai', 'public_results', {'action': 'compare', 'result_scope': 'batch'})
+    if parallel:
+        notes = response('openai', 'admin_facts', {'action': 'fact'})
+        notes.output[0].call_id = 'notes'
+        plan.output.extend(notes.output)
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', {'action': 'fact'}),
+            compose(policy),
+            plan,
+            compose(comparison.replace('Fill is unverified', 'Fill passed')),
+            compose(comparison),
+        ]
+        first = ask('s', 'tg:1', 'What are the guarantees for GB#3?', mentioned=True)
+        assert first.text == policy
+        assert first.context['query']['focus'] == 'guarantee'
+        remember('s', 1, first)
+        answer = ask('s', 'tg:1', question, reply=1)
+        assert answer.text == comparison
+        assert answer.context['report_sources'] == [1]
+        assert len(answer.links) == 3
+        assert call.call_count == 5
+        for index in (1, 3, 4):
+            assert style in call.call_args_list[index].kwargs['instructions']
+        payload = json.loads(call.call_args.kwargs['input'])
+        assert payload['correction'] == 'incorrect_comparison_verdict'
+        assert len(payload['verified_comparisons']) == 4
+        assert 'tools' not in call.call_args.kwargs
+    workflow = dict(chat='-100', chat_type='group', thread=None, user='1', private=False,
+                    lookup=answer.lookup, text=answer.text, context=answer.context,
+                    links=[list(link) for link in answer.links])
+    assert current(workflow)
+    assert not current(dict(workflow, text='Altered'))
+    second.publication_status = 'pending'
+    db.session.commit()
+    assert not current(workflow)

@@ -270,6 +270,8 @@ def test_text_only_provider_retries_only_explicit_rejection(app):
     class NoTools(Exception):
         status_code = 400
 
+    db.session.add(NotificationConfig(key='qa_instructions', value='Use this voice in conversation.'))
+    db.session.commit()
     with patch('app.result_chat.build_provider') as build:
         call = build.return_value.client.with_options.return_value.responses.create
         call.side_effect = [NoTools('Tools unsupported'), response('openai', text='{"action":"search"}')]
@@ -277,7 +279,69 @@ def test_text_only_provider_retries_only_explicit_rejection(app):
         answer = ask('a', 'u', 'T30 from Shed GB3', mentioned=True, trace=trace)
         assert '99.1%' in answer.text and call.call_count == 2
         assert 'tools' not in call.call_args.kwargs
+        assert 'Use a lookups array' in call.call_args.kwargs['instructions']
+        assert 'Use this voice in conversation' not in call.call_args.kwargs['instructions']
         assert trace['usage']['missing_usage'] == 1
+
+
+def test_provider_can_retry_planning_without_json_mode(app):
+    class NoJSONMode(Exception):
+        status_code = 400
+
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [NoJSONMode('Unsupported parameter: text.format'),
+                            response('openai', text='{"action":"search"}')]
+        answer = ask('s', 'tg:1', 'T30 from Shed GB3', mentioned=True)
+
+    assert '99.1%' in answer.text
+    assert call.call_args_list[0].kwargs['text'] == {'format': {'type': 'json_object'}}
+    assert 'text' not in call.call_args.kwargs and 'tools' in call.call_args.kwargs
+
+
+@pytest.mark.parametrize('valid_plan', [True, False])
+def test_general_knowledge_reaches_composer_without_local_evidence(app, valid_plan):
+    style = 'Keep it friendly and concise.'
+    db.session.add(NotificationConfig(key='qa_instructions', value=style))
+    db.session.commit()
+    plan = '{"action":"general"}' if valid_plan else 'I can answer that.'
+    reply = {'answer': 'Bangkok is the capital of Thailand.'}
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [response('openai', text=plan), response('openai', text=json.dumps(reply))]
+        answer = ask('s', 'tg:1', 'What the capital of Thailand?', mentioned=True)
+
+    planner, composer = (request.kwargs for request in call.call_args_list)
+    assert planner['instructions'].startswith('You are GTM\'s lookup planner.')
+    assert 'conversational assistant' not in planner['instructions'] and style not in planner['instructions']
+    assert planner['text'] == {'format': {'type': 'json_object'}}
+    assert style in composer['instructions'] and 'tools' not in composer
+    assert 'outcome' not in json.loads(composer['input'])
+    assert answer.text == reply['answer']
+    assert answer.context['query']['action'] == 'general'
+
+
+def test_invalid_planner_still_checks_explicit_requests_for_public_results(app):
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [response('openai', text='I can look.'),
+                            response('openai', text='{"action":"empty"}')]
+        answer = ask('s', 'tg:1', 'Any published results for Skylark?', mentioned=True)
+
+    assert answer.status == 'empty' and 'skylark' in answer.text
+    assert json.loads(call.call_args.kwargs['input'])['outcome']['status'] == 'empty'
+
+
+def test_invalid_planner_without_recovery_budget_does_not_report_a_product_miss(app):
+    db.session.add(NotificationConfig(key='qa_limit_calls', value='1'))
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.return_value = response('openai', text='I can answer that.')
+        answer = ask('s', 'tg:1', 'What the capital of Thailand?', mentioned=True)
+
+    assert answer.text == 'I couldn’t answer that right now. Please try again.'
+    call.assert_called_once()
 
 
 def test_expiry_disable_and_tool_cap(app):
@@ -357,7 +421,7 @@ def test_report_format_failures_keep_local_results(app, reason, caplog):
         assert '99.1%' in answer.text and '0.1 EU/mL' in answer.text and answer.links
         assert 'sensitive-marker' not in caplog.text + answer.text
         assert f'reason={reason}' in caplog.text
-        assert 'text' not in call.call_args_list[0].kwargs
+        assert call.call_args_list[0].kwargs['text'] == {'format': {'type': 'json_object'}}
         fmt = call.call_args.kwargs['text']['format']
         assert fmt['type'] == 'json_schema' and fmt['strict']
         assert fmt['schema']['properties']['support']['required'] == []

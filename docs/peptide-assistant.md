@@ -59,7 +59,7 @@ can also request the public catalog. A validated scope takes precedence over
 words in the question. Older action-only responses without a complete plan and
 provider outages retain the local parser for compatibility.
 
-An ordinary question never creates a fact. The first AI call selects read-only GTM lookups from a fixed list. It can combine `public_results` for measurements, `public_certificates` for availability and `admin_facts` for local knowledge. GTM validates the plan, applies visibility rules and resolves ambiguous products and batches before the answer step. The model cannot execute SQL or access private tests or files. Unknown lookup names trigger the local fallback.
+An ordinary question never creates a fact. The planner can choose a direct reply or select read-only GTM lookups from a fixed list. It can combine `public_results` for measurements, `public_certificates` for availability and `admin_facts` for local knowledge. GPT planning requests use JSON mode when supported, and GTM validates the result before applying visibility rules and resolving ambiguous products and batches. The composer receives the evidence and the reply style. The model cannot execute SQL or access private tests or files.
 
 Ask for “GB result pages” to browse one link per matching group buy tag, or
 “tag pages” for the wider directory. For result page searches, “GB”, “group buy” and “buy” are interchangeable.

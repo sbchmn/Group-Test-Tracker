@@ -32,9 +32,12 @@ from .result_analysis.providers.registry import build_provider
 from .result_analysis.settings import PROVIDERS, provider_config
 from .result_attachments import public_certificate_contexts
 from .result_intent import (
+    AVAILABLE,
+    BROWSE,
     EVIDENCE_PROMPT,
     PROMPT,
     REPORTS,
+    TEXT_PLAN_PROMPT,
     IntentError,
     interpret,
     product_words,
@@ -137,7 +140,7 @@ def _parse(question, model, *, hints, settings):
     return plan
 
 
-def _complete(question, model, prompt, settings):
+def _complete(question, model, prompt, settings, *, planner_json=True):
     config = provider_config(configs=settings)
     config['model'] = model or config['model']
     # Release the settings read transaction before waiting for network I/O.
@@ -150,23 +153,21 @@ def _complete(question, model, prompt, settings):
     turn.stats.update(provider=config['name'], model=config['model'])
     client = build_provider(config).client.with_options(timeout=min(10, turn.remaining()), max_retries=0)
     try:
-        return assistant_tools.complete(client, config, turn, question, prompt)
+        return assistant_tools.complete(client, config, turn, question, prompt, planner_json=planner_json)
     except Exception as exc:
-        # Some text-only models reject tool registration before generation.
-        # Retry only an explicit capability rejection, never a timeout or 429.
-        if not (
-            prompt.startswith(PROMPT)
-            and getattr(exc, 'status_code', None) in (400, 422)
-            and 'tool' in str(exc).lower()
-            and re.search(r'not support|unsupported|does not allow', str(exc), re.IGNORECASE)
-        ):
+        # Retry only a capability rejection, never a timeout or rate limit.
+        if prompt not in (PROMPT, TEXT_PLAN_PROMPT) or getattr(exc, 'status_code', None) not in (400, 422):
             raise
-        _ai_fallback(settings, 'public_result_parser', IntentError('tools_unsupported'))
-        fallback = prompt.replace(
-            'Use native tools for local evidence, separate calls for independent searches.',
-            'Return JSON only. Use a lookups array of source names and one action for the whole question.',
-        )
-        return _complete(question, model, fallback, settings)
+        error = str(exc).lower()
+        if not re.search(r'not support|unsupported|does not allow', error):
+            raise
+        if config['name'] == 'openai' and planner_json and re.search(r'json|response_format|text\.format', error):
+            _ai_fallback(settings, 'public_result_parser', IntentError('planner_format_unsupported'))
+            return _complete(question, model, prompt, settings, planner_json=False)
+        if prompt == PROMPT and 'tool' in error:
+            _ai_fallback(settings, 'public_result_parser', IntentError('tools_unsupported'))
+            return _complete(question, model, TEXT_PLAN_PROMPT, settings, planner_json=planner_json)
+        raise
 
 
 BACKGROUND_GUIDANCE = """Use general knowledge to answer practical questions and explain concepts if it helps.
@@ -1056,13 +1057,13 @@ def _ask(scope, user, question, reply, choice, mentioned):
         if context.get('ids'):
             hints['public_reports_in_context'] = len(context['ids'])
             hints['reply_to_report_message'] = bool(reply)
-        recover_notes = False
+        recover_plan = False
         try:
             ai = _parse(question, config.get('qa_model'), hints=hints, settings=config)
         except Exception as exc:
             _ai_fallback(config, 'public_result_parser', exc)
             ai = {}
-            recover_notes = isinstance(exc, json.JSONDecodeError) or (
+            recover_plan = isinstance(exc, json.JSONDecodeError) or (
                 isinstance(exc, IntentError) and (str(exc).startswith('invalid_') or str(exc) == 'empty_response')
             )
         index = ai.get('history_index', 1)
@@ -1101,7 +1102,7 @@ def _ask(scope, user, question, reply, choice, mentioned):
         else:
             # Compatibility with action-only text providers and offline catalog searches.
             answer = _local_answer(question, text, parsed, ai, cat, context, prior, config,
-                                   recover_notes=recover_notes)
+                                   recover_plan=recover_plan)
         if not answer.context and (
             answer.status == 'clarify' or turn.requests or ai.get('action') == 'clarify'
         ):
@@ -1125,7 +1126,7 @@ def _ask(scope, user, question, reply, choice, mentioned):
     return answer
 
 
-def _local_answer(question, text, parsed, ai, cat, context, prior, config, *, recover_notes=False):
+def _local_answer(question, text, parsed, ai, cat, context, prior, config, *, recover_plan=False):
     blocked = re.search(r'\b(?:dose|dosing|inject|buy online|dosage)\b', text)
     follow_up = context.get('ids') and re.search(
         r'\b(?:what does (?:that|this|it) mean|what do (?:these|those|they) mean|is that (?:normal|high|low))\b',
@@ -1154,7 +1155,7 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config, *, re
     match = None if reports else bot_facts.lookup(text, cat, context, ai)
     general = not blocked and ai.get('action') == 'general' and not BATCH.search(text)
     turn = active.get()
-    recovery_available = recover_notes and turn.stats['calls'] < turn.limits['calls'] and turn.remaining() > 0
+    recovery_available = recover_plan and turn.stats['calls'] < turn.limits['calls'] and turn.remaining() > 0
     if match and match[1] and (ai or recovery_available):
         answer = _fact_answer(question, *match, prior, config, optional=general)
         if answer is not None:
@@ -1199,11 +1200,20 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config, *, re
     ):
         query = {}
     if not query and not ai:
+        if recovery_available and not (blocked or parsed['hits'] or BATCH.search(text) or context.get('ids')):
+            return _general_answer(question, {}, prior, config)
         return Answer('AI is unavailable. Please give the full product or use /publicresults.')
+    if (
+        recover_plan and not context.get('ids') and _unconfirmed_product_query(query)
+        and not (AVAILABLE.search(text) or BROWSE.search(text) or wants_findings(text))
+    ):
+        if recovery_available:
+            return _general_answer(question, {}, prior, config)
+        return Answer('I couldn’t answer that right now. Please try again.')
     answer = _answer(query, config)
     if answer.reports:
         return _report_answer(question, answer, config, use_model=bool(ai) and not query.get('offline'))
-    if ai and _unconfirmed_product_miss(answer, [query]):
+    if (ai or recovery_available) and _unconfirmed_product_miss(answer, [query]):
         return _resolve(question, answer, [query], config, active.get())
     return answer
 
@@ -1450,17 +1460,16 @@ def _recheck(answer, config):
     return answer
 
 
+def _unconfirmed_product_query(query):
+    return bool(query.get('discovery')) and not any(query.get(key) for key in (
+        'name', 'tags', 'tag_id', 'strength', 'report', 'finding', 'displayed',
+        'selection', 'vendor', 'date', 'lot', 'all',
+    ))
+
+
 def _unconfirmed_product_miss(answer, queries):
-    return (
-        answer.status == 'empty'
-        and not answer.choices
-        and len(queries) == 1
-        and bool(queries[0].get('discovery'))
-        and not any(queries[0].get(key) for key in (
-            'name', 'tags', 'tag_id', 'strength', 'report', 'finding', 'displayed',
-            'selection', 'vendor', 'date', 'lot', 'all',
-        ))
-    )
+    return (answer.status == 'empty' and not answer.choices and len(queries) == 1
+            and _unconfirmed_product_query(queries[0]))
 
 
 def _resolve(question, answer, queries, config, turn):

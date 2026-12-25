@@ -258,6 +258,13 @@ def complete(client, config, turn, question, prompt, *, planner_json=True):
             max_tokens=cap,
         )
     else:
+        request_input = question if len(conversation) == 1 else conversation
+        if planning:
+            # JSON mode checks input messages. Keep them identical on a format-only retry.
+            request_input = [
+                {'role': 'developer', 'content': 'When returning a text decision, return one JSON object.'},
+                *conversation,
+            ]
         if planning and planner_json:
             params['text'] = {'format': {'type': 'json_object'}}
         elif evidence_kind:
@@ -267,7 +274,7 @@ def complete(client, config, turn, question, prompt, *, planner_json=True):
         response = client.responses.create(
             **params,
             instructions=instructions,
-            input=question if len(conversation) == 1 else conversation,
+            input=request_input,
             store=False,
             max_output_tokens=cap,
         )

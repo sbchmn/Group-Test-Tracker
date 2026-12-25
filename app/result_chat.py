@@ -57,6 +57,8 @@ class Answer:
     reports: list = field(default_factory=list, repr=False)
     status: str = 'matched'
     outcomes: dict = field(default_factory=dict, repr=False)
+    reply_source: str = 'GTM rendering'
+    debug: str = field(default='', repr=False)
 
 
 def _reserve(user, config):
@@ -251,6 +253,7 @@ def _compose_fact(question, query, notes, prior, config):
     ):
         raise IntentError('invalid_fact_sources')
     cited = bot_facts.supported_text(result, notes)
+    source = 'model synthesis'
     if active.get() and active.get().requests and sources and (FACT_NUMBER.search(answer) or '{' in answer):
         # Keep numerical policies with their original metric, operator and condition.
         # Only extract sentences after validating all note and sentence references.
@@ -261,8 +264,10 @@ def _compose_fact(question, query, notes, prior, config):
         quantities = FACT_IDENTIFIER.sub(lambda match: '' if match[0] in known_identifiers else match[0], prose)
         if FACT_NUMBER.search(quantities):
             answer = cited
-        else:
+            source = 'GTM inserted model-selected note wording'
+        elif '{supported_statements}' in answer:
             answer = answer.replace('{supported_statements}', cited)
+            source = 'GTM inserted model-selected note wording'
     answer = ' '.join(answer.split())
     try:
         background = _validate_background(result.get('background', ''))
@@ -280,9 +285,9 @@ def _compose_fact(question, query, notes, prior, config):
             or re.search(r'\b(?:microbial|potency)\b', answer, re.IGNORECASE)
         )
     ):
-        return bot_facts.MPE_DEFINITION, []
+        return bot_facts.MPE_DEFINITION, [], 'GTM terminology'
     if not answer and not sources:
-        return background or None, []
+        return background or None, [], 'model guidance'
     if not answer:
         raise IntentError('empty_fact_answer_with_sources')
     if not sources:
@@ -317,18 +322,11 @@ def _compose_fact(question, query, notes, prior, config):
         cited += ' ' + ' '.join(query['tags'])
     if set(FACT_NUMBER.findall(answer)) - set(FACT_NUMBER.findall(cited)):
         raise IntentError('unsupported_fact_number')
-    return '\n\n'.join(filter(None, (answer, background))), list(dict.fromkeys(sources))
+    return '\n\n'.join(filter(None, (answer, background))), list(dict.fromkeys(sources)), source
 
 
 def _ai_fallback(config, operation, exc):
     turn = active.get()
-    if turn:
-        turn.stats['fallbacks'] += 1
-        turn.event(
-            'Fallback',
-            operation=operation,
-            reason=str(exc) if isinstance(exc, IntentError) else type(exc).__name__,
-        )
     provider = (config.get('result_analysis_provider') or 'openai').strip().lower()
     if provider not in PROVIDERS:
         provider = 'openai'
@@ -339,32 +337,45 @@ def _ai_fallback(config, operation, exc):
         outcome='local_fallback',
         reason=str(exc) if isinstance(exc, IntentError) else None,
     )
+    if turn:
+        turn.stats['fallbacks'] += 1
+        turn.event(
+            'Fallback',
+            operation=operation,
+            reason=str(exc) if isinstance(exc, IntentError) else type(exc).__name__,
+            public_reason=reason,
+        )
     append_provider_diagnostic(provider, operation, None, reason)
 
 
 def _fact_answer(question, query, notes, prior, config, *, optional=False):
     try:
-        text, cited = _compose_fact(question, query, notes, prior, config)
+        text, cited, source = _compose_fact(question, query, notes, prior, config)
         if text is None:
             if optional:
                 return None
             text = 'I don’t have enough information in the public notes to answer that.'
+            source = 'no supported answer'
     except assistant_tools.MoreEvidence:
         raise
     except Exception as exc:
         _ai_fallback(config, 'public_fact_answer', exc)
+        source = 'GTM fallback'
         if bot_facts.MPE.search(norm(question)):
             text, cited = bot_facts.MPE_DEFINITION, []
         elif optional:
             return Answer('I couldn’t verify the local explanation right now. Please try again later.')
         else:
             text, cited = bot_facts.render_notes({key: notes[key] for key in query['facts'][:2]}, query)
+            if cited:
+                source = 'GTM rendered public notes directly'
     # A note may have been edited or withdrawn during the network call.
     if bot_facts.notes_for(query['facts']) != notes:
         return Answer('The public notes changed while I was answering. Please ask again.')
     query = {**query, 'cited': cited}
     return Answer(
-        text, context={'query': query}, lookup={'query': query, 'fact_digest': bot_facts.digest(notes)}
+        text, context={'query': query}, lookup={'query': query, 'fact_digest': bot_facts.digest(notes)},
+        reply_source=source,
     )
 
 
@@ -610,7 +621,8 @@ def _search(q, config, cat):
     if 'facts' in q:
         notes = bot_facts.notes_for(q['facts'][:2])
         text, q['cited'] = bot_facts.render_notes(notes, q)
-        return Answer(text, context={'query': q})
+        source = 'GTM rendered public notes directly' if q['cited'] else 'GTM rendering'
+        return Answer(text, context={'query': q}, reply_source=source)
     if 'ask' in q:
         return Answer(q['ask'], status='clarify')
     if not q.get('displayed') and not any(
@@ -850,6 +862,7 @@ def _general_answer(question, ai, prior, config):
     return Answer(
         text,
         context={'query': {'action': 'general', 'topics': [topic] if topic else []}},
+        reply_source='model guidance',
     )
 
 
@@ -876,12 +889,13 @@ def _report_answer(question, answer, config, *, use_model=True):
             raise
         except Exception as exc:
             _ai_fallback(config, 'public_report_answer', exc)
+    source = 'model synthesis with published readings' if summary else 'GTM report fallback'
     if not summary:
         summary = report_answer.fallback_explanation(data['reports'])
-    return _with_report_summary(answer, data, summary, cited, config)
+    return _with_report_summary(answer, data, summary, cited, config, reply_source=source)
 
 
-def _with_report_summary(answer, data, summary, cited, config):
+def _with_report_summary(answer, data, summary, cited, config, *, reply_source):
     fresh = _answer(config=config, **answer.lookup)
     if (
         fresh.text != answer.text
@@ -895,6 +909,7 @@ def _with_report_summary(answer, data, summary, cited, config):
             answer.context['report_sources'] = cited
         answer.lookup['report_digest'] = report_answer.digest(data)
         answer.text = summary + '\n\n' + answer.text
+        answer.reply_source = reply_source
     return answer
 
 
@@ -927,6 +942,7 @@ def ask(
                 result_ids=answer.context.get('ids', []),
                 validation='local fallback' if turn.stats['fallbacks'] else 'completed',
             )
+            answer.debug = turn.reply_debug(answer)
         return answer
     finally:
         active.reset(token)
@@ -1060,7 +1076,7 @@ def _ask(scope, user, question, reply, choice, mentioned):
             ai['continuation'] = True
         turn.event('Validated intent', plan=ai)
         if ai.get('action') == 'clarify' and (followup := assistant_plan.clarification(ai, question)):
-            answer = Answer(followup, status='clarify')
+            answer = Answer(followup, status='clarify', reply_source='model clarification')
         elif turn.requests or ai.get('result_scope') or ai.get('lookups') == ['admin_facts']:
             answer = _execute(question, text, parsed, ai, cat, context, config)
         elif (
@@ -1357,7 +1373,7 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
             answer.lookup['query']['note_ids'] = list(notes)
             return _with_report_summary(
                 answer, {'reports': answer.reports, 'notes': notes}, fact_reply.text,
-                fact_reply.context['query']['cited'], config,
+                fact_reply.context['query']['cited'], config, reply_source=fact_reply.reply_source,
             )
         if fact_reply is not None:
             return fact_reply
@@ -1457,4 +1473,5 @@ def _resolve(question, answer, queries, config, turn):
         answer.lookup['clarification'] = prompt
     answer.text = prompt
     answer.status = 'clarify'
+    answer.reply_source = 'model clarification'
     return answer

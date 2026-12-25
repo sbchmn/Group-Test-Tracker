@@ -78,8 +78,13 @@
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <h5>Conversation settings</h5>
   <label class="form-label" for="guidance">Style and terminology</label>
-  <textarea name="guidance" id="guidance" class="form-control" rows="4" maxlength="1200">{{ settings.qa_instructions or '' }}</textarea>
-  <p class="form-text">Applies to Telegram and Discord. GTM always enforces public access and evidence checks.</p>
+  <textarea name="guidance" id="guidance" class="form-control" rows="4" maxlength="1200" placeholder="Sound like a friendly lab teammate. Lead with the answer, explain jargon in plain English, and use dry humor sparingly.">{{ settings.qa_instructions or '' }}</textarea>
+  <p class="form-text">Shapes model-written replies on Telegram and Discord. GTM’s own status and fallback messages have fixed wording.</p>
+  <div class="form-check mb-2">
+    <input class="form-check-input" type="checkbox" id="debug_replies" name="debug_replies" value="true" {% if settings.qa_debug_replies == 'true' %}checked{% endif %}>
+    <label class="form-check-label" for="debug_replies">Show debug steps in chat replies</label>
+    <div class="form-text">Anyone who can see the reply can see its lookup summary, public record IDs, and fallback reason.</div>
+  </div>
   <div class="row g-2">
     {% for key, spec in fields.items() %}
     <div class="col-sm-6"><label for="{{ key }}" class="small">{{ spec[0] }}</label>

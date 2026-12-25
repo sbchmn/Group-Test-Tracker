@@ -92,9 +92,13 @@ def handle(message, sender, config, linked_user, choice=None):
         'chat_type': kind, 'thread': thread, 'private': answer.private, 'context': answer.context,
         'lookup': answer.lookup, 'text': answer.text, 'links': [list(link) for link in answer.links],
     }
+    body = answer.text
+    if answer.debug:
+        workflow['reply_debug'] = True
+        body += '\n\n' + answer.debug
     try:
         sent = send_telegram_interactive_message(
-            chat_id, answer.text, message_thread_id=thread, continuation=workflow, report_deferral=True,
+            chat_id, body, message_thread_id=thread, continuation=workflow, report_deferral=True,
             receiver_user_id=user if answer.private and kind != 'private' else None,
             reply_markup={'inline_keyboard': keyboard} if keyboard else None)
     except TelegramFailure as exc:

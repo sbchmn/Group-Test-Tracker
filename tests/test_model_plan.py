@@ -318,6 +318,8 @@ def test_fact_refinement_preserves_evidence(app):
 
 
 def test_numeric_fact_binds_original_clause(app):
+    db.session.add(NotificationConfig(key='qa_debug_replies', value='true'))
+    db.session.commit()
     publish(
         User.query.one(), 'Shed GB#3 tested qualifying products. Minimum purity was 98% and fill was 90%.'
     )
@@ -332,6 +334,7 @@ def test_numeric_fact_binds_original_clause(app):
         ]
         result = ask('s', 'u', 'What were the limits for Shed GB3?', mentioned=True)
         assert result.text == 'Minimum purity was 98% and fill was 90%.'
+        assert 'Reply: GTM inserted model-selected note wording.' in result.debug
 
 
 def test_model_report_references():

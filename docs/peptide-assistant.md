@@ -171,7 +171,12 @@ the configured history limit. **New conversation** clears the preview. Expired
 context requires a new conversation. Verify channel permissions and actual
 message delivery separately in a staging chat.
 
-Style guidance is included with the model instructions on both platforms. Keep
+**Show debug steps in chat replies** adds a short GTM summary to Telegram and
+Discord replies. It shows lookup types, public note IDs, fallback details, and
+whether GTM or the model rendered the reply. The summary has the same audience
+as the reply. The conversation tester still has the more detailed admin trace.
+
+**Style and terminology** sets the voice for model-written replies on both platforms. Keep
 it public and free of secrets. Use the facts editor for knowledge. The planner
 can suggest related terms for indexed note retrieval. Literal words, topic,
 batch, product, prior context and synonyms contribute to selection. GTM checks

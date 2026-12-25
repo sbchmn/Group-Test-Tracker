@@ -112,8 +112,11 @@ def test_telegram(app):
         assert not handle(message, {'id': 6}, config, None)
 
 
-def test_discord(app):
+@pytest.mark.parametrize('debug', [True, False])
+def test_discord(app, debug):
     from app import discord_bot
+    db.session.add(NotificationConfig(key='qa_debug_replies', value=str(debug).lower()))
+    db.session.commit()
     bot = SimpleNamespace(user=SimpleNamespace(id=21), has_gateway_lease=lambda: True)
     channel = SimpleNamespace(id=42, send=AsyncMock(return_value=SimpleNamespace(id=66)))
     message = SimpleNamespace(author=SimpleNamespace(id=5, bot=False), channel=channel,
@@ -122,6 +125,7 @@ def test_discord(app):
             'action': 'search', 'terms': ['tirzepatide', '30 mg'], 'tags': ['Shed GB#3']}):
         asyncio.run(discord_bot.DiscordBot.on_message(bot, message))
         assert '99.1%' in channel.send.call_args.args[0] and '0.1 EU/mL' in channel.send.call_args.args[0]
+        assert ('GTM debug' in channel.send.call_args.args[0]) is debug
 
 
 def test_limit_and_comparison(app):
@@ -273,13 +277,14 @@ def test_missing_provider_and_url_are_visible_to_admin(app, monkeypatch):
     assert 'configure its key' in html and 'Configure the public service URL' in html
 
 
-@pytest.mark.parametrize('unpublish', [True, False])
-def test_telegram_retry_revalidates_before_delivery(app, unpublish):
+@pytest.mark.parametrize(('unpublish', 'disable_debug'), [(True, False), (False, False), (False, True)])
+def test_telegram_retry_revalidates_before_delivery(app, unpublish, disable_debug):
     from datetime import datetime
     from app.models import TelegramDelivery, ResultChatState
     from app.telegram_responses import process_next_response
 
-    db.session.add(NotificationConfig(key='telegram_bot_token', value='123:fixture'))
+    debug = NotificationConfig(key='qa_debug_replies', value='true')
+    db.session.add_all([NotificationConfig(key='telegram_bot_token', value='123:fixture'), debug])
     db.session.commit()
     config = {'qa_enabled': 'true', 'telegram_bot_username': 'BotName'}
     message = {'chat': {'id': -100, 'type': 'supergroup'}, 'text': '@BotName Shed GB#3 Tirz 30',
@@ -292,6 +297,8 @@ def test_telegram_retry_revalidates_before_delivery(app, unpublish):
         queued.available_at = datetime.utcnow()
         if unpublish:
             PublicResult.query.filter_by(id=2).update({'publication_status': 'pending'})
+        if disable_debug:
+            debug.value = 'false'
         db.session.commit()
         with patch('app.notifications._telegram_api_post', return_value=(True, {'result': {'message_id': 8}})) as api:
             assert process_next_response()
@@ -300,6 +307,8 @@ def test_telegram_retry_revalidates_before_delivery(app, unpublish):
                 assert queued.state == 'suppressed'
             else:
                 api.assert_called_once()
+                assert ('GTM debug' in api.call_args.args[1]['text']) is not disable_debug
+                assert '99.1%' in api.call_args.args[1]['text']
                 assert db.session.get(ResultChatState, 'reply:tg:6:-100:None:8')
         parse.assert_called_once()
 

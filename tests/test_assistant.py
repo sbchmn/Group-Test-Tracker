@@ -91,9 +91,11 @@ def test_admin_preview(app, tmp_path):
     c.post('/login', data={'username': 'owner', 'password': 'secret'})
     assert url in c.get('/admin/settings/result-analysis').text
     fields = {key: val[1] for key, val in LIMITS.items()}
-    values = dict(action='save', guidance='Speak plainly.', price_input='2', price_output='5', **fields)
+    values = dict(action='save', guidance='Speak plainly.', debug_replies='true',
+                  price_input='2', price_output='5', **fields)
     assert c.post(url, data={**values, 'tools': 7}).status_code == 400
     assert c.post(url, data=values).status_code == 302
+    assert NotificationConfig.query.filter_by(key='qa_debug_replies').one().value == 'true'
     with patch('app.result_chat.build_provider') as build:
         call = build.return_value.client.with_options.return_value.responses.create
         call.return_value = response('openai', 'public_results', {'action': 'search'})
@@ -108,9 +110,46 @@ def test_admin_preview(app, tmp_path):
         )
         assert 'no-store' in result.headers['Cache-Control']
         assert 'Speak plainly.' in call.call_args.kwargs['instructions']
+        assert 'GTM debug' not in result.text
         assert '99.1%' in result.text and 'Pass' in result.text and 'Fail' in result.text
         assert '$0.00039' in result.text and 'secret' not in result.text
         assert not ResultChatState.query.filter(ResultChatState.key.startswith('reply:')).count()
+
+
+@pytest.mark.parametrize('debug', [True, False])
+def test_reply_debug_projects_safe_lookup_and_fallback_steps(app, debug):
+    from app.telegram_result_chat import handle
+
+    publish(User.query.one(), 'Shed GB#3 registration closed on Friday. Unrelated note text.')
+    db.session.add(NotificationConfig(key='qa_debug_replies', value=str(debug).lower()))
+    db.session.add(NotificationConfig(key='qa_instructions', value='Private style marker.'))
+    db.session.commit()
+    with (
+        patch('app.result_chat.build_provider') as build,
+        patch('app.telegram_result_chat.send_telegram_interactive_message', return_value='17') as send,
+    ):
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [response('openai', 'admin_facts', {'action': 'fact'}), TimeoutError('raw-error-marker')]
+        assert handle({
+            'chat': {'id': -100, 'type': 'supergroup'},
+            'text': '@BotName When did Shed GB#3 registration close?',
+            'entities': [{'type': 'mention', 'offset': 0, 'length': 8}],
+        }, {'id': 1}, {'qa_enabled': 'true', 'telegram_bot_username': 'BotName'}, None)
+
+    body = send.call_args.args[1]
+    workflow = send.call_args.kwargs['continuation']
+    assert 'Friday' in body and 'GTM debug' not in workflow['text']
+    if debug:
+        footer = body.split('\n\nGTM debug\n', 1)[1]
+        assert 'Model requested public notes.' in footer
+        assert 'Notes selected: #1.' in footer
+        assert 'Fallback: provider timeout.' in footer
+        assert 'Reply: GTM rendered public notes directly.' in footer
+        assert 'Notes used: #1.' in footer
+        assert 'Unrelated note text' not in footer
+        assert 'Private style marker' not in footer and 'raw-error-marker' not in footer
+    else:
+        assert body == workflow['text']
 
 
 def test_invalid_tools_and_limits(app):

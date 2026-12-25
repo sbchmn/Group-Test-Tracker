@@ -218,6 +218,12 @@ looks for published results and relevant public criteria. When several groups ma
 one of the verified names. A batch-only follow-up completes a pending product lookup.
 An explicit request for page links still opens the directory.
 
+For a second check, ask about the guarantees for a numbered buy, then ask for
+results from a different named sale. The new name replaces the old batch filter.
+The assistant matches the name in public titles or on a visible sale tag.
+A short follow-up such as “T30 results?” narrows the sale to that product.
+Use “T30 results across all batches” to widen the search again.
+
 **Show debug steps in chat replies** adds a short GTM summary to Telegram and
 Discord replies. It shows lookup types, public note IDs, fallback details, and
 whether GTM or the model rendered the reply. The summary has the same audience

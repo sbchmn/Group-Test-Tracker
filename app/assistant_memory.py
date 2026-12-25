@@ -42,7 +42,7 @@ def compact(context):
     # Keep the goal and core filters even if a long menu would overflow the summary.
     subject = {}
     for key in (
-        'pending', 'name', 'strength', 'tags', 'goal', 'interpret_results', 'discovery',
+        'pending', 'name', 'strength', 'tags', 'collection', 'goal', 'interpret_results', 'discovery',
         'form', 'report', 'finding', 'topics', 'vendor', 'date', 'strength_options', 'exclusions',
     ):
         if query.get(key) and len(json.dumps({**subject, key: query[key]}, ensure_ascii=False)) <= 320:
@@ -67,13 +67,14 @@ def summary(history):
     seen = set()
     for index, row in enumerate(history, 1):
         item = row['subject']
-        label = item.get('name') or item.get('discovery') or item.get('goal') or ' '.join(item.get('topics', []))
-        key = (label, item.get('strength'), tuple(item.get('tags', [])))
+        label = (item.get('name') or item.get('collection') or item.get('discovery')
+                 or item.get('goal') or ' '.join(item.get('topics', [])))
+        key = (label, item.get('strength'), item.get('collection'), tuple(item.get('tags', [])))
         if not label or key in seen:
             continue
         seen.add(key)
         subjects.append({'history_index': index, 'subject': label[:100],
-                         **{k: item[k] for k in ('strength', 'tags', 'pending', 'goal') if k in item}})
+                         **{k: item[k] for k in ('strength', 'tags', 'collection', 'pending', 'goal') if k in item}})
     return subjects
 
 

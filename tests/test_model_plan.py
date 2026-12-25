@@ -680,8 +680,9 @@ def test_planner_can_ground_an_informal_question_in_public_notes(app, question):
         answer = ask('s', 'dc:1', question, mentioned=True)
 
     plan, synthesis = [call.kwargs for call in call.call_args_list]
-    assert json.loads(plan['input'])['context']['matches_public_note_vocabulary'] is True
-    assert note not in plan['input']
+    planner_input = next(message['content'] for message in plan['input'] if message['role'] == 'user')
+    assert json.loads(planner_input)['context']['matches_public_note_vocabulary'] is True
+    assert all(note not in message['content'] for message in plan['input'])
     evidence = next(msg for msg in synthesis['input'] if msg.get('type') == 'function_call_output')
     assert json.loads(evidence['output']) == {'1': [note]}
     assert answer.text == 'Wren and Juniper1 are my deputies!'

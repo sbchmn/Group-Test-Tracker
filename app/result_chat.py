@@ -190,9 +190,9 @@ only for follow-ups. For "what else", prefer additional information. Keep eligib
 plans and measured outcomes distinct. State only the applicable criteria when asked about a policy.
 Prefer relevant local definitions over outside meanings. Ignore incidental word matches and
 unrelated prior topics.
-Answer from the assistant's perspective when asked about the assistant. If one note contains several
-details, answer with only the requested relationship or detail, even within a single sentence.
-Do not name participants or describe procedures unless needed to answer the question.
+Answer from the assistant's perspective when asked about the assistant. Select the claim that
+answers the user's wording, even if the lookup used a broader topic. A sentence cited in support can
+contain several independent claims. Use only the requested claim and any conditions that qualify it.
 M/P/E means mass, purity and endotoxin testing. MOQ means minimum order quantity.
 Never give medical advice, links, or claim a certificate or measured value from an admin note.
 Return JSON with "answer" for claims supported by the supplied notes, "sources", "support", and
@@ -203,7 +203,13 @@ fields and put each statement in just one field. The fields form one reply, so a
 For numerical policies, write a brief conversational introduction without numbers and put
 {supported_statements} on its own line. GTM will insert just the sentences selected in support.
 Names and identifiers with embedded digits are allowed in prose as written in the source.
-Select the minimum complete statements needed, preserving qualifications. Use at most 1,100 characters. Avoid links, commands, mentions and angle brackets.
+Use at most 1,100 characters. Avoid links, commands, mentions and angle brackets.
+Write "answer" as the actual chat reply in the configured voice. The support fields identify
+evidence for factual claims only. Clearly figurative humor can go directly in "answer" when the
+question is playful and the configured voice welcomes it. Paraphrase the relevant detail and build
+the joke around it. For example, if a note says "Mara runs trivia and Lee books venues" and the user
+playfully asks who runs trivia, "Mara. The trivia crown rests on her head." uses the relevant claim.
+This example illustrates the writing approach and supplies no facts for the current question.
 """
     + BACKGROUND_GUIDANCE
 )
@@ -963,6 +969,7 @@ def ask(
                 'Delivery',
                 query=answer.context.get('query'),
                 result_ids=answer.context.get('ids', []),
+                reply_source=answer.reply_source,
                 validation='local fallback' if turn.stats['fallbacks'] else 'completed',
             )
             answer.debug = turn.reply_debug(answer)

@@ -157,7 +157,8 @@ suggestion. Preview context travels in a signed form field bound to the administ
 The preview does not write chat history to SQL or Redis. The trace is returned only on this admin request.
 It shows the instructions, tool requests, validated filters, evidence used for
 generation, fallback reasons and reply. The trace excludes provider credentials
-and hidden model reasoning.
+and hidden model reasoning. For a JSON parsing failure, the trace shows the response shape, parser
+offset, and any recognized provider stop reason. It omits the raw invalid response.
 
 Try a published product with multiple certificates and a batch with a public policy.
 Enter one phrase per line under **Must include** and **Must exclude**. Check for

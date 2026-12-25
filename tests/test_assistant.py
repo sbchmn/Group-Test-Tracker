@@ -147,7 +147,15 @@ def test_admin_preview(app, tmp_path):
         assert not ResultChatState.query.filter(ResultChatState.key.startswith('reply:')).count()
 
 
-def test_invalid_plan_recovers_local_notes_without_sending_style_examples_to_planner(app):
+@pytest.mark.parametrize(('raw', 'status', 'stop_reason', 'shape'), [
+    ('planner-output-marker', 'completed', None, 'non_json_text'),
+    ('{"action":"general"} planner-output-marker', 'completed', None, 'extra_text_after_json'),
+    ('{"action":"planner-output-marker', 'incomplete', 'max_output_tokens', 'incomplete_json'),
+    ('{"action"; "planner-output-marker"}', 'completed', None, 'malformed_json'),
+])
+def test_invalid_plan_recovers_local_notes_without_sending_style_examples_to_planner(
+    app, raw, status, stop_reason, shape,
+):
     note = 'Pine and Cedar are my coaches, and Ash is my scorekeeper.'
     publish(User.query.one(), note)
     guidance = 'Example: Tell the user a joke about Pine and Cedar.'
@@ -155,11 +163,14 @@ def test_invalid_plan_recovers_local_notes_without_sending_style_examples_to_pla
     db.session.commit()
     reply = 'Pine and Cedar. Apparently it takes a committee to teach me to stretch.'
     trace = {}
+    planned = response('openai', text=raw)
+    planned.status = status
+    planned.incomplete_details = Obj(reason=stop_reason)
 
     with patch('app.result_chat.build_provider') as build:
         call = build.return_value.client.with_options.return_value.responses.create
         call.side_effect = [
-            response('openai', text='Pine and Cedar are my coaches.'),
+            planned,
             response('openai', text=json.dumps({
                 'answer': reply, 'sources': [1], 'support': {'1': [1]}, 'background': '',
             })),
@@ -171,7 +182,12 @@ def test_invalid_plan_recovers_local_notes_without_sending_style_examples_to_pla
     assert json.loads(second.kwargs['input'])['notes'] == {'1': [note]}
     assert answer.text == reply and answer.context['query']['cited'] == [1]
     assert trace['usage']['calls'] == 2 and trace['usage']['tools'] == 0
-    assert any(step.get('reason') == 'invalid_json' for step in trace['steps'])
+    fallback = next(step for step in trace['steps'] if step['step'] == 'Fallback')
+    completion = next(step for step in trace['steps'] if step['step'] == 'Planner completion')
+    assert fallback['reason'] == 'invalid_json' and fallback['response_shape'] == shape
+    assert fallback['characters'] == len(raw)
+    assert completion['status'] == status and completion['stop_reason'] == stop_reason
+    assert 'planner-output-marker' not in json.dumps(trace)
 
 
 @pytest.mark.parametrize('debug', [True, False])

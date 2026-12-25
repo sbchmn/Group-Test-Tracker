@@ -286,7 +286,26 @@ def complete(client, config, turn, question, prompt):
             for block in item.content
         ):
             raise IntentError(f'{evidence_kind}_refusal')
-    raw, calls = unpack(provider, response)
+    if planning:
+        status = getattr(response, 'status', None)
+        if provider == 'xai':
+            stop = getattr(response.choices[0], 'finish_reason', None)
+        elif provider == 'anthropic':
+            stop = getattr(response, 'stop_reason', None)
+        else:
+            stop = getattr(getattr(response, 'incomplete_details', None), 'reason', None)
+        turn.event(
+            'Planner completion',
+            status=status if status in ('completed', 'incomplete', 'failed', 'cancelled') else None,
+            stop_reason=stop if stop in (
+                'stop', 'end_turn', 'stop_sequence', 'length', 'max_tokens', 'max_output_tokens',
+                'tool_calls', 'tool_use', 'content_filter', 'refusal',
+            ) else None,
+        )
+    try:
+        raw, calls = unpack(provider, response)
+    except json.JSONDecodeError:
+        raise IntentError('invalid_tool_arguments') from None
     if calls:
         raw = plan(turn, calls, names)
         if not planning:

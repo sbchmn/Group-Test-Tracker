@@ -344,6 +344,7 @@ def _ai_fallback(config, operation, exc):
             operation=operation,
             reason=str(exc) if isinstance(exc, IntentError) else type(exc).__name__,
             public_reason=reason,
+            **(exc.details if isinstance(exc, IntentError) else {}),
         )
     append_provider_diagnostic(provider, operation, None, reason)
 

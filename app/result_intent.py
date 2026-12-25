@@ -191,6 +191,10 @@ FILTERS = (
 class IntentError(ValueError):
     """A fixed reason code, never a provider response or user-supplied key."""
 
+    def __init__(self, reason, *, details=None):
+        super().__init__(reason)
+        self.details = details or {}
+
 
 def validate(raw):
     if not isinstance(raw, str) or not raw.strip():
@@ -198,8 +202,18 @@ def validate(raw):
     raw = re.sub(r'^```(?:json)?\s*', '', raw.strip(), flags=re.I).removesuffix('```')
     try:
         data = json.loads(raw)
-    except ValueError:
-        raise IntentError('invalid_json') from None
+    except json.JSONDecodeError as exc:
+        if exc.msg == 'Extra data':
+            shape = 'extra_text_after_json'
+        elif exc.pos == 0 and not raw.startswith(('{', '[', '"')):
+            shape = 'non_json_text'
+        elif exc.pos == len(raw) or exc.msg.startswith('Unterminated'):
+            shape = 'incomplete_json'
+        else:
+            shape = 'malformed_json'
+        raise IntentError('invalid_json', details={
+            'response_shape': shape, 'characters': len(raw), 'error_offset': exc.pos,
+        }) from None
     if not isinstance(data, dict):
         raise IntentError('invalid_object')
     # Optional nulls have the same meaning as omitted fields.

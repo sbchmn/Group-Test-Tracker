@@ -12,6 +12,7 @@ from redis import Redis, RedisError
 from redis.backoff import NoBackoff
 from redis.retry import Retry
 
+from .assistant_runtime import MAX_EXCHANGES
 from .models import ResultChatState
 
 
@@ -38,26 +39,14 @@ def _cache(scope):
 
 def compact(context):
     query = context.get('query', {})
-    subject = {
-        k: query[k]
-        for k in (
-            'name',
-            'discovery',
-            'strength',
-            'strength_options',
-            'form',
-            'tags',
-            'exclusions',
-            'topics',
-            'report',
-            'finding',
-            'pending',
-            'goal',
-        )
-        if query.get(k)
-    }
-    if len(json.dumps(subject)) > 320:
-        subject = {}
+    # Keep the goal and core filters even if a long menu would overflow the summary.
+    subject = {}
+    for key in (
+        'pending', 'name', 'strength', 'tags', 'goal', 'interpret_results', 'discovery',
+        'form', 'report', 'finding', 'topics', 'vendor', 'date', 'strength_options', 'exclusions',
+    ):
+        if query.get(key) and len(json.dumps({**subject, key: query[key]}, ensure_ascii=False)) <= 320:
+            subject[key] = query[key]
     return {
         'subject': subject,
         'action': query.get('action'),
@@ -67,8 +56,34 @@ def compact(context):
     }
 
 
+def public_history(history):
+    """Exclude internal IDs even when passing an older topic to the composer."""
+    return [{k: v for k, v in item.items() if k != '_ids'} for item in history]
+
+
+def summary(history):
+    """One compact reference per distinct subject, retaining the newest corrections."""
+    subjects = []
+    seen = set()
+    for index, row in enumerate(history, 1):
+        item = row['subject']
+        label = item.get('name') or item.get('discovery') or item.get('goal') or ' '.join(item.get('topics', []))
+        key = (label, item.get('strength'), tuple(item.get('tags', [])))
+        if not label or key in seen:
+            continue
+        seen.add(key)
+        subjects.append({'history_index': index, 'subject': label[:100],
+                         **{k: item[k] for k in ('strength', 'tags', 'pending', 'goal') if k in item}})
+    return subjects
+
+
+def created(state):
+    # Rows written before the migration always lived for 15 minutes.
+    return state.created_at or state.expires_at - timedelta(minutes=15)
+
+
 def snapshot(state):
-    return SimpleNamespace(key=state.key, expires_at=state.expires_at, context=state.context)
+    return SimpleNamespace(key=state.key, created_at=created(state), expires_at=state.expires_at, context=state.context)
 
 
 def cache_exchange(scope, state):
@@ -80,9 +95,11 @@ def cache_exchange(scope, state):
                 state.expires_at.isoformat(),
                 bool(state.context.get('private')),
                 compact(state.context),
+                created(state).isoformat(),
             ]
+            ttl = int((state.expires_at - created(state)).total_seconds())
             with client.pipeline() as pipe:
-                pipe.lpush(key, json.dumps(record)).ltrim(key, 0, 3).expire(key, 900).execute()
+                pipe.lpush(key, json.dumps(record)).ltrim(key, 0, MAX_EXCHANGES - 1).expire(key, ttl).execute()
     except (ValueError, RedisError):
         current_app.logger.warning('Assistant memory cache write failed. Using SQL.')
 
@@ -90,6 +107,7 @@ def cache_exchange(scope, state):
 def history(scope, state, maximum, cutoff, prefetched=None):
     if not state or not maximum:
         return []
+    now = datetime.utcnow()
     try:
         client, key = _cache(scope)
         if client is not None:
@@ -97,8 +115,9 @@ def history(scope, state, maximum, cutoff, prefetched=None):
             if records and records[0][0] == state.key and records[0][1] == state.expires_at.isoformat():
                 return [
                     item
-                    for _, when, private, item in records
-                    if datetime.fromisoformat(when) > cutoff and private == bool(state.context.get('private'))
+                    for _, when, private, item, sent in records
+                    if cutoff < datetime.fromisoformat(sent) <= created(state)
+                    and datetime.fromisoformat(when) > now and private == bool(state.context.get('private'))
                 ]
     except (ValueError, RedisError, TypeError, IndexError, KeyError):
         current_app.logger.warning('Assistant memory cache read failed. Using SQL.')
@@ -107,10 +126,11 @@ def history(scope, state, maximum, cutoff, prefetched=None):
         rows = (
             ResultChatState.query.filter(
                 ResultChatState.key.startswith(f'reply:{scope}:', autoescape=True),
-                ResultChatState.expires_at > cutoff,
-                ResultChatState.expires_at < state.expires_at,
+                ResultChatState.expires_at > now,
+                ResultChatState.created_at > cutoff,
+                ResultChatState.created_at < created(state),
             )
-            .order_by(ResultChatState.expires_at.desc())
+            .order_by(ResultChatState.created_at.desc())
             .limit(maximum - 1)
             .all()
             if maximum > 1
@@ -119,12 +139,11 @@ def history(scope, state, maximum, cutoff, prefetched=None):
     return [
         compact(row.context)
         for row in [state, *rows][:maximum]
-        if row.expires_at > cutoff
+        if row.expires_at > now and created(row) > cutoff
         and row.context
         and bool(row.context.get('private')) == bool(state.context.get('private'))
     ]
 
 
 def cutoff(minutes):
-    # Expiry is also the indexed creation timestamp + the delivery button lifetime.
-    return datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=15 - minutes)
+    return datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=minutes)

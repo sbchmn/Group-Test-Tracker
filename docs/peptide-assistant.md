@@ -12,7 +12,7 @@ flask --app app peptide-catalog --backfill
 
 Restart the web app, Telegram worker and Discord gateway. Request Discord command synchronization in the existing bot configuration so that `/learn` and the **Learn fact** message action appear. Review any existing custom command called `learn` before upgrading. The new built-in takes precedence. See the [bot setup instructions](../README.md#tag-pages-and-public-result-conversations) for provider keys, chat and thread scopes, private delivery and usage limits.
 
-Start with a staging chat. Mention the bot with “Any Tirz COAs?”, then “Just the 30s from Shed GB 3”, “What about R30?” and “How did it turn out?”. Verify the product, batch, reported values and result and tag links against the website. A new, independent question starts a new search. Replies select the original exchange. Follow-up mentions use the most recent turn for that user in that chat and thread for up to 15 minutes. Check with a second user and another thread. Try a withdrawn report and a hidden tag before testing callbacks. Verify Telegram private messages and Discord DMs with real accounts, then check normal sign-in, verification, watermark and download behavior.
+Start with a staging chat. Mention the bot with “Any Tirz COAs?”, then “Just the 30s from Shed GB 3”, “What about R30?” and “How did it turn out?”. Verify the product, batch, reported values and result and tag links against the website. A new, independent question starts a new search. Replies select the original exchange. Follow-up mentions use the most recent turn for that user in that chat and thread within the configured memory window. Check with a second user and another thread. Try a withdrawn report and a hidden tag before testing callbacks. Verify Telegram private messages and Discord DMs with real accounts, then check normal sign-in, verification, watermark and download behavior.
 
 ## Teach the bots
 
@@ -87,7 +87,38 @@ unbound numeric prose on the scoped path. Admin policies can be rendered from
 the cited sentences to preserve their limits and conditions. These checks do
 not establish that every qualitative assessment is correct.
 
-The model receives complete matching notes split into sentences. GTM validates the internal note IDs and sentence references, which helps keep qualifications tied to the statements they modify. Scoped results normally get a conversational answer. A request for raw readings, an explicit list or a link can use the local renderer. The model can ask a short question directly or review a lookup outcome with the verified options. GTM checks the question format, revalidates visible choices after generation and builds the buttons. A provider failure or exhausted budget leaves the verified local response available. Selecting a menu option that requests interpretation consumes a question allowance. Only selected public details are sent for interpretation. Certificate files, storage keys, private test records and access links are excluded. Review the provider’s data policies before publishing notes. The 15-minute follow-up state stores compact topic, filter and ID references rather than a conversation transcript.
+The model receives complete matching notes split into sentences. GTM validates the internal note IDs and sentence references, which helps keep qualifications tied to the statements they modify. Scoped results normally get a conversational answer. A request for raw readings, an explicit list or a link can use the local renderer. The model can ask a short question directly or review a lookup outcome with the verified options. GTM checks the question format, revalidates visible choices after generation and builds the buttons. A provider failure or exhausted budget leaves the verified local response available. Selecting a menu option that requests interpretation consumes a question allowance. Only selected public details are sent for interpretation. Certificate files, storage keys, private test records and access links are excluded. Review the provider’s data policies before publishing notes. The expiring follow-up state stores compact topics, filters and ID references.
+
+### Verifying guarantees
+
+Write one policy per visible batch tag in **Public bot facts**. Include the full group name.
+These examples use synthetic criteria.
+
+- `Shed GB3 guarantees: purity ≥98% and fill ≥90%.`
+- `Shed GB3 R30 guaranteed at least 90% fill.`
+- `Shed GB3 guaranteed endotoxin ≤0.5 EU/mg.`
+
+Purity and fill percentages without an operator are minimums. For other metrics include
+an explicit operator. Use a separate sentence for testing plans. A condition such as
+“for items that reached MOQ” requires a statement in the same note identifying the
+eligible product. Unsupported conditions, conflicting limits, mismatched units or
+uncertain labels can leave a comparison unverified. An exclusion in a separate
+sentence can also prevent a verdict. Keep criteria together in a single short note.
+Comparisons are limited to retrieved notes and published readings.
+
+For a single labeled vial, fill equals actual mass in mg divided by label mass in mg,
+multiplied by 100. For example, 27 mg on a 30 mg label yields 90% fill. Use a field
+such as **Net Content** with a value of **27 mg**, or **Actual (mg)** with **27**.
+Similarly, use **Purity** with **98%**, or **Purity (%)** with **98**.
+Units in the field name and value must agree when both are present.
+The application compares the exact ratio before rounding for display. A reading of
+26.9999 mg misses a 90% minimum on that label. Purity is compared directly.
+A bound such as NMT or NLT only supports a conclusion when the entire interval
+is on one side of the limit. EU/mg and EU/mL cannot be interchanged.
+
+In a guarantee comparison the model can choose a direct or playful presentation.
+GTM computes the decision and displays each checked metric. A met criterion only
+describes the supplied reading and threshold. It establishes no assurance of safety.
 
 ## Maintain product identities
 
@@ -145,7 +176,11 @@ Synthetic evaluation in `tests/test_peptide_chat.py` covers 34 named inputs, sev
 
 ## Rollback
 
-Disable conversations, pause workers and back up the facts and local catalog. To revert both migrations, run `flask --app app db downgrade d27829bbc312` using the upgraded code, then restore the prior application version and restart. This drops the product index and all bot facts. The original records and attachment tables remain in place. Resynchronize Discord commands after rollback.
+To roll back the assistant history and metrics migration, pause workers and back up the database.
+Use `flask --app app db downgrade 7bc328390ac3` with the upgraded code, restore the previous
+application version and restart. This removes daily statistics and reply creation timestamps.
+The previous version supports at most eight recent messages and 15 minutes. Reduce larger
+settings before rolling back and let outstanding longer sessions expire.
 
 ## Assistant settings and evaluation
 
@@ -172,13 +207,46 @@ the configured history limit. **New conversation** clears the preview. Expired
 context requires a new conversation. Verify channel permissions and actual
 message delivery separately in a staging chat.
 
+The planner and composer receive short recent topics and search filters for the same user and
+chat or thread. A reply to an older message starts from that exchange and excludes later turns.
+By default the assistant remembers up to eight exchanges for 30 minutes. Existing saved limits still apply. Set recent messages
+to zero to disable conversational memory. The preview shows the remembered goal and filters.
+A failed preview request leaves the last valid context available until it expires.
+
+For example, ask “How did the R30 from buy #3 compare to the guarantees?” The assistant
+looks for published results and relevant public criteria. When several groups match, select
+one of the verified names. A batch-only follow-up completes a pending product lookup.
+An explicit request for page links still opens the directory.
+
 **Show debug steps in chat replies** adds a short GTM summary to Telegram and
 Discord replies. It shows lookup types, public note IDs, fallback details, and
 whether GTM or the model rendered the reply. The summary has the same audience
 as the reply. The conversation tester still has the more detailed admin trace.
 
-**Style and terminology** sets the voice for model-written replies on both platforms. Reply examples
-are sent to the composer. Keep them public and free of secrets. Use the facts editor for knowledge. The planner
+### Editing compose prompts
+
+In **Compose prompts**, edit **All replies** to change how the assistant writes across
+conversation types. **Published reports**, **Public notes** and **General conversation**
+add instructions for their respective reply types. A clarification generated during lookup
+refinement uses the shared prompt. The planner, server-rendered menus, evidence rules and
+required response formats stay separate. Each prompt accepts up to 4,000 characters.
+
+1. Edit a prompt and run a preview. With JavaScript enabled the preview uses unsaved prompt
+   and style edits, and the reply shows **Unsaved prompts** when they differ from live settings.
+   Expand **Compose** to review what the provider received. A menu may have no composition step.
+2. Check the wording against a known report, an ambiguous batch, a follow-up and a missing criterion.
+   Inspect **Verified comparisons** for the applicable criteria and each calculated result.
+3. Click **Save prompts** to apply edits to subsequent questions. **Save settings** controls budgets,
+   debug output and pricing separately. Without JavaScript, save prompts before previewing.
+4. **Undo edits** returns to the saved text. **Use default** loads a built-in section.
+   **Load previous version** restores the previous set of prompts and style into the editor.
+   Preview and save to publish a restoration. Clearing a section and saving also restores its
+   built-in default. The database retains one previous version.
+
+**Style and terminology** sets the voice for composed replies in preview and on both platforms.
+A blank setting uses casual, playful wording. Saved guidance replaces that default and applies to factual
+answers as well as banter. Report values, links, menus and local fallback messages remain server-rendered.
+Reply examples are sent to the composer. Keep them public and free of secrets. Use the facts editor for knowledge. The planner
 can suggest related terms for indexed note retrieval. Literal words, topic,
 batch, product, prior context and synonyms contribute to selection. GTM checks
 explicit product and batch filters locally. This deployment does not need an
@@ -205,37 +273,52 @@ counts and estimates. It omits user identifiers, questions, tool arguments,
 evidence and replies. The web process can only display worker usage when both
 share the file. An ephemeral filesystem loses these statistics on replacement.
 
-This upgrade needs no migration. To roll it back, redeploy the prior version
-and restart the bot workers. Existing facts and result
-records are unchanged.
+### Monitoring and evaluation
+
+Apply migration `ee1f7a831dc4` before starting the new code. The **Daily trends** table
+aggregates up to 30 days of UTC activity from all workers on the same SQL database.
+Each day and channel has one row. Preview is separate. An unresolved lookup is a lookup
+turn with no usable match after retries. Clarifications include choice menus and questions.
+Fallbacks count affected turns once. Latency is the mean time through answer generation,
+excluding platform delivery. Cost includes only priced turns. Only aggregate counts, latency,
+estimated spend, channel and date are stored in this table. Older daily totals remain in SQL.
+
+Run `python -m tests.assistant_evaluate` from the checkout with pytest and app dependencies.
+CI repeats these offline tests on pushes and pull requests that change app or test code.
+Set `TEST_CERTIFICATE_REDIS_URI` to a disposable Redis database for cache coverage.
+For database-configured prompts and models, run `python -m tests.assistant_evaluate --saved`
+in staging or run `python -m tests.assistant_evaluate --watch` as a separate staging process.
+The watcher compares saved settings every 30 seconds and repeats the suite after changes.
+It requires test dependencies. Save buttons never run subprocesses in the web worker.
+The suite replays synthetic responses through the provider adapters and checks grounding,
+multi-turn context, ambiguity, banter, unsupported claims and verified calculations.
+It makes no paid model calls. Use the preview to check actual language and behavior
+with the live model before deployment.
 
 ## Conversation storage and query cost
 
-The planner can refer to the last four question and response pairs using
-structured subjects and action summaries. It must retrieve measurements and
-notes again. The window defaults to eight messages over 15 minutes. Lowering
+The planner receives structured subjects, filters and a deduplicated summary of recent topics.
+It must retrieve measurements and notes again. The window defaults to 16 messages over
+30 minutes, configurable up to 24 messages over 120 minutes. Lowering
 the duration or setting recent messages to zero restricts what the planner can
 use. Existing button authorization still expires after 15 minutes. SQL stores
 one delivery state per reply. The default mention path reads recent states in
 one query. Explicit replies look back only from their referenced message.
 
 Optionally set `ASSISTANT_REDIS_URL` and a unique `ASSISTANT_CACHE_NAMESPACE`
-on all components to cache the last four summaries per user and chat or topic.
+on all components to cache the last 12 summaries per user and chat or topic.
 Use an isolated database with authenticated TLS in production. Cache lists
-expire after 15 minutes of inactivity. The time filter applies to each entry.
+expire according to the current delivery lifetime. The time filter applies to each entry.
 SQL remains authoritative for the current reply and is used when the cache is
 missing, stale or unavailable. No conversation is automatically published.
 
-Run the standard `flask --app app run-worker` service, including on installations using only Discord. Its inbox maintenance pass removes expired conversation state, counters and alias proposals once per minute, in the existing maintenance transaction. Timed-out replies are ignored even if the worker is offline. Cleanup resumes on the next maintenance pass. A reply stores structured search filters, a few identifiers, privacy status and available button choices for 15 minutes. The chat state table does not keep a transcript. The separate delivery queues retain their existing retry and expiry policies.
+Run the standard `flask --app app run-worker` service, including on installations using only Discord. Its inbox maintenance pass removes expired conversation state, counters and alias proposals once per minute, in the existing maintenance transaction. Timed-out replies are ignored even if the worker is offline. Cleanup resumes on the next maintenance pass. A reply stores structured search filters, a few identifiers, privacy status and available button choices for the configured duration or 15 minutes, whichever is longer. The chat state table does not keep a transcript. The separate delivery queues retain their existing retry and expiry policies.
 
 Admin notes remain until deletion. Each note has SQL search keys for batches, topics, words and product initials. Publishing, editing and deleting update the keys within the same transaction. The bot streams candidates in batches of 64 and retains up to six matching IDs. Broad topics can still match many notes. There is no persistent in-process copy of the note library.
 
-Run `python -m pytest -q -s tests/test_chat_cost.py` for the reproducible SQLite benchmark. It counts statements observed by SQLAlchemy from the question through saving the reply, including savepoint operations. It excludes webhook processing, external services and periodic worker maintenance. On the synthetic fixture the four turns used 8, 9, 10 and 9 statements compared with 15, 19, 21 and 21 before optimization. The serialized context lengths were 145, 142, 157 and 159 bytes. Larger menus may use more. These figures measure SQL statements and serialized payload only. They do not estimate production latency, total RAM or physical database size. PostgreSQL and SQLite use a conditional upsert for both quota counters. MySQL and MariaDB use an upsert and a separate check in the same transaction.
+Run `python -m pytest -q -s tests/test_chat_cost.py` for the reproducible SQLite benchmark. It counts statements observed by SQLAlchemy from the question through saving the reply, including savepoint operations. It excludes webhook processing, external services and periodic worker maintenance. The four-turn budget includes the daily metrics write. The benchmark measures SQL statements and serialized payload only. PostgreSQL and SQLite use a conditional upsert for both quota counters. MySQL and MariaDB use an upsert and a separate check in the same transaction.
 
 The same four questions are covered with controlled native tool calls requesting raw readings in
-`tests/test_model_plan.py::test_native_four_turn_cost`. This path used 8, 10,
-10 and 9 SQL statements, with 145, 144, 159 and 93 bytes of saved context.
-The test verifies the report IDs at each turn and enforces a combined ceiling
-of 40 statements and less than 256 bytes per turn on this fixture. Additional
-lookups, policy comparisons and freshness checks can cost more. The test
-isolates GTM execution from the provider's choice of search parameters.
+`tests/test_model_plan.py::test_native_four_turn_cost`. The test verifies the report IDs at each turn
+and enforces a combined ceiling of 40 statements and less than 256 bytes per turn on this fixture.
+Additional lookups, policy comparisons and freshness checks can cost more.

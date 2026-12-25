@@ -5179,6 +5179,9 @@ def result_analysis_config():
 @login_required
 @admin_required
 def assistant_console():
+    import json
+
+    from . import assistant_metrics, assistant_prompts
     from .assistant_runtime import LIMITS, REPLY_DEBUG_SETTING, limits, usage_summary
     from .result_chat import ask
     from itsdangerous import URLSafeTimedSerializer, BadSignature
@@ -5187,8 +5190,12 @@ def assistant_console():
 
     if not current_user.is_active or not entitlement_enabled('result_analysis'):
         abort(404)
-    settings = dict(db.session.query(NotificationConfig.key, NotificationConfig.value).filter(
-        NotificationConfig.key.startswith('qa_', autoescape=True)).all())
+    rows = db.session.query(NotificationConfig.key, NotificationConfig.value).filter(
+        NotificationConfig.key.startswith('qa_', autoescape=True))
+    if request.method == 'POST' and request.form.get('action') == 'save_prompts':
+        rows = rows.with_for_update()
+    settings = dict(rows.all())
+    draft = {}
     trace = {}
     answer = None
     checks = []
@@ -5197,14 +5204,32 @@ def assistant_console():
     signer = URLSafeTimedSerializer(current_app.secret_key, salt=f'assistant-preview-{current_user.id}')
     if request.method == 'POST':
         action = request.form.get('action')
-        if action == 'save':
-            guidance = request.form.get('guidance', '').strip()
-            if len(guidance) > 1200:
+        try:
+            draft = assistant_prompts.edits(request.form)
+        except ValueError:
+            abort(400)
+        if action == 'save_prompts':
+            before = assistant_prompts.snapshot(settings)
+            if draft.keys() != before.keys():
                 abort(400)
+            if request.form.get('revision') != (settings.get('qa_compose_revision') or ''):
+                abort(409, 'Another admin changed the prompts. Copy your edits and reload before saving.')
+            if draft != before:
+                _save_notification_config_values({
+                    **draft,
+                    'qa_compose_revision': secrets.token_hex(16),
+                    'assistant_previous_prompts': json.dumps(before, ensure_ascii=False),
+                })
+                db.session.commit()
+            flash('Compose prompts saved.', 'success')
+            return redirect(url_for('main.assistant_console'))
+        if action == 'save':
             values = {
-                'qa_instructions': guidance,
                 REPLY_DEBUG_SETTING: 'true' if request.form.get('debug_replies') == 'true' else 'false',
             }
+            # Older clients submitted style guidance with the budget settings.
+            if 'qa_instructions' in draft:
+                values['qa_instructions'] = draft['qa_instructions']
             for side in ('input', 'output'):
                 price = request.form.get('price_' + side, '').strip()
                 if price and not re.fullmatch(r'[0-9]{1,5}(?:[.][0-9]{1,6})?', price):
@@ -5236,16 +5261,19 @@ def assistant_console():
                 flash('Preview expired. Start a new conversation.', 'warning')
                 return redirect(url_for('main.assistant_console'))
         exchanges = [e for e in exchanges if now - e['at'] < options['minutes'] * 60][:options['messages']//2]
-        preview = [SimpleNamespace(context=e['context'], expires_at=datetime.utcfromtimestamp(e['at']) + timedelta(minutes=15))
+        preview = [SimpleNamespace(context=e['context'], created_at=datetime.utcfromtimestamp(e['at']),
+                                   expires_at=datetime.utcfromtimestamp(e['at']) + timedelta(minutes=options['minutes']))
                    for e in exchanges]
         if choice and (not preview or choice not in preview[0].context.get('allowed', {})):
             abort(400)
         answer = ask(user, user, question if not choice else '', choice=choice, mentioned=True,
-                     trace=trace, preview=preview)
+                     trace=trace, preview=preview, preview_settings=draft)
         if answer:
             if options['messages'] and answer.context:
                 exchanges.insert(0, {'at': now, 'context': {**answer.context, 'private':answer.private}})
                 exchanges = exchanges[:options['messages']//2]
+            # A temporary failure should not erase the preceding conversation.
+            if exchanges:
                 conversation = signer.dumps(exchanges)
             for field, expected in [('include', True), ('exclude', False)]:
                 for phrase in request.form.get(field, '')[:500].splitlines():
@@ -5254,10 +5282,15 @@ def assistant_console():
                         checks.append((field, phrase, (phrase.casefold() in answer.text.casefold()) == expected))
         else:
             flash('Enable public result conversations to test the assistant.', 'warning')
+    previous = _builtin_config_value('assistant_previous_prompts')
     return private_response(render_template(
         'admin/assistant_console.html', settings=settings, fields=LIMITS, values=limits(settings),
-        usage=usage_summary(), trace=trace, answer=answer, checks=checks,
+        usage=usage_summary(), daily=assistant_metrics.daily(), cost_scale=assistant_metrics.COST_SCALE,
+        trace=trace, answer=answer, checks=checks,
         conversation=conversation, exchanges=exchanges,
+        sections=assistant_prompts.SECTIONS, prompt_limit=assistant_prompts.MAX_LENGTH,
+        previous=json.loads(previous) if previous else None,
+        using_draft=bool(answer and any(settings.get(k) != v for k, v in draft.items())),
     ))
 
 

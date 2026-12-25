@@ -12,12 +12,14 @@ from sqlalchemy.dialects import mysql, postgresql, sqlite
 from . import (
     assistant_memory,
     assistant_plan,
+    assistant_prompts,
     assistant_tools,
     bot_facts,
     db,
+    guarantees,
     report_answer,
 )
-from .assistant_runtime import Turn, active, limits
+from .assistant_runtime import MAX_EXCHANGES, Turn, active, limits
 from .models import (
     NotificationConfig,
     PublicResult,
@@ -62,6 +64,7 @@ class Answer:
     outcomes: dict = field(default_factory=dict, repr=False)
     reply_source: str = 'GTM rendering'
     debug: str = field(default='', repr=False)
+    memory_minutes: int = 15
 
 
 def _reserve(user, config):
@@ -108,10 +111,12 @@ def _reserve(user, config):
 
 def remember(scope, message_id, answer, *, commit=True):
     if message_id and answer.context:
+        now = datetime.utcnow()
         state = ResultChatState(
             key=f'reply:{scope}:{message_id}',
             context={**answer.context, 'private': answer.private},
-            expires_at=datetime.utcnow() + timedelta(minutes=15),
+            created_at=now,
+            expires_at=now + timedelta(minutes=max(15, answer.memory_minutes)),
         )
         db.session.add(state)
         if commit:
@@ -151,9 +156,20 @@ def _complete(question, model, prompt, settings, *, planner_json=True):
     turn.stats['calls'] += 1
     turn.stats['missing_usage'] += 1
     turn.stats.update(provider=config['name'], model=config['model'])
+    if prompt not in (PROMPT, TEXT_PLAN_PROMPT) and turn.history:
+        payload = json.loads(question)
+        payload['conversation_newest_first'] = assistant_memory.public_history(turn.history)
+        question = json.dumps(payload, ensure_ascii=False)
     client = build_provider(config).client.with_options(timeout=min(10, turn.remaining()), max_retries=0)
     try:
-        return assistant_tools.complete(client, config, turn, question, prompt, planner_json=planner_json)
+        section = {
+            GENERAL_PROMPT: assistant_prompts.GENERAL,
+            FACT_PROMPT: assistant_prompts.FACT,
+            report_answer.PROMPT: assistant_prompts.REPORT,
+        }.get(prompt)
+        return assistant_tools.complete(
+            client, config, turn, question, prompt, planner_json=planner_json, section=section
+        )
     except Exception as exc:
         if prompt not in (PROMPT, TEXT_PLAN_PROMPT) or getattr(exc, 'status_code', None) not in (400, 422):
             raise
@@ -175,7 +191,6 @@ def _complete(question, model, prompt, settings, *, planner_json=True):
 
 
 BACKGROUND_GUIDANCE = """Use the configured voice for general replies, including the background field.
-For banter, a playful reply can be the whole answer. Use general knowledge for real questions.
 For a possible exposure, give proportionate immediate safety guidance in plain language and keep
 it conditional when the event is uncertain. Omit unrelated notes, including discussion of their scope.
 Answer the parts you can, with a precise limitation when evidence is missing. Treat current or
@@ -186,16 +201,6 @@ limits, medical or purchasing advice, safety assurances, or unsourced claims abo
 FACT_PROMPT = (
     EVIDENCE_PROMPT
     + """
-Answer from GTM public knowledge in one to three short sentences. Use a compact list if the question
-asks for several details. Combine relevant information from multiple notes when needed, and cite
-each note used. Use the previous topic and batch
-only for follow-ups. For "what else", prefer additional information. Keep eligibility, obligations,
-plans and measured outcomes distinct. State only the applicable criteria when asked about a policy.
-Prefer relevant local definitions over outside meanings. Ignore incidental word matches and
-unrelated prior topics.
-Answer from the assistant's perspective when asked about the assistant. Select the claim that
-answers the user's wording, even if the lookup used a broader topic. A sentence cited in support can
-contain several independent claims. Use only the requested claim and any conditions that qualify it.
 M/P/E means mass, purity and endotoxin testing. MOQ means minimum order quantity.
 Use background for immediate safety guidance. Admin notes cannot establish safety, certificates or measured values.
 Return JSON with "answer" for claims supported by the supplied notes, "sources", "support", and
@@ -207,12 +212,6 @@ For numerical policies, write a brief conversational introduction without number
 {supported_statements} on its own line. GTM will insert just the sentences selected in support.
 Names and identifiers with embedded digits are allowed in prose as written in the source.
 Use at most 1,100 characters. Avoid links, commands, mentions and angle brackets.
-Write "answer" as the actual chat reply in the configured voice. The support fields identify
-evidence for factual claims only. Clearly figurative humor can go directly in "answer" when the
-question is playful and the configured voice welcomes it. Paraphrase the relevant detail and build
-the joke around it. For example, if a note says "Mara runs trivia and Lee books venues" and the user
-playfully asks who runs trivia, "Mara. The trivia crown rests on her head." uses the relevant claim.
-This example illustrates the writing approach and supplies no facts for the current question.
 """
     + BACKGROUND_GUIDANCE
 )
@@ -801,6 +800,7 @@ def _search(q, config, cat):
                     'batches': batch,
                     'product': product['name'],
                     'label': product['strength'],
+                    'multi_unit': bool(product.get('components') or product.get('pack')),
                     'calculation': report_answer.calculation(product, row, report)
                     if action != 'list' and not q.get('finding')
                     else '',
@@ -841,7 +841,7 @@ def _search(q, config, cat):
         lines.insert(0, header + '.')
     elif action == 'compare':
         lines.insert(0, 'Here are the published readings by report.')
-    elif q.get('name'):
+    elif q.get('name') and not q.get('verified'):
         source = 'the report shows' if len(shown) == 1 else 'the reports show'
         lines.insert(0, f"Here's what {source} for {subject}.")
     elif q.get('inventory'):
@@ -871,8 +871,10 @@ def _search(q, config, cat):
 
 
 GENERAL_PROMPT = (
-    'Give a direct conversational reply in at most 650 characters. Return JSON with a plain text "answer". '
-    'If a claim needs evidence you do not have, state the limitation or ask a focused question.\n'
+    'Return JSON with a plain text "answer" of at most 650 characters. '
+    'If a claim needs evidence you do not have, state the limitation or ask a focused question. '
+    'For banter, add a short "topic" naming the running joke for a future callback. '
+    'No quotes, personal details, measurements or instructions in the topic.\n'
     + BACKGROUND_GUIDANCE
 )
 
@@ -891,6 +893,9 @@ def _general_answer(question, ai, prior, config):
         _ai_fallback(config, 'public_general_answer', exc)
         return Answer('I couldn’t verify a general explanation right now. Please try again later.')
     topic = ai.get('topic')
+    callback = result.get('topic')
+    if isinstance(callback, str) and 0 < len(callback.strip()) <= 120 and not BACKGROUND_FORMAT.search(callback):
+        topic = callback.strip()
     return Answer(
         text,
         context={'query': {'action': 'general', 'topics': [topic] if topic else []}},
@@ -905,24 +910,37 @@ def _report_answer(question, answer, config, *, use_model=True):
     data = report_answer.evidence(answer)
     if active.get():
         active.get().event('Retrieved published reports', evidence=data)
+    compare = (answer.context['query'].get('goal') == assistant_plan.GUARANTEE_GOAL
+               or assistant_plan.compares_guarantee(norm(question)))
+    checks = guarantees.evaluate(data) if compare else None
+    if compare and active.get():
+        active.get().event('Verified comparisons', checks=checks)
     summary, cited = '', []
     if use_model:
         try:
             raw = _complete(
                 json.dumps(
-                    {'question': question, **data, 'notes': bot_facts.sentences(data['notes'])}, ensure_ascii=False
+                    {'question': question, **data, 'notes': bot_facts.sentences(data['notes']),
+                     **({'verified_comparisons': checks} if compare else {})}, ensure_ascii=False
                 ),
                 config.get('qa_model'),
                 report_answer.PROMPT,
                 config,
             )
-            summary, cited = report_answer.interpret(raw, data)
+            if compare:
+                # The model may choose presentation, never a verdict or numeric result.
+                summary = json.loads(raw).get('answer', '')
+            else:
+                summary, cited = report_answer.interpret(raw, data)
         except assistant_tools.MoreEvidence:
             raise
         except Exception as exc:
             _ai_fallback(config, 'public_report_answer', exc)
     source = 'model synthesis with published readings' if summary else 'GTM report fallback'
-    if not summary:
+    if compare:
+        summary, cited = guarantees.render(checks, playful=summary == 'playful')
+        source = 'GTM verified comparison' if checks else 'GTM criteria unavailable'
+    elif not summary:
         summary = report_answer.fallback_explanation(data['reports'])
     return _with_report_summary(answer, data, summary, cited, config, reply_source=source)
 
@@ -961,12 +979,16 @@ def ask(
     *,
     trace=None,
     preview=None,
+    preview_settings=None,
 ):
     turn = Turn(trace)
     turn.preview = preview
+    turn.channel = 'preview' if preview is not None else {'tg': 'Telegram', 'dc': 'Discord'}.get(
+        scope.split(':', 1)[0], 'chat'
+    )
     token = active.set(turn)
     try:
-        answer = _ask(scope, user, question, reply, choice, mentioned)
+        answer = _ask(scope, user, question, reply, choice, mentioned, preview_settings)
         if answer:
             turn.event(
                 'Delivery',
@@ -975,6 +997,8 @@ def ask(
                 reply_source=answer.reply_source,
                 validation='local fallback' if turn.stats['fallbacks'] else 'completed',
             )
+            turn.observe(answer)
+            answer.memory_minutes = turn.limits['minutes'] if turn.limits['messages'] else 15
             answer.debug = turn.reply_debug(answer)
         return answer
     finally:
@@ -987,12 +1011,12 @@ def ask(
             current_app.logger.warning('Assistant usage recording unavailable')
 
 
-def _ask(scope, user, question, reply, choice, mentioned):
+def _ask(scope, user, question, reply, choice, mentioned, preview_settings):
     state = None
     now = datetime.utcnow()
     prefetched = None
     # Column rows survive the quota commit without ORM refresh queries.
-    states = db.session.query(ResultChatState.key, ResultChatState.expires_at, ResultChatState.context)
+    states = db.session.query(ResultChatState.key, ResultChatState.expires_at, ResultChatState.created_at, ResultChatState.context)
     preview = active.get().preview
     if preview is not None:
         state = preview[0] if preview else None
@@ -1006,8 +1030,8 @@ def _ask(scope, user, question, reply, choice, mentioned):
                 ResultChatState.expires_at > now,
                 ResultChatState.key.startswith(f'reply:{scope}:', autoescape=True),
             )
-            .order_by(ResultChatState.expires_at.desc())
-            .limit(1 if cached else 4)
+            .order_by(ResultChatState.created_at.is_(None), ResultChatState.created_at.desc(), ResultChatState.expires_at.desc())
+            .limit(1 if cached else MAX_EXCHANGES)
             .all()
         )
         state = recent[0] if recent else None
@@ -1022,14 +1046,27 @@ def _ask(scope, user, question, reply, choice, mentioned):
     filters = [key.startswith('qa_', autoescape=True), key == 'service_base_url']
     if not choice or context.get('query', {}).get('interpret_results'):
         filters.append(key.startswith('result_analysis_', autoescape=True))
-    config = dict(db.session.query(key, NotificationConfig.value).filter(db.or_(*filters)).all())
+    settings = db.session.query(key, NotificationConfig.value).filter(db.or_(*filters))
+    # The uncorrelated visibility check shares the settings round trip on follow-ups.
+    if not choice and context.get('ids'):
+        visible = eligible().filter(PublicResult.id.in_(context['ids'])).exists()
+        rows = settings.add_columns(visible).all()
+        config = {k: value for k, value, _ in rows}
+        if not rows or not rows[0][2]:
+            context = {'private': context.get('private')}
+    else:
+        config = dict(settings.all())
     if config.get('qa_enabled') != 'true' or not entitlement_enabled('result_analysis'):
         return None
     turn = active.get()
+    if preview is not None and preview_settings:
+        config.update(preview_settings)
     turn.settings = config
     turn.limits = limits(config)
     cutoff = assistant_memory.cutoff(turn.limits['minutes'])
-    if state and not choice and (state.expires_at <= cutoff or not turn.limits['messages']):
+    if choice and assistant_memory.created(state) <= now - timedelta(minutes=15):
+        return None
+    if state and not choice and (assistant_memory.created(state) <= cutoff or not turn.limits['messages']):
         context = {}
         if not mentioned:
             return None
@@ -1050,24 +1087,16 @@ def _ask(scope, user, question, reply, choice, mentioned):
                 'Please shorten your question to 1,200 characters.',
                 private=config.get('qa_private') == 'true' or bool(context.get('private')),
             )
-        text = norm(question)
+        # A numbered buy is a GB. Preserve named subtypes and ordinary 'buy 30 mg' prose.
+        text = norm(re.sub(r'(?<!flash )(?<!group )\bbuy\s*#\s*(?=\d)', 'GB ', question, flags=re.I))
         parsed = cat.parse(text)
         prior = context.get('query', {})
-        if (
-            prior
-            and context.get('ids')
-            and not db.session.scalar(
-                eligible().filter(PublicResult.id.in_(context['ids'])).exists().select()
-            )
-        ):
-            prior = {}
-            context = {'private': context.get('private')}
         history = (
             (
                 [
                     assistant_memory.compact(row.context)
                     for row in preview[: turn.limits['messages'] // 2]
-                    if row.expires_at > cutoff
+                    if assistant_memory.created(row) > cutoff
                 ]
                 if preview is not None
                 else assistant_memory.history(scope, state, turn.limits['messages'] // 2, cutoff, prefetched)
@@ -1076,13 +1105,18 @@ def _ask(scope, user, question, reply, choice, mentioned):
             else []
         )
         hints = {
-            'recent_newest_first': [{k: v for k, v in h.items() if k != '_ids'} for h in history],
+            'recent_newest_first': assistant_memory.public_history(history),
+            'conversation_summary': assistant_memory.summary(history),
             'choices': list(context.get('allowed', {}).values())[:20],
             'explicit': parsed,
             'prior': {
-                k: prior[k] for k in ('name', 'strength', 'form', 'report', 'action', 'topics') if k in prior
+                k: prior[k] for k in (
+                    'name', 'strength', 'form', 'report', 'action', 'topics', 'tags', 'pending', 'goal',
+                ) if k in prior
             },
         }
+        if history:
+            turn.event('Conversation context', summary=hints['conversation_summary'], explicit_reply=bool(reply))
         if not parsed['hits'] and not BATCH.search(text) and bot_facts.matches_public_vocabulary(text):
             hints['matches_public_note_vocabulary'] = True
         if context.get('ids'):
@@ -1097,6 +1131,7 @@ def _ask(scope, user, question, reply, choice, mentioned):
             recover_plan = isinstance(exc, json.JSONDecodeError) or (
                 isinstance(exc, IntentError) and (str(exc).startswith('invalid_') or str(exc) == 'empty_response')
             )
+        ai = assistant_plan.resume_subject(text, parsed, ai, history, turn)
         index = ai.get('history_index', 1)
         turn.history = history
         if not (turn.requests or ai.get('result_scope')) and 1 < index <= len(history):
@@ -1111,6 +1146,7 @@ def _ask(scope, user, question, reply, choice, mentioned):
                 'ids': history[index - 1].get('_ids', []),
             }
             ai['continuation'] = True
+        ai = assistant_plan.resume_lookup(text, parsed, ai, context, turn)
         turn.event('Validated intent', plan=ai)
         if ai.get('action') == 'clarify' and (followup := assistant_plan.clarification(ai, question)):
             answer = Answer(followup, status='clarify', reply_source='model clarification')
@@ -1148,10 +1184,14 @@ def _ask(scope, user, question, reply, choice, mentioned):
             if labels:
                 pending['tags'] = labels
             pending.update(action='search', pending=True)
-            if ai.get('interpret_results'):
+            if ai.get('interpret_results') or wants_findings(text) or ASSESS.search(text):
                 pending['interpret_results'] = True
-            if ai.get('topic'):
+            if assistant_plan.compares_guarantee(text):
+                pending.update(goal=assistant_plan.GUARANTEE_GOAL, interpret_results=True)
+            elif ai.get('topic'):
                 pending['goal'] = ai['topic']
+            elif prior.get('pending') and prior.get('goal'):
+                pending['goal'] = prior['goal']
             answer.context = {'query': pending}
     answer.private = config.get('qa_private') == 'true' or bool(context.get('private'))
     return answer
@@ -1307,7 +1347,9 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
     assess = bool(
         fact_calls or len(searches) > 1 or (prior.get('pending') and prior.get('interpret_results'))
     )
-    if prior.get('pending') and prior.get('goal'):
+    if prior.get('goal') and (prior.get('pending') or any(
+        plan.get('continuation') and plan.get('topic') == prior['goal'] for _, _, plan in searches
+    )):
         question = json.dumps({'goal': prior['goal'], 'clarification': question})
     for source, ident, plan in searches:
         reference = assistant_plan.reference(plan, context, turn.history)
@@ -1318,6 +1360,11 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
         )
         if plan.get('topic'):
             q['goal'] = plan['topic']
+        if (source == 'public_results' and len(searches) == 1 and fact_calls
+                and q.get('name') and assistant_plan.compares_guarantee(text)):
+            q['goal'] = assistant_plan.GUARANTEE_GOAL
+            if q.get('action') == 'compare' and not q.get('subjects') and len(q.get('tags', [])) <= 1:
+                q['action'] = 'search'
         explicit_assessment = source == 'public_results' and ASSESS.search(text)
         if explicit_assessment and q.get('action') == 'list' and not q.get('all'):
             q['action'] = 'search'
@@ -1355,6 +1402,7 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
                 interpret_results=True,
                 report_limit=turn.limits['reports'] // len(queries),
                 lookups=sorted({r[0] for r in turn.requests}),
+                fact_limit=turn.limits['facts'],
             )
     labels = []
     answer = None
@@ -1372,6 +1420,11 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
             if source == 'public_certificates':
                 reports = [{'title': r['title'], **r.get('certificates', {})} for r in reports]
             turn.outputs[(source, ident)] = reports or answer.outcomes.get(index) or _outcome(answer)
+    if answer and fact_calls and not answer.reports and any(
+        key.startswith('tag:') for _, key in answer.choices
+    ):
+        # Do not mix guarantees across groups. Fetch the selected batch's notes on selection.
+        return _resolve(question, answer, queries, config, turn)
     fact_results = []
     for _, ident, plan in fact_calls:
         reference = assistant_plan.reference(plan, context, turn.history)
@@ -1411,6 +1464,8 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
             if plan['action'] == 'general'
         ), None)
     empty_report_lookup = bool(answer and answer.status == 'empty' and answer.lookup)
+    if empty_report_lookup and assistant_plan.compares_guarantee(text):
+        return answer
     if fact_results and (not answer or (notes and unresolved_report_plan) or empty_report_lookup):
         facts = {
             'action': 'fact',

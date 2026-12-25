@@ -6,7 +6,30 @@
   <a class="btn btn-outline-secondary" href="{{ url_for('main.result_analysis_config') }}">Back to Result Analysis</a>
 </div>
 <div id="assistant-usage" class="card mb-3"><div class="card-body">
-  <h5>Recent AI usage</h5>
+  <h5>Assistant activity</h5>
+  <details id="daily-metrics" class="mb-3">
+    <summary>Daily trends across all workers · Last 30 days (UTC)</summary>
+    <div class="table-responsive mt-2" style="max-height:22rem">
+      <table class="table table-sm align-middle text-nowrap">
+        <thead><tr><th>Day</th><th>Channel</th><th>Turns</th><th>Unresolved lookups</th>
+          <th>Clarifications</th><th>Fallbacks</th><th>Mean latency</th><th>Cost (USD)</th></tr></thead>
+        <tbody>
+        {% for row in daily %}
+        <tr><td>{{ row.day }}</td><td>{{ row.channel }}</td><td>{{ row.turns }}</td>
+          <td>{{ row.misses }} / {{ row.lookups }}{% if row.lookups %} ({{ '%.1f'|format(100*row.misses/row.lookups) }}%){% endif %}</td>
+          {% for count in [row.clarifications, row.fallbacks] %}
+          <td>{{ count }} ({{ '%.1f'|format(100*count/row.turns) }}%)</td>
+          {% endfor %}
+          <td>{{ '%.2f'|format(row.ms/row.turns/1000) }} s</td>
+          <td>{% if row.priced %}${{ '%.5f'|format(row.cost_units/cost_scale) }} · {{ row.priced }}/{{ row.turns }} priced{% else %}Unavailable{% endif %}</td>
+        </tr>
+        {% else %}<tr><td colspan="8">No activity recorded yet.</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="small text-muted">Includes turns with model calls or fallbacks. Each turn counts at most once in each category.</p>
+  </details>
+  <h6>Recent AI usage</h6>
   <p class="text-muted small">Up to 500 recent questions on this server, including previews. Separate worker filesystems have independent totals.</p>
   <div class="row g-3">
     {% for name, value in [('Questions', usage.turns), ('Calls / tool requests', '%d / %d'|format(usage.calls, usage.tools)),
@@ -24,7 +47,7 @@
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <div class="d-flex align-items-center justify-content-between gap-2">
     <h5>Test a conversation</h5>
-    <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.assistant_console') }}">New conversation</a>
+    <a id="new-conversation" class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.assistant_console') }}">New conversation</a>
   </div>
   <input type="hidden" name="action" value="test">
   <input type="hidden" name="conversation" value="{{ conversation }}">
@@ -35,6 +58,7 @@
       <li class="list-group-item text-break">
         <strong>{{ query.action|capitalize }}</strong>
         {{ query.name|default('') }} {{ query.strength|default('') }} {{ query.tags|default([])|join(', ') }}
+        {% if query.goal %} · {{ query.goal }}{% elif query.topics %} · {{ query.topics|join(', ') }}{% endif %}
         {% if query.pending %} · Waiting for clarification{% endif %}
         {% if exchange.context.ids %} · {{ exchange.context.ids|length }} displayed{% endif %}
         {% if query.facts %} · {{ query.facts|length }} public notes{% endif %}
@@ -42,7 +66,7 @@
     {% endfor %}
   </ol>
   {% endif %}
-  <p class="small text-muted">Uses the active provider and daily quota. No chat messages are sent. {% if values.messages %}Keeps up to {{ values.messages // 2 }} recent turns for {{ values.minutes }} minutes in this page. Only search context is submitted with your next question.{% else %}History is disabled.{% endif %} Enter only public information.</p>
+  <p class="small text-muted">Uses the active provider and daily quota. No chat messages are sent. {% if values.messages %}Keeps up to {{ values.messages // 2 }} recent turns for {{ values.minutes }} minutes in this page. Follow-ups carry topics and search filters. The transcript stays in this tab.{% else %}History is disabled.{% endif %} Enter only public information.</p>
   <label for="question" class="form-label">Question</label>
   <textarea class="form-control" rows="3" required maxlength="1200" name="question" id="question" placeholder="How did T30 from Shed GB#3 compare with the guarantee?"></textarea>
   <div class="row g-2 my-2">
@@ -57,7 +81,7 @@
 <div id="previous-turns"></div>
 {% if answer %}
 <div id="reply" class="card mt-3"><div class="card-body">
-  <h5>Reply</h5>
+  <h5>Reply{% if using_draft %} <span class="badge text-bg-warning">Unsaved prompts</span>{% endif %}</h5>
   <p class="text-muted text-break">{{ request.form.get('question') or 'Selected an option' }}</p>
   <div class="text-break mb-3" style="white-space:pre-wrap">{{ answer.text }}</div>
   {% for label, url in answer.links %}<a class="btn btn-sm btn-outline-primary mb-2" href="{{ url }}">{{ label }}</a>{% endfor %}
@@ -74,12 +98,41 @@
 {% endif %}
 </div>
 <div class="col-lg-5">
+<form method="post" class="card mb-3" id="compose-editor"><div class="card-body">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+  <input type="hidden" name="revision" value="{{ settings.qa_compose_revision or '' }}">
+  <h5>Compose prompts</h5>
+  <p class="small">Preview uses your draft. Save to apply changes to Telegram and Discord. Use only public information in prompts.</p>
+  <noscript><p>Without JavaScript, save changes before previewing. Clear a field to restore its default.</p></noscript>
+  <label class="form-label" for="guidance">Style and terminology</label>
+  <textarea name="guidance" id="guidance" class="form-control" rows="3" maxlength="1200"
+            placeholder="Be casual and playful. Work light banter into factual replies, too.">{{ settings.qa_instructions or '' }}</textarea>
+  <p class="form-text">The shared prompt applies to every composed answer. Each reply type adds its own instructions.</p>
+  {% for key, (label, default) in sections.items() %}
+  <details class="border-top py-2" {% if loop.first %}open{% endif %}>
+    <summary class="fw-semibold">{{ label }}</summary>
+    <label class="visually-hidden" for="{{ key }}">{{ label }} prompt</label>
+    <textarea class="form-control mt-2" name="{{ key }}" id="{{ key }}" rows="9"
+              maxlength="{{ prompt_limit }}" data-default="{{ default }}">{{ settings.get(key) or default }}</textarea>
+    <div class="d-flex align-items-center justify-content-between mt-1">
+      <small class="text-muted">Up to {{ prompt_limit }} characters</small>
+      <button class="btn btn-sm btn-link" type="button" data-restore="{{ key }}" hidden>Use default</button>
+    </div>
+  </details>
+  {% endfor %}
+  <p class="form-text">Clearing a prompt restores its default. Access rules, evidence checks and output formats stay fixed. Expand Compose in a preview to see the full instructions.</p>
+  <div class="d-flex flex-wrap gap-2 align-items-center">
+    <button class="btn btn-primary" name="action" value="save_prompts">Save prompts</button>
+    <button class="btn btn-outline-secondary" type="reset">Undo edits</button>
+    {% if previous %}
+    <button class="btn btn-link btn-sm" type="button" id="previous-prompts" data-previous='{{ previous|tojson }}' hidden>Load previous version</button>
+    {% endif %}
+  </div>
+  <div class="small mt-2" id="prompt-status" role="status"></div>
+</div></form>
 <form method="post" class="card"><div class="card-body">
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <h5>Conversation settings</h5>
-  <label class="form-label" for="guidance">Style and terminology</label>
-  <textarea name="guidance" id="guidance" class="form-control" rows="4" maxlength="1200" placeholder="Sound like a friendly lab teammate. Lead with the answer, explain jargon in plain English, and use dry humor sparingly.">{{ settings.qa_instructions or '' }}</textarea>
-  <p class="form-text">Shapes model-written replies on Telegram and Discord. GTM’s own status and fallback messages have fixed wording.</p>
   <div class="form-check mb-2">
     <input class="form-check-input" type="checkbox" id="debug_replies" name="debug_replies" value="true" {% if settings.qa_debug_replies == 'true' %}checked{% endif %}>
     <label class="form-check-label" for="debug_replies">Show debug steps in chat replies</label>

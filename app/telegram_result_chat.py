@@ -90,7 +90,7 @@ def handle(message, sender, config, linked_user, choice=None):
     workflow = {
         'kind': 'result_chat', 'scope': scope, 'user': str(user), 'chat': str(chat_id),
         'chat_type': kind, 'thread': thread, 'private': answer.private, 'context': answer.context,
-        'lookup': answer.lookup, 'text': answer.text, 'links': [list(link) for link in answer.links],
+        'memory_minutes': answer.memory_minutes, 'lookup': answer.lookup, 'text': answer.text, 'links': [list(link) for link in answer.links],
     }
     body = answer.text
     if answer.debug:

@@ -32,18 +32,20 @@ _FALLBACK_REASONS = {
     'time_budget': 'model time budget exhausted',
     'timeout': 'provider timeout',
     'tools_unsupported': 'model rejected native tools',
+    'unverified_comparison': 'unverified guarantee comparison',
     'unbound_report_number': 'a proposed number had no report reference',
     'unsupported_fact_number': 'a proposed number was missing from the cited notes',
     'unsupported_report_number': 'a proposed number was missing from the report',
 }
 # label, default, minimum, maximum
+MAX_EXCHANGES = 12
 LIMITS = {
     'calls': ('Model calls', 3, 1, 3),
     'tools': ('Tool requests', 6, 1, 6),
     'facts': ('Public notes', 6, 1, 6),
     'reports': ('Reports per interpretation', 4, 1, 4),
-    'minutes': ('Memory in minutes', 15, 1, 15),
-    'messages': ('Recent messages (pairs)', 8, 0, 8),
+    'minutes': ('Memory in minutes', 30, 1, 120),
+    'messages': ('Recent messages (pairs)', 16, 0, MAX_EXCHANGES * 2),
     'tokens': ('Output tokens per call', 500, 150, 1500),
     'seconds': ('AI time budget in seconds', 25, 3, 45),
 }
@@ -98,6 +100,8 @@ class Turn:
         self.started = time.monotonic()
         self.limits = limits({})
         self.stats = {'calls': 0, 'tools': 0, 'input': 0, 'output': 0, 'fallbacks': 0, 'missing_usage': 0}
+        self.channel = 'chat'
+        self.stats.update(lookup=False, miss=False, clarification=False)
         self.pending = []
         self.requests = []
         self.outputs = {}
@@ -109,7 +113,20 @@ class Turn:
         self.settings = {}
         self.reply_events = []
 
+    def observe(self, answer):
+        q = answer.context.get('query', {})
+        lookup = bool(self.requests or answer.lookup or q.get('facts') or answer.status == 'empty')
+        resolved = bool(answer.reports or answer.context.get('ids') or answer.links
+                        or q.get('facts') or answer.choices)
+        self.stats.update(
+            lookup=lookup,
+            miss=lookup and not resolved and (answer.status == 'empty' or self.stats['miss']),
+            clarification=answer.status in ('clarify', 'ambiguous'),
+        )
+
     def event(self, step, **data):
+        if step == 'Lookup refinement' and data.get('status') == 'empty':
+            self.stats['miss'] = True
         if self.trace is not None:
             self.trace.setdefault('steps', []).append(dict(step=step, **data))
         if self.preview is None and self.settings.get(REPLY_DEBUG_SETTING) == 'true':
@@ -154,6 +171,9 @@ class Turn:
         if self.trace is not None:
             self.trace['usage'] = stats
         if stats['calls'] or stats['fallbacks']:
+            from .assistant_metrics import record
+
+            record(stats, self.channel)
             _append_bounded_line(_path(), json.dumps(stats) + '\n', 512 * 1024)
 
 
@@ -189,6 +209,10 @@ def usage_summary():
         try:
             row = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(row, dict) or not all(
+            type(row.get(key)) is int for key in ('calls', 'tools', 'input', 'output', 'fallbacks', 'ms')
+        ) or 'usd' not in row or (row['usd'] is not None and type(row['usd']) not in (float, int)):
             continue
         totals['turns'] += 1
         for key in ('calls', 'tools', 'input', 'output', 'fallbacks', 'ms'):

@@ -10,6 +10,101 @@ from .product_index import VISIBLE, eligible
 from .result_intent import FILTERS, REPORTS, batch_inventory, product_words, select
 
 
+GUARANTEE_GOAL = 'Compare the published readings with the applicable guarantees'
+
+
+def compares_guarantee(text):
+    return bool(bot_facts.GUARANTEE.search(text) and re.search(
+        r'\b(?:compar\w*|against|versus|vs|meet|met|exceed\w*|pass\w*|fail\w*|stack up|measure up)\b', text
+    ))
+
+
+def resume_subject(text, parsed, plan, history, turn):
+    """Resolve a named return or explicit correction without guessing between batches."""
+    if not history or plan.get('history_index') or len(parsed['hits']) != 1:
+        return plan
+    returning = re.search(r'\b(?:back to|return to|go back to|as for)\b', text)
+    correcting = re.match(r'^(?:actually|sorry|correction|i meant|no i meant)\b', text)
+    if not returning and not correcting:
+        return plan
+    hit = parsed['hits'][0]
+    matches = []
+    for index, item in enumerate(history, 1):
+        previous = item['subject']
+        if not previous.get('name'):
+            continue
+        if returning and (previous['name'] not in hit['names']
+                          or hit['strength'] and hit['strength'] != previous.get('strength')):
+            continue
+        matches.append((index, previous))
+    if not matches or returning and len({tuple(s.get('tags', [])) for _, s in matches}) != 1:
+        return plan
+    if len(turn.requests) > 1 or plan.get('action') not in ('search', 'correction', 'latest', 'list'):
+        return plan
+    index, previous = matches[0]
+    if correcting and previous.get('goal') == GUARANTEE_GOAL and not BATCH.search(text):
+        plan = dict(plan, topic=GUARANTEE_GOAL)
+    plan = dict(plan, continuation=True, history_index=index)
+    if turn.requests:
+        source, ident, _ = turn.requests[0]
+        turn.requests = [(source, ident, plan)]
+    return plan
+
+
+def resume_lookup(text, parsed, plan, context, turn):
+    """Keep a batch clarification from turning a product question into a directory request."""
+    prior = context.get('query', {})
+    if plan.get('history_index', 1) != 1 or plan.get('action') == 'unrelated':
+        return plan
+    hits = parsed['hits']
+    comparison = len(hits) == 1 and compares_guarantee(text) and (
+        len(BATCH.findall(text)) == 1 or not BATCH.search(text) and prior.get('tags')
+    )
+    follow = False
+    if not hits and prior.get('name') and (prior.get('pending') or prior.get('interpret_results')):
+        # A verified full label can disambiguate equal batch numbers. An explicit
+        # request for a link, a new subject or a different action is not a label.
+        follow = bool(BATCH.fullmatch(text) or (
+            BATCH.search(text) and text in tags_for(text, {}, {})
+        ))
+    displayed = (not hits and not BATCH.search(text) and context.get('ids')
+                 and compares_guarantee(text) and re.search(r'\b(it|they|this|those|that|these)\b', text))
+    if displayed:
+        comparison = True
+    if not comparison and not follow:
+        return plan
+    if comparison:
+        # Leave multi-part lookups, explicit navigation and raw legacy searches alone.
+        requested = [name for name, _, _ in turn.requests] or plan.get('lookups', [])
+        if (
+            len(requested) > 1 or 'public_certificates' in requested
+            or re.search(r'\b(?:links?|pages?)\b', text)
+            or (plan.get('action') == 'search' and not requested and not plan.get('result_scope'))
+        ):
+            return plan
+    if comparison and not BATCH.search(text):
+        follow = True
+    goal = GUARANTEE_GOAL if comparison else prior.get('goal', '')
+    sources = ['public_results']
+    if goal == GUARANTEE_GOAL and turn.limits['tools'] >= 2:
+        sources.append('admin_facts')
+    # Discard incompatible native calls rather than send a report as the output
+    # of a request for directory links. The composer receives the verified evidence.
+    corrected = {
+        'action': 'search', 'result_scope': 'displayed' if displayed else 'product', 'lookups': sources,
+        'continuation': follow, 'interpret_results': True, 'topic': goal,
+    }
+    if comparison:
+        for key in ('vendor', 'date', 'report'):
+            if plan.get(key):
+                corrected[key] = plan[key]
+    turn.event('Product lookup', goal=goal, continuation=follow, sources=sources)
+    turn.requests = []
+    turn.pending = []
+    turn.stats['tools'] = max(turn.stats['tools'], len(sources))
+    return corrected
+
+
 def refines(original, proposed):
     """Allow a literal subphrase of an unfamiliar label, preserving all numeric qualifiers."""
     for key, value in original.items():
@@ -294,6 +389,8 @@ def facts(text, plan, cat, context, labels, limit):
 
     hints = {norm(t) for t in plan.get('terms', []) if contains(text, norm(t))}
     subject = ' '.join(sorted(hints)) if general and hints else text
+    if plan.get('topic') == GUARANTEE_GOAL:
+        subject += ' guarantee guaranteed guarantees'
     terms, variants = bot_facts.search_terms(subject)
     semantic = {
         t

@@ -502,7 +502,23 @@ class NotificationConfig(db.Model):
     value = db.Column(db.Text, nullable=True)
 
 
+class AssistantDailyUsage(db.Model):
+    __tablename__ = 'assistant_daily_usage'
+
+    day = db.Column(db.Date, primary_key=True)
+    channel = db.Column(db.String(12), primary_key=True)
+    turns = db.Column(db.BigInteger, nullable=False)
+    lookups = db.Column(db.BigInteger, nullable=False)
+    misses = db.Column(db.BigInteger, nullable=False)
+    clarifications = db.Column(db.BigInteger, nullable=False)
+    fallbacks = db.Column(db.BigInteger, nullable=False)
+    ms = db.Column(db.BigInteger, nullable=False)
+    priced = db.Column(db.BigInteger, nullable=False)
+    cost_units = db.Column(db.BigInteger, nullable=False)
+
+
 class ResultChatState(db.Model):
+    created_at = db.Column(db.DateTime, nullable=True)
     __tablename__ = 'result_chat_state'
 
     key = db.Column(db.String(250), primary_key=True)

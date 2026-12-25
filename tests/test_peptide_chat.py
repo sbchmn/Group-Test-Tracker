@@ -852,3 +852,56 @@ def test_model_scope_with_implicit_batch(app):
             assert set(answer.context.get('ids', [])) == expected, (scope, answer)
             assert 'Other value' not in answer.text and 'secret' not in answer.text
             assert 'result_scope' in call.call_args_list[0].kwargs['tools'][0]['parameters']['properties']
+
+
+@pytest.mark.parametrize('needs_batch', [False, True])
+def test_guarantee_comparison_uses_saved_style_and_goal_in_preview(app, market, needs_batch):
+    import json
+    import re
+
+    from app.bot_facts import publish
+    from app.models import NotificationConfig, User
+    from tests.test_assistant import response
+
+    style = 'Sound like a witty neighbor. Give the punchline with the result.'
+    db.session.add(NotificationConfig(key='qa_instructions', value=style))
+    publish(User.query.one(), 'Shed GB#3 guaranteed at least 98% purity.')
+    publish(User.query.one(), 'Other GB#3 guaranteed at least 87% purity.')
+    client = app.test_client()
+    client.post('/login', data={'username': 'owner', 'password': 'secret'})
+    url = '/admin/settings/result-analysis/assistant'
+    question = 'How did the R30 from buy #3 compare to the guarantees?'
+    clarification = response('openai', text=json.dumps({
+        'action': 'clarify', 'question': 'Which vendor or batch identifier was the R30 from?',
+    }))
+    wrong_route = response('openai', 'public_results', {
+        'action': 'links', 'result_scope': 'tag_pages', 'tags': ['GB #3'], 'terms': ['GB #3'],
+        'topic': 'find Group Buy #3',
+    })
+    summary = 'playful'
+    composition = response('openai', text=json.dumps({
+        'answer': summary, 'sources': [1], 'support': {'1': [1]},
+    }))
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [clarification, *([wrong_route] if needs_batch else []), composition]
+        data = {'action': 'test', 'question': question}
+        if needs_batch:
+            first = client.post(url, data={**data, 'question': question.replace(' from buy #3', '')})
+            token = re.search('name="conversation" value="([^"]+)"', first.text)[1]
+            assert 'Waiting for clarification' in first.text
+            data.update(question='GB #3', conversation=token)
+        page = client.post(url, data=data)
+        assert 'The numbers did their homework.' in page.text and '99.90%' in page.text
+        assert 'Purity met' in page.text and '≥98%' in page.text
+        assert 'Public tag result pages' not in page.text
+        assert style in call.call_args.kwargs['instructions']
+        payload = json.loads(call.call_args.kwargs['input'])
+        assert 'guarantees' in payload['question']
+        assert '98%' in str(payload['notes']) and '87%' not in str(payload['notes'])
+        assert payload['reports'][0]['product'] == 'retatrutide'
+        assert payload['reports'][0]['label'] == '30 mg'
+        if needs_batch:
+            prior = payload['conversation_newest_first'][0]['subject']
+            assert prior['pending'] and prior['strength'] == '30 mg'
+            assert 'guarantees' in prior['goal']

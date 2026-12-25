@@ -1031,3 +1031,67 @@ def test_directory_follows_model_selection_across_topic_changes(app):
         findings = ask('s', 'tg:1', 'What were the readings for T30 in Shed GB#3?', reply=3)
         assert '99.1%' in findings.text and '0.1 EU/mL' in findings.text
         assert call.call_count == 4
+
+
+def test_explicit_reply_selects_older_pending_product_and_preserves_real_directory_requests(app):
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        directory = search(action='links', result_scope='tag_pages', tags=['GB #3'], terms=['GB #3'])
+        call.side_effect = [
+            clarify('Which batch?'), clarify('Which batch?'), directory,
+            compose('Here are both readings.'), directory,
+        ]
+        scope = 'tg:1:2:3'
+        remember(scope, 1, ask(scope, 'u', 'Check T30', mentioned=True))
+        remember(scope, 2, ask(scope, 'u', 'Check Tirz 300', mentioned=True))
+        assert ask('tg:1:2:4', 'u', 'Shed GB3', reply=1) is None
+        assert ask('tg:9:2:3', 'v', 'Shed GB3', reply=1) is None
+        result = ask(scope, 'u', 'Shed GB3', reply=1)
+        assert set(result.context['ids']) == {1, 2}
+        assert '300mg result' not in result.text
+        history = json.loads(call.call_args.kwargs['input'])['conversation_newest_first']
+        assert len(history) == 1 and history[0]['subject'].get('strength') == '30 mg', history
+        links = ask(scope, 'u', 'Give me the GB #3 page links', reply=1)
+        assert 'Public tag result pages' in links.text
+
+
+def test_group_choice_reloads_only_selected_guarantees(app):
+    publish(User.query.one(), 'Other GB#3 guaranteed 87% purity.')
+    publish(User.query.one(), 'Shed GB#3 guaranteed 98% purity.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [search(action='compare'), clarify('Which group?'), compose('Here are the readings.')]
+        first = ask('s', 'u', 'Did T30 from buy #3 meet the guarantees?', mentioned=True)
+        assert set(dict(first.choices)) == {'Shed GB#3', 'Other GB #3'}
+        remember('s', 1, first)
+        result = ask('s', 'u', choice=dict(first.choices)['Shed GB#3'], reply=1)
+        assert set(result.context['ids']) == {1, 2}
+        payload = json.loads(call.call_args.kwargs['input'])
+        assert '98%' in str(payload['notes']) and '87%' not in str(payload['notes'])
+        assert 'guarantees' in payload['question']
+
+
+def test_preview_retains_context_through_failed_turn(app):
+    client = app.test_client()
+    client.post('/login', data={'username': 'owner', 'password': 'secret'})
+    url = '/admin/settings/result-analysis/assistant'
+
+    def send(question, token=''):
+        page = client.post(url, data=dict(action='test', question=question, conversation=token))
+        return re.search('name="conversation" value="([^"]*)"', page.text)[1]
+
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [clarify('Which batch?'), response('openai', text='{"action":"general"}'),
+                            TimeoutError()]
+        first = send('Check T30')
+        assert first and send('Tell me a joke', first)
+
+
+def test_missing_guarantee_rejects_uncited_claim(app):
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [search(), compose('It exceeded every guarantee.')]
+        result = ask('s', 'u', 'Did T30 from Shed GB3 meet the guarantees?', mentioned=True)
+        assert 'exceeded' not in result.text
+        assert 'couldn’t verify' in result.text and '99.1%' in result.text

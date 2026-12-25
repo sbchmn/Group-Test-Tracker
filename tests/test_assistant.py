@@ -97,7 +97,8 @@ def test_conversation_gets_proportionate_tone_and_operator_style(app, question, 
     assert guidance in composing and 'carry that voice through the reply' in composing
     assert 'facts themselves' in composing and 'proportionate to the facts given' in composing
     assert 'let the bit' in composing and 'a playful reply can be the whole answer' in composing
-    assert 'slightly loopy regular' in composing and 'the same voice as the banter' in composing
+    assert 'the same voice as the banter' in composing
+    assert 'Be casual and playful' not in composing and 'slightly loopy regular' not in composing
     assert answer.text == reply
 
 
@@ -577,3 +578,34 @@ def test_openai_fact_support_and_sanitized_fallback(app, caplog):
                 assert f'reason={reason}' in caplog.text
             else:
                 assert answer.text == text and 'local_fallback' not in caplog.text
+
+
+def test_composer_remembers_banter_in_same_thread_only(app):
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        planning = response('openai', text='{"action":"general"}')
+        callback = 'jury duty for a shadow'
+        call.side_effect = [
+            planning, response('openai', text=json.dumps({'answer': 'It pleaded shade.', 'topic': callback})),
+            planning, response('openai', text='{"answer":"A hung jury. Too many shades of gray."}'),
+            planning, response('openai', text='{"answer":"What happened?"}'),
+        ]
+        first = ask('tg:5:9:1', 'tg:5', 'Did my shadow get called for jury duty?', mentioned=True)
+        assert 'Be casual and playful' in call.call_args.kwargs['instructions']
+        remember('tg:5:9:1', 13, first)
+        ask('tg:5:9:1', 'tg:5', 'How did it go?', mentioned=True)
+        for request in call.call_args_list[-2:]:
+            data = str(request.kwargs['input'])
+            assert callback in data and 'It pleaded shade.' not in data and '_ids' not in data
+        ask('tg:5:9:2', 'tg:5', 'How did it go?', mentioned=True)
+        assert callback not in str(call.call_args_list[-2:])
+
+
+def test_long_menu_does_not_erase_memory():
+    from app.assistant_memory import compact
+
+    query = dict(name='retatrutide', strength='30 mg', pending=True, goal='compare guarantees',
+                 strength_options=['100 mg'] * 50)
+    subject = compact({'query': query})['subject']
+    assert subject['goal'] == query['goal'] and subject['strength'] == '30 mg'
+    assert subject['pending'] and 'strength_options' not in subject

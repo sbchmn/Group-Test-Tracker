@@ -17,8 +17,8 @@ MASS_FIELDS = {'mass', 'net content', 'net mass', 'net weight', 'actual', 'actua
 FIELD_UNIT = re.compile(r'\s*(?:\((mg|%)\)|\[(mg|%)\]|\s+(mg)|(%))\s*$', re.I)
 UNITS = {'%': '%', 'mg': 'mg', 'eu/mg': 'EU/mg', 'eu/ml': 'EU/mL', 'eu/vial': 'EU/vial'}
 OPERATORS = {
-    '≥': '≥', '>=': '≥', 'at least': '≥', 'minimum': '≥', 'nlt': '≥',
-    '≤': '≤', '<=': '≤', 'at most': '≤', 'maximum': '≤', 'nmt': '≤',
+    '≥': '≥', '>=': '≥', '>/=': '≥', 'at least': '≥', 'minimum': '≥', 'nlt': '≥',
+    '≤': '≤', '<=': '≤', '</=': '≤', 'at most': '≤', 'maximum': '≤', 'nmt': '≤',
     '<': '<', '>': '>', 'less than': '<', 'greater than': '>',
 }
 METRIC = r'(?:purity|fill|net content|net weight|net mass|endotoxins?)'
@@ -94,7 +94,7 @@ def _policies(report, notes):
         # A separate sentence can qualify an otherwise valid-looking guarantee.
         if EXCEPTION.search(body):
             return {}
-        for sentence in sentences:
+        for index, sentence in enumerate(sentences, 1):
             marker = bot_facts.GUARANTEE.search(sentence)
             if not marker:
                 continue
@@ -122,7 +122,7 @@ def _policies(report, notes):
                 policy = policy[:-len(condition)]
             try:
                 for metric, rule in _criteria(policy):
-                    policies.setdefault(metric, {}).setdefault(rule, set()).add(key)
+                    policies.setdefault(metric, {}).setdefault(rule, set()).add((key, index))
             except ValueError:
                 return {}
     return policies
@@ -140,16 +140,31 @@ def _verdict(observed, bound, op, target):
     return None
 
 
+def measurement_field(header):
+    """Only infer units from explicit column labels, never from the product name."""
+    suffix = FIELD_UNIT.search(header)
+    if not suffix:
+        return header, ''
+    return header[:suffix.start()], next(filter(None, suffix.groups())).lower()
+
+
 def _compare(report, metric, rule):
     op, target, unit = rule
     values = set()
+    precision = 0
     for m in report.get('measurements', []):
         header = m['metric']
-        suffix = FIELD_UNIT.search(header)
-        field_unit = next(filter(None, suffix.groups())).lower() if suffix else ''
-        field = norm(header[:suffix.start()] if suffix else header)
-        name = 'Net content' if field in MASS_FIELDS else METRICS.get(field)
         raw = m['value'].strip()
+        # Some labs publish ordered, slash-separated fields as a single row.
+        # Split only on spaced slashes so EU/mL remains one unit.
+        if metric == 'Purity' and re.fullmatch(r'mass,\s*purity,?\s*(?:&|and)\s*id', header, re.I):
+            parts = re.split(r'\s+/\s+', raw)
+            if len(parts) != 3:
+                return None, 'unclear reading'
+            header, raw = 'Purity', parts[1]
+        field, field_unit = measurement_field(header)
+        field = norm(field)
+        name = 'Net content' if field in MASS_FIELDS else METRICS.get(field)
         if name == 'Fill' and (field_unit == 'mg' or raw.lower().endswith('mg')):
             name = 'Net content'
         if name != metric and not (metric == 'Fill' and name == 'Net content'):
@@ -170,13 +185,14 @@ def _compare(report, metric, rule):
             measured_unit = '%'
         if unit != measured_unit:
             return None, 'units differ'
+        precision = max(precision, len(match['number'].partition('.')[2]))
         values.add((bound, value))
     if len(values) != 1:
         return None, 'conflicting readings' if values else 'reading missing'
     bound, value = values.pop()
     verdict = _verdict(value, bound, op, Fraction(target))
     shown = Decimal(value.numerator) / Decimal(value.denominator)
-    display = f'{shown:f}' if metric != 'Fill' else f'{shown:.2f}'
+    display = f'{shown:.{precision}f}' if metric != 'Fill' else f'{shown:.2f}'
     if Decimal(display) != shown:
         if Decimal(display) == target:
             display = f'{shown:.10f}'.rstrip('0').rstrip('.')
@@ -192,40 +208,60 @@ def evaluate(data):
     reports = data['reports']
     if not reports:
         return []
-    # Complementary certificates may cover different metrics of the same product.
-    scopes = {(r.get('product'), r.get('label'), tuple(r.get('batches', []))) for r in reports}
-    if len(scopes) != 1 or any(r.get('page', {}).get('total', 0) > len(reports) for r in reports):
-        return []
-    report = dict(reports[0], measurements=[m for r in reports for m in r.get('measurements', [])],
-                  multi_unit=any(r.get('multi_unit') for r in reports))
-    for metric, rules in _policies(report, data['notes']).items():
-        sources = sorted(set().union(*rules.values()))
+    # Complementary certificates can share a label. Never combine different
+    # products or let one unlabelled report supply another one's fill.
+    partial = any(r.get('page', {}).get('total', 0) > len(reports) for r in reports)
+    groups = {}
+    for r in reports:
+        scope = (r.get('product'), r.get('label'), tuple(r.get('batches', [])))
+        if partial or not all(scope):
+            scope += (r.get('reference'),)
+        groups.setdefault(scope, []).append(r)
+    for group in groups.values():
+        report = dict(group[0], measurements=[m for r in group for m in r.get('measurements', [])],
+                      multi_unit=any(r.get('multi_unit') for r in group))
+        checks.extend(_checks(report, group, data['notes'], grouped=partial or len(groups) > 1))
+    return checks
+
+
+def _checks(report, reports, notes, *, grouped):
+    for metric, rules in _policies(report, notes).items():
+        support = {}
+        for key, index in sorted(set().union(*rules.values())):
+            support.setdefault(str(key), []).append(index)
         if len(rules) != 1:
             passed, detail = None, 'conflicting criteria'
         elif any(r.get('truncated') or len(r.get('measurements', [])) >= 16 for r in reports):
             passed, detail = None, 'incomplete report'
         else:
             passed, detail = _compare(report, metric, next(iter(rules)))
-        checks.append(dict(reports=[r.get('reference') for r in reports], metric=metric, passed=passed,
-                           detail=detail, sources=sources))
-    return checks
+        yield dict(
+            subject=report.get('title') or report.get('reference'), grouped=grouped,
+            reports=[r.get('reference') for r in reports], metric=metric, passed=passed,
+            detail=detail, sources=[int(key) for key in support], support=support,
+        )
 
 
-def render(checks, playful=False):
+def render(checks):
     if not checks:
         return UNKNOWN, []
     lines = []
     sources = set()
+    grouped = checks[0]['grouped']
+    previous = None
     for row in checks:
+        if grouped and previous != row['reports']:
+            lines.append(row['subject'])
+            previous = row['reports']
         sources.update(row['sources'])
         status = {True: 'met', False: 'missed', None: 'unverified'}[row['passed']]
         lines.append(f"{row['metric']} {status} ({row['detail']})")
-    if len(lines) > 5:
-        return 'Please narrow this down to fewer guarantees.', []
+    if grouped:
+        return '\n'.join(lines), sorted(sources)
     if all(row['passed'] is True for row in checks):
-        intro = 'Yes. The numbers did their homework.' if playful else 'Yes.'
+        intro = 'Yes.'
     elif any(row['passed'] is False for row in checks):
-        intro = 'No. The numbers have veto power.' if playful else 'No.'
+        intro = 'No.'
     else:
         intro = 'I couldn’t verify every guarantee.'
     return intro + ' ' + '. '.join(lines) + '.', sorted(sources)

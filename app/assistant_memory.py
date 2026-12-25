@@ -43,7 +43,7 @@ def compact(context):
     subject = {}
     for key in (
         'pending', 'name', 'strength', 'tags', 'collection', 'goal', 'interpret_results', 'discovery',
-        'form', 'report', 'finding', 'topics', 'vendor', 'date', 'strength_options', 'exclusions',
+        'form', 'report', 'finding', 'topics', 'focus', 'vendor', 'date', 'strength_options', 'exclusions',
     ):
         if query.get(key) and len(json.dumps({**subject, key: query[key]}, ensure_ascii=False)) <= 320:
             subject[key] = query[key]
@@ -68,7 +68,7 @@ def summary(history):
     for index, row in enumerate(history, 1):
         item = row['subject']
         label = (item.get('name') or item.get('collection') or item.get('discovery')
-                 or item.get('goal') or ' '.join(item.get('topics', [])))
+                 or item.get('goal') or item.get('focus') or ' '.join(item.get('topics', [])))
         key = (label, item.get('strength'), item.get('collection'), tuple(item.get('tags', [])))
         if not label or key in seen:
             continue

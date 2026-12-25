@@ -61,8 +61,18 @@ def resume_lookup(text, parsed, plan, context, turn):
     if plan.get('history_index', 1) != 1 or plan.get('action') == 'unrelated':
         return plan
     hits = parsed['hits']
-    comparison = len(hits) == 1 and compares_guarantee(text) and (
-        len(BATCH.findall(text)) == 1 or not BATCH.search(text) and prior.get('tags')
+    batches = BATCH.findall(text)
+    policy_followup = (
+        not batches and prior.get('focus') == 'guarantee' and prior.get('tags')
+        and not any(plan.get(k) for k in ('terms', 'batch', 'tags', 'vendor', 'date'))
+        and re.search(r'\b(?:these|those|that|they|it)\b', text)
+    )
+    batch_comparison = (
+        not hits and (len(batches) == 1 or policy_followup)
+        and plan.get('result_scope') in ('batch', 'product', 'tag_pages', None)
+    )
+    comparison = compares_guarantee(text) and (
+        batch_comparison or len(hits) == 1 and (len(batches) == 1 or not batches and prior.get('tags'))
     )
     follow = False
     if not hits and prior.get('name') and (prior.get('pending') or prior.get('interpret_results')):
@@ -94,8 +104,9 @@ def resume_lookup(text, parsed, plan, context, turn):
         sources.append('admin_facts')
     # Discard incompatible native calls rather than send a report as the output
     # of a request for directory links. The composer receives the verified evidence.
+    scope = 'batch' if comparison and batch_comparison else 'product'
     corrected = {
-        'action': 'search', 'result_scope': 'displayed' if displayed else 'product', 'lookups': sources,
+        'action': 'search', 'result_scope': 'displayed' if displayed else scope, 'lookups': sources,
         'continuation': follow, 'interpret_results': True, 'topic': goal,
     }
     if comparison:
@@ -216,6 +227,9 @@ def compile_query(text, parsed, plan, cat, context, source):
             return {'ask': 'Which batch should I use?'}
         if len(tags) > 1 and action != 'compare':
             return {'ask': 'Which batch should I use?'}
+        if (not tags and plan.get('continuation') and prior.get('focus') == 'guarantee'
+                and compares_guarantee(text) and not collection):
+            tags = prior.get('tags', [])
         q = batch_inventory(scope, tags, context, listing)
         if 'ask' in q:
             return q

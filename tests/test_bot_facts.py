@@ -166,7 +166,8 @@ def test_scoped_fact_followup_disambiguation_and_ai_topic(app):
         assert 'GHK-Cu' in answer.text and 'Selank' not in answer.text
         assert 'Semax' not in answer.text
         assert 'mass, purity' not in answer.text
-        assert 'GHK-Cu' not in repr(call.call_args_list[-2])
+        assert 'GHK-Cu' not in repr(call.call_args_list[-3])
+        assert 'correction' in call.call_args.kwargs['input']
         assert ask('two', 'dc:3', 'Which ones qualified?', reply=5) is None
         assert 'Shed GB#4' in ask('one', 'dc:2', 'What about GB4?', reply=5).text
 
@@ -382,6 +383,7 @@ def test_general_and_mixed_questions(app):
             SimpleNamespace(output_text=json.dumps({'answer': explanation})),
             SimpleNamespace(output_text='{"action":"general"}'),
             SimpleNamespace(output_text='{"answer":"Our test showed 87%."}'),
+            SimpleNamespace(output_text='{"answer":"Purity is the fraction attributed to a target."}'),
             SimpleNamespace(output_text='{"action":"general"}'),
         ]
         general = ask('scope', 'tg:2', 'What is purity?', mentioned=True)
@@ -399,7 +401,7 @@ def test_general_and_mixed_questions(app):
         assert call.call_count == 4
         assert '87%' not in ask('scope', 'tg:2', 'What is purity?', mentioned=True).text
         assert 'Try this' not in ask('scope', 'tg:2', 'How do I dose it?', mentioned=True).text
-        assert call.call_count == 7
+        assert call.call_count == 8
 
 
 def test_measured_result_takes_priority_over_guarantee(app):

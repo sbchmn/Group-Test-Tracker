@@ -174,7 +174,10 @@ def _complete(question, model, prompt, settings, *, planner_json=True):
         raise
 
 
-BACKGROUND_GUIDANCE = """Use general knowledge to answer practical questions and explain concepts if it helps.
+BACKGROUND_GUIDANCE = """Use the configured voice for general replies, including the background field.
+For banter, a playful reply can be the whole answer. Use general knowledge for real questions.
+For a possible exposure, give proportionate immediate safety guidance in plain language and keep
+it conditional when the event is uncertain. Omit unrelated notes, including discussion of their scope.
 Answer the parts you can, with a precise limitation when evidence is missing. Treat current or
 account-specific third-party capabilities as unverified. Explain what to check instead of inventing
 features, steps, addresses or account details. Do not give payment destinations, links, numerical
@@ -194,7 +197,7 @@ Answer from the assistant's perspective when asked about the assistant. Select t
 answers the user's wording, even if the lookup used a broader topic. A sentence cited in support can
 contain several independent claims. Use only the requested claim and any conditions that qualify it.
 M/P/E means mass, purity and endotoxin testing. MOQ means minimum order quantity.
-Never give medical advice, links, or claim a certificate or measured value from an admin note.
+Use background for immediate safety guidance. Admin notes cannot establish safety, certificates or measured values.
 Return JSON with "answer" for claims supported by the supplied notes, "sources", "support", and
 "background" for any useful general guidance or focused clarification. Every nonempty "answer"
 needs a supporting note. If no note applies, leave "answer" and "sources" empty. A partial
@@ -1117,7 +1120,7 @@ def _ask(scope, user, question, reply, choice, mentioned):
             ai.get('action') == 'general'
             and ai.get('topic')
             and not ai.get('lookups')
-            and not (parsed['hits'] and ASSESS.search(text))
+            and not parsed['hits']
         ):
             # Check the user's words even when the planner inferred a different domain.
             query, notes = assistant_plan.facts(text, {}, cat, {}, [], turn.limits['facts'])

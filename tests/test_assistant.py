@@ -284,19 +284,50 @@ def test_text_only_provider_retries_only_explicit_rejection(app):
         assert trace['usage']['missing_usage'] == 1
 
 
-def test_provider_can_retry_planning_without_json_mode(app):
-    class NoJSONMode(Exception):
+def test_openai_retries_request_rejection_without_json_mode(app):
+    class BadRequestError(Exception):
         status_code = 400
+        body = {'error': {'param': 'input', 'type': 'invalid_request_error', 'message': 'provider error body'}}
 
+    trace = {}
     with patch('app.result_chat.build_provider') as build:
         call = build.return_value.client.with_options.return_value.responses.create
-        call.side_effect = [NoJSONMode('Unsupported parameter: text.format'),
-                            response('openai', text='{"action":"search"}')]
-        answer = ask('s', 'tg:1', 'T30 from Shed GB3', mentioned=True)
+        call.side_effect = [
+            BadRequestError('JSON mode unsupported with tools: provider error body'),
+            response('openai', text='{"action":"general"}'),
+            response('openai', text='{"answer":"I don’t have access to your location."}'),
+        ]
+        answer = ask('s', 'tg:1', 'Where am I?', mentioned=True, trace=trace)
 
-    assert '99.1%' in answer.text
-    assert call.call_args_list[0].kwargs['text'] == {'format': {'type': 'json_object'}}
+    first, second, _ = (request.kwargs for request in call.call_args_list)
+    assert first.pop('text') == {'format': {'type': 'json_object'}}
+    assert first == second
+    assert answer.text == 'I don’t have access to your location.'
+    fallback = next(step for step in trace['steps'] if step['step'] == 'Fallback')
+    assert fallback['retry'] == 'without_json_mode'
+    assert fallback['http_status'] == 400 and fallback['provider_param'] == 'input'
+    assert fallback['provider_code'] == 'invalid_request_error'
+    assert 'provider error body' not in str(trace)
+
+
+@pytest.mark.parametrize(('question', 'expected'), [
+    ('Where am I?', 'I couldn’t answer that right now. Please try again.'),
+    ('T30 from Shed GB3', '99.1%'),
+])
+def test_provider_rejection_preserves_only_grounded_local_fallback(app, question, expected):
+    class BadRequestError(Exception):
+        status_code = 400
+
+    trace = {}
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = BadRequestError('provider error body')
+        answer = ask('s', 'tg:1', question, mentioned=True, trace=trace)
+
+    assert expected in answer.text
+    assert call.call_count == 2
     assert 'text' not in call.call_args.kwargs and 'tools' in call.call_args.kwargs
+    assert 'provider error body' not in str(trace)
 
 
 @pytest.mark.parametrize('valid_plan', [True, False])

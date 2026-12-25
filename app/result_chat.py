@@ -155,18 +155,22 @@ def _complete(question, model, prompt, settings, *, planner_json=True):
     try:
         return assistant_tools.complete(client, config, turn, question, prompt, planner_json=planner_json)
     except Exception as exc:
-        # Retry only a capability rejection, never a timeout or rate limit.
         if prompt not in (PROMPT, TEXT_PLAN_PROMPT) or getattr(exc, 'status_code', None) not in (400, 422):
             raise
         error = str(exc).lower()
-        if not re.search(r'not support|unsupported|does not allow', error):
-            raise
-        if config['name'] == 'openai' and planner_json and re.search(r'json|response_format|text\.format', error):
-            _ai_fallback(settings, 'public_result_parser', IntentError('planner_format_unsupported'))
-            return _complete(question, model, prompt, settings, planner_json=False)
-        if prompt == PROMPT and 'tool' in error:
+        if (
+            prompt == PROMPT and 'tool' in error
+            and re.search(r'not support|unsupported|does not allow', error)
+            and not re.search(r'json mode|json_object|text\.format|response_format', error)
+        ):
             _ai_fallback(settings, 'public_result_parser', IntentError('tools_unsupported'))
             return _complete(question, model, TEXT_PLAN_PROMPT, settings, planner_json=planner_json)
+        if (
+            config['name'] == 'openai' and planner_json
+            and turn.stats['calls'] < turn.limits['calls'] and turn.remaining() > 0
+        ):
+            _ai_fallback(settings, 'public_result_parser', exc, retry='without_json_mode')
+            return _complete(question, model, prompt, settings, planner_json=False)
         raise
 
 
@@ -326,7 +330,7 @@ def _compose_fact(question, query, notes, prior, config):
     return '\n\n'.join(filter(None, (answer, background))), list(dict.fromkeys(sources)), source
 
 
-def _ai_fallback(config, operation, exc):
+def _ai_fallback(config, operation, exc, *, retry=None):
     turn = active.get()
     provider = (config.get('result_analysis_provider') or 'openai').strip().lower()
     if provider not in PROVIDERS:
@@ -340,12 +344,29 @@ def _ai_fallback(config, operation, exc):
     )
     if turn:
         turn.stats['fallbacks'] += 1
+        details = dict(exc.details) if isinstance(exc, IntentError) else {}
+        status = getattr(exc, 'status_code', None)
+        if type(status) is int and 100 <= status <= 599:
+            details['http_status'] = status
+        if retry:
+            details['retry'] = retry
+        body = getattr(exc, 'body', None)
+        error = body.get('error', body) if isinstance(body, dict) else {}
+        if isinstance(error, dict):
+            param = error.get('param')
+            if param in ('input', 'text', 'text.format', 'text.format.type', 'response_format',
+                         'tools', 'tool_choice', 'max_output_tokens', 'model'):
+                details['provider_param'] = param
+            code = error.get('code') or error.get('type')
+            if code in ('invalid_request_error', 'invalid_value', 'invalid_type', 'missing_required_parameter',
+                        'unknown_parameter', 'unsupported_parameter', 'unsupported_value', 'model_not_found'):
+                details['provider_code'] = code
         turn.event(
             'Fallback',
             operation=operation,
             reason=str(exc) if isinstance(exc, IntentError) else type(exc).__name__,
             public_reason=reason,
-            **(exc.details if isinstance(exc, IntentError) else {}),
+            **details,
         )
     append_provider_diagnostic(provider, operation, None, reason)
 
@@ -1203,14 +1224,17 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config, *, re
         if recovery_available and not (blocked or parsed['hits'] or BATCH.search(text) or context.get('ids')):
             return _general_answer(question, {}, prior, config)
         return Answer('AI is unavailable. Please give the full product or use /publicresults.')
-    if (
-        recover_plan and not context.get('ids') and _unconfirmed_product_query(query)
+    unconfirmed_conversation = (
+        not ai and not context.get('ids') and _unconfirmed_product_query(query)
         and not (AVAILABLE.search(text) or BROWSE.search(text) or wants_findings(text))
-    ):
+    )
+    if recover_plan and unconfirmed_conversation:
         if recovery_available:
             return _general_answer(question, {}, prior, config)
         return Answer('I couldn’t answer that right now. Please try again.')
     answer = _answer(query, config)
+    if unconfirmed_conversation and answer.status == 'empty':
+        return Answer('I couldn’t answer that right now. Please try again.')
     if answer.reports:
         return _report_answer(question, answer, config, use_model=bool(ai) and not query.get('offline'))
     if (ai or recovery_available) and _unconfirmed_product_miss(answer, [query]):

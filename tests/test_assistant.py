@@ -76,6 +76,7 @@ def test_native_round_trip(app, provider):
         'actually ate any, the vet gets the next word.',
     ),
     ('I swallowed a lab sample and feel dizzy.', 'Seek urgent medical help and tell them what you swallowed.'),
+    ('Did my shadow get called for jury duty?', 'It showed up late and claimed it was following someone.'),
 ])
 def test_conversation_gets_proportionate_tone_and_operator_style(app, question, reply):
     guidance = 'Use dry humor for clear banter and a direct tone for credible harm.'
@@ -95,7 +96,31 @@ def test_conversation_gets_proportionate_tone_and_operator_style(app, question, 
     assert guidance not in planning
     assert guidance in composing and 'carry that voice through the reply' in composing
     assert 'facts themselves' in composing and 'proportionate to the facts given' in composing
+    assert 'let the bit' in composing and 'a playful reply can be the whole answer' in composing
+    assert 'slightly loopy regular' in composing and 'the same voice as the banter' in composing
     assert answer.text == reply
+
+
+@pytest.mark.parametrize('topic', ['', 'possible exposure'])
+def test_general_product_mention_does_not_add_incidental_notes(app, topic):
+    note = 'Shed GB#3 included purity testing for Tirzepatide.'
+    publish(User.query.one(), note)
+    reply = ('The lab sink is fired from the tasting panel. If you actually swallowed any, '
+             'contact Poison Control for advice.')
+    trace = {}
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', text=json.dumps({'action': 'general', 'topic': topic})),
+            response('openai', text=json.dumps({'answer': reply})),
+        ]
+        answer = ask('s', 'tg:1', 'What about my Tirzepatide that the lab sink dared me to taste?',
+                     mentioned=True, trace=trace)
+
+    assert answer.text == reply and answer.context['query']['action'] == 'general'
+    assert call.call_count == 2 and trace['usage']['fallbacks'] == 0
+    assert all(step['step'] != 'Retrieved public notes' for step in trace['steps'])
+    assert note not in str(call.call_args_list)
 
 
 def test_semantic_lookup_and_no_persisted_prompt(app, tmp_path):

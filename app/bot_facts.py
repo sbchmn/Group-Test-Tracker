@@ -303,7 +303,11 @@ def lookup(text, cat, context, ai):
         requested
         and not topics
         and not policy
-        and (action != 'fact' or not re.search(r'\b(?:about|know|who|where|when|why|history|what is)\b', text))
+        and (
+            action != 'fact'
+            or (ai.get('action') == 'general' and not ai.get('continuation'))
+            or not re.search(r'\b(?:about|know|who|where|when|why|history|what is)\b', text)
+        )
     ):
         return None
     previous = set(prior.get('facts', [])) if continuing else set()

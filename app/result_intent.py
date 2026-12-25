@@ -55,6 +55,8 @@ Use tag_pages to browse collections, product or batch searches for findings, and
 for explanations and policies. A request for buy results can mean the collection pages even
 without the word "pages". Choose relevant names and exclusions, preserving group and event
 constraints. Possible tag spellings include GB, Group Buy, Buy, Flash Buy, AirDrop and Air Drop.
+Choose a report lookup only when the user is asking about reports, products or testing records.
+Use a general action for ordinary conversation and banter, even if a word could be a product name.
 "Buy" also matches "Flash Buy", so exclude unwanted types for narrower requests. Never invent
 a numbered event from a product code or date. A follow-up may change scope or topic.
 

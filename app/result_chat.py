@@ -1195,6 +1195,8 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
     answer = _answer(query, config)
     if answer.reports:
         return _report_answer(question, answer, config, use_model=bool(ai) and not query.get('offline'))
+    if ai and _unconfirmed_product_miss(answer, [query]):
+        return _resolve(question, answer, [query], config, active.get())
     return answer
 
 
@@ -1440,6 +1442,19 @@ def _recheck(answer, config):
     return answer
 
 
+def _unconfirmed_product_miss(answer, queries):
+    return (
+        answer.status == 'empty'
+        and not answer.choices
+        and len(queries) == 1
+        and bool(queries[0].get('discovery'))
+        and not any(queries[0].get(key) for key in (
+            'name', 'tags', 'tag_id', 'strength', 'report', 'finding', 'displayed',
+            'selection', 'vendor', 'date', 'lot', 'all',
+        ))
+    )
+
+
 def _resolve(question, answer, queries, config, turn):
     """Give the model an opportunity to recover, clarify, or confirm an empty lookup."""
     if turn.stats['calls'] >= turn.limits['calls'] or turn.remaining() <= 0:
@@ -1451,13 +1466,23 @@ def _resolve(question, answer, queries, config, turn):
             turn.outputs[(source, ident)] = outcome
     turn.event('Lookup refinement', **outcome)
     try:
-        payload = {'question': question, 'outcome': outcome}
+        conversational = _unconfirmed_product_miss(answer, queries)
+        payload = {'question': question, 'outcome': outcome, 'can_answer_generally': conversational}
         raw = _complete(
-            json.dumps(payload, ensure_ascii=False), config.get('qa_model'), assistant_plan.RESOLVE, config
+            json.dumps(payload, ensure_ascii=False), config.get('qa_model'),
+            assistant_plan.RESOLVE + ('\n' + BACKGROUND_GUIDANCE if conversational else ''), config,
         )
         decision = json.loads(raw)
         if isinstance(decision, dict) and decision.get('action') == 'empty' and answer.status == 'empty':
             return _recheck(answer, config)
+        if conversational and isinstance(decision, dict) and decision.get('action') == 'general':
+            text = _validate_background(decision.get('answer'))
+            if not text:
+                raise IntentError('invalid_general_answer')
+            topic = decision.get('topic')
+            topics = [topic.strip()[:120]] if isinstance(topic, str) and topic.strip() else []
+            return Answer(text, context={'query': {'action': 'general', 'topics': topics}},
+                          reply_source='model guidance')
         prompt = assistant_plan.clarification(decision, question, outcome['choices'])
         if not prompt:
             raise IntentError('invalid_clarification')

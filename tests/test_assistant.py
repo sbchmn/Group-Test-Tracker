@@ -181,6 +181,8 @@ def test_invalid_plan_recovers_local_notes_without_sending_style_examples_to_pla
     assert guidance not in first.kwargs['instructions'] and guidance in second.kwargs['instructions']
     assert json.loads(second.kwargs['input'])['notes'] == {'1': [note]}
     assert answer.text == reply and answer.context['query']['cited'] == [1]
+    assert trace['steps'][-1]['step'] == 'Delivery'
+    assert trace['steps'][-1]['reply_source'] == 'model synthesis'
     assert trace['usage']['calls'] == 2 and trace['usage']['tools'] == 0
     fallback = next(step for step in trace['steps'] if step['step'] == 'Fallback')
     completion = next(step for step in trace['steps'] if step['step'] == 'Planner completion')

@@ -92,6 +92,7 @@ def test_conversation_gets_proportionate_tone_and_operator_style(app, question, 
     planning = call.call_args_list[0].kwargs['instructions']
     composing = call.call_args.kwargs['instructions']
     assert 'joke, hypothetical or personal anecdote' in planning
+    assert guidance not in planning
     assert guidance in composing and 'carry that voice through the reply' in composing
     assert 'facts themselves' in composing and 'proportionate to the facts given' in composing
     assert answer.text == reply
@@ -139,11 +140,38 @@ def test_admin_preview(app, tmp_path):
             },
         )
         assert 'no-store' in result.headers['Cache-Control']
-        assert 'Speak plainly.' in call.call_args.kwargs['instructions']
+        assert 'Speak plainly.' not in call.call_args.kwargs['instructions']
         assert 'GTM debug' not in result.text
         assert '99.1%' in result.text and 'Pass' in result.text and 'Fail' in result.text
         assert '$0.00039' in result.text and 'secret' not in result.text
         assert not ResultChatState.query.filter(ResultChatState.key.startswith('reply:')).count()
+
+
+def test_invalid_plan_recovers_local_notes_without_sending_style_examples_to_planner(app):
+    note = 'Pine and Cedar are my coaches, and Ash is my scorekeeper.'
+    publish(User.query.one(), note)
+    guidance = 'Example: Tell the user a joke about Pine and Cedar.'
+    db.session.add(NotificationConfig(key='qa_instructions', value=guidance))
+    db.session.commit()
+    reply = 'Pine and Cedar. Apparently it takes a committee to teach me to stretch.'
+    trace = {}
+
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', text='Pine and Cedar are my coaches.'),
+            response('openai', text=json.dumps({
+                'answer': reply, 'sources': [1], 'support': {'1': [1]}, 'background': '',
+            })),
+        ]
+        answer = ask('s', 'tg:1', "Who's your coach?", mentioned=True, trace=trace)
+
+    first, second = call.call_args_list
+    assert guidance not in first.kwargs['instructions'] and guidance in second.kwargs['instructions']
+    assert json.loads(second.kwargs['input'])['notes'] == {'1': [note]}
+    assert answer.text == reply and answer.context['query']['cited'] == [1]
+    assert trace['usage']['calls'] == 2 and trace['usage']['tools'] == 0
+    assert any(step.get('reason') == 'invalid_json' for step in trace['steps'])
 
 
 @pytest.mark.parametrize('debug', [True, False])

@@ -176,8 +176,8 @@ Discord replies. It shows lookup types, public note IDs, fallback details, and
 whether GTM or the model rendered the reply. The summary has the same audience
 as the reply. The conversation tester still has the more detailed admin trace.
 
-**Style and terminology** sets the voice for model-written replies on both platforms. Keep
-it public and free of secrets. Use the facts editor for knowledge. The planner
+**Style and terminology** sets the voice for model-written replies on both platforms. Reply examples
+are sent to the composer. Keep them public and free of secrets. Use the facts editor for knowledge. The planner
 can suggest related terms for indexed note retrieval. Literal words, topic,
 batch, product, prior context and synonyms contribute to selection. GTM checks
 explicit product and batch filters locally. This deployment does not need an

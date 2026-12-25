@@ -23,6 +23,7 @@ _FALLBACK_REASONS = {
     'invalid_fact_json': 'invalid note response format',
     'invalid_fact_sources': 'note citations failed validation',
     'invalid_general_answer': 'general guidance failed validation',
+    'invalid_json': 'the model returned an invalid plan format',
     'invalid_measurement_reference': 'a report reference failed validation',
     'invalid_note_support': 'note references failed validation',
     'invalid_report_json': 'invalid report response format',

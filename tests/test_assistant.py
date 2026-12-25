@@ -330,6 +330,29 @@ def test_provider_rejection_preserves_only_grounded_local_fallback(app, question
     assert 'provider error body' not in str(trace)
 
 
+def test_openai_json_mode_instruction_is_in_planner_input(app):
+    def complete(**request):
+        if request.get('text') == {'format': {'type': 'json_object'}}:
+            instruction, payload = request['input']
+            assert instruction['role'] == 'developer'
+            assert 'JSON' in instruction['content']
+            assert payload['role'] == 'user'
+            assert json.loads(payload['content'])['question'] == 'Where am I?'
+            assert 'tools' in request
+            return response('openai', text='{"action":"general"}')
+        assert isinstance(request['input'], str) and 'tools' not in request
+        return response('openai', text='{"answer":"I don’t have access to your location."}')
+
+    trace = {}
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = complete
+        answer = ask('s', 'tg:1', 'Where am I?', mentioned=True, trace=trace)
+
+    assert answer.text == 'I don’t have access to your location.'
+    assert call.call_count == 2 and trace['usage']['fallbacks'] == 0
+
+
 @pytest.mark.parametrize('valid_plan', [True, False])
 def test_general_knowledge_reaches_composer_without_local_evidence(app, valid_plan):
     style = 'Keep it friendly and concise.'

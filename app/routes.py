@@ -156,7 +156,7 @@ from .version import (
 )
 from .result_analysis.providers import build_provider
 from .result_analysis.providers.base import ProviderError
-from .result_analysis.diagnostics import append_provider_diagnostic, read_provider_diagnostics
+from .result_analysis.diagnostics import append_provider_diagnostic, log_ai_failure, read_provider_diagnostics
 from .result_analysis.service import AnalysisConflict, apply_analysis_run, enqueue_analysis, latest_run_for_target
 from .result_attachments import (
     MAX_ATTACHMENTS, active_attachments, add_attachment, add_attachment_batch, certificate_report_context,
@@ -545,6 +545,18 @@ class TelegramCommandTemplateForm(FlaskForm):
 
 
 class BuiltinCommandConfigForm(FlaskForm):
+    qa_enabled = BooleanField('Enable public result conversations')
+    qa_private = BooleanField('Send replies privately')
+    qa_model = StringField('Conversation model (blank uses active analysis model)', validators=[Length(max=120)])
+    qa_aliases = TextAreaField('Additional aliases (one abbreviation = full name per line)', validators=[Length(max=4000)])
+    qa_minute = IntegerField('Questions per user per minute', default=5, validators=[NumberRange(1, 1000)])
+    qa_daily = IntegerField('Total questions per UTC day', default=500, validators=[NumberRange(1, 1000000)])
+
+    def validate_qa_aliases(self, field):
+        for line in (field.data or '').splitlines():
+            if line.strip() and (line.count('=') != 1 or not all(part.strip() for part in line.split('='))):
+                raise ValidationError('Enter one pair per line, e.g. tirz = tirzepatide.')
+
     tests_enabled = BooleanField('Enable /tests', default=True)
     mytests_enabled = BooleanField('Enable /mytests', default=True)
     status_enabled = BooleanField('Enable /status', default=True)
@@ -1484,9 +1496,9 @@ def _queue_uploaded_result_analysis(target, requested_by_id, attachment=None):
         if attachment is None:
             return enqueue_analysis(target, 'upload', requested_by_id=requested_by_id, automatic=True)
         return enqueue_analysis(target, 'upload', requested_by_id=requested_by_id, automatic=True, attachment=attachment)
-    except (ValueError, RuntimeError, PermissionError, SQLAlchemyError):
+    except (ValueError, RuntimeError, PermissionError, SQLAlchemyError) as exc:
         db.session.rollback()
-        current_app.logger.exception('Unable to queue result analysis for %s %s', type(target).__name__, target.id)
+        log_ai_failure('automatic_queue', None, exc, reason='queue_error')
         return None
 
 
@@ -2179,6 +2191,7 @@ def _can_user_view_group_test_results(test, user):
 
 
 TELEGRAM_RESERVED_COMMANDS = {
+    '/learn',
     '/start',
     '/help',
     '/tests',
@@ -2999,7 +3012,12 @@ def _handle_telegram_update(dispatched, config_map):
         handled = False
         callback_notice = None
         try:
-            if callback_data.startswith('bs:'):
+            if callback_data.startswith('qa:'):
+                from .telegram_result_chat import handle
+                handled = handle(callback_message, callback_from, config_map, callback_user, callback_data[3:])
+                if not handled:
+                    callback_notice = 'This selection is unavailable. Please ask again.'
+            elif callback_data.startswith('bs:'):
                 from .bst_bot import handle_callback
                 callback_notice = handle_callback(callback_query)
                 handled = True
@@ -3115,6 +3133,22 @@ def _handle_telegram_update(dispatched, config_map):
         db.session.commit()
         return jsonify({'ok': True})
     normalized_command_text = f'{command} {command_args}'.strip() if command else text
+    if command == '/learn':
+        from .bot_facts import manage
+        from .telegram_learn import group_learn, learn_input
+
+        if (not telegram_user_id or message.get('sender_chat') or message.get('via_bot')
+                or message.get('forward_origin') or message.get('forward_date')
+                or message.get('is_automatic_forward') or not entitlement_enabled('result_analysis')):
+            return jsonify({'ok': True})
+        instruction, source = learn_input(message, command_args)
+        if chat_type == 'private' and chat_id == telegram_user_id:
+            response = manage('tg', telegram_user_id, instruction, source=source)
+            send_telegram_chat_message(chat_id, response, message_thread_id=message_thread_id)
+        elif (chat_type in {'group', 'supergroup'} and _builtin_publicresults_enabled()
+              and _builtin_publicresults_scope_allowed(chat_id, chat_type, message_thread_id)):
+            group_learn(chat_id, message_thread_id, telegram_user_id, message['message_id'], instruction, source)
+        return jsonify({'ok': True})
     if command == '/submitcoa' and _builtin_submitcoa_scope_allowed(chat_id, chat_type, message_thread_id):
         if potential_user is None:
             send_telegram_chat_message(chat_id, 'Your Telegram account must be linked before submitting a COA.', message_thread_id=message_thread_id)
@@ -3157,6 +3191,11 @@ def _handle_telegram_update(dispatched, config_map):
                 prompt.next_attempt_at = None
         db.session.commit()
         return jsonify({'ok': True})
+    if text and not command and config_map.get('qa_enabled') == 'true':
+        from .telegram_result_chat import handle
+        if handle(message, from_user, config_map, potential_user):
+            db.session.commit()
+            return jsonify({'ok': True})
     if not command and not message.get('ephemeral_message_id') and _telegram_coa_watch_allowed(chat_id, chat_type, message_thread_id):
         document, attachment, link = _telegram_coa_source(message)
         supported_document = (not document or str(document.get('mime_type') or '').startswith('image/')
@@ -3557,14 +3596,40 @@ def public_result_detail(result_id):
         return login_redirect
     result = PublicResult.query.get_or_404(result_id)
     _check_public_result_publication(result)
-    return private_response(render_template(
-        'result_detail.html',
+    return private_response(render_template('result_detail.html', **_public_result_context(result)))
+
+
+def _public_result_context(result, certificates=None):
+    return dict(
         result=result,
         public_certificate=True,
-        **certificate_report_context(result),
+        **(certificates or certificate_report_context(result)),
         result_file_kind=_result_file_kind(result.results_image_key),
         result_file_url=url_for('main.serve_public_result_image', result_id=result.id) if result.results_image_key else None,
-    ))
+    )
+
+
+@main_bp.route('/public-results/tag/<int:tag_id>')
+@public_results_limit
+def tag_results(tag_id):
+    login_redirect = _public_result_login_redirect()
+    if login_redirect is not None:
+        return login_redirect
+    tag = _resolve_tag(Tag.query.get_or_404(tag_id))
+    if tag.merged_into_id:
+        abort(404)
+    results = (PublicResult.query.options(selectinload(PublicResult.tags))
+               .filter_by(publication_status='published')
+               .filter(PublicResult.tags.any(Tag.id == tag.id))
+               .order_by(PublicResult.posted_at.desc(), PublicResult.id.desc()).all())
+    if not results:
+        abort(404)
+    if tag.id != tag_id:
+        return redirect(url_for('main.tag_results', tag_id=tag.id))
+    from .result_attachments import public_certificate_contexts
+    certificates = public_certificate_contexts(results)
+    cards = [_public_result_context(row, certificates[row.id]) for row in results]
+    return private_response(render_template('tag_results.html', tag=tag, cards=cards, public_certificate=True))
 
 
 @main_bp.route('/test/<int:test_id>/results')
@@ -3758,7 +3823,7 @@ def my_results():
             ]),
         })
 
-    public_results = (PublicResult.query.options(selectinload(PublicResult.result_attachments))
+    public_results = (PublicResult.query.options(selectinload(PublicResult.result_attachments), selectinload(PublicResult.tags))
                       .filter_by(publication_status='published').order_by(PublicResult.posted_at.desc()).all())
     for result in public_results:
         group_results.append({
@@ -3781,6 +3846,7 @@ def my_results():
                 if item.get('name')
             ],
             'tags': [tag.name for tag in result.tags],
+            'tag_ids': {tag.name: tag.id for tag in result.tags},
             'tag_text': result.tag_names(),
             'search_text': ' '.join([
                 result.title or '',
@@ -4308,6 +4374,7 @@ def queue_result_analysis(target_type, target_id, source_kind):
         )
         flash(f'Result analysis run {run.id} queued with {provider}.', 'success')
     except (ValueError, RuntimeError, PermissionError) as exc:
+        log_ai_failure('manual_queue', provider, exc, reason='queue_error')
         flash(str(exc), 'danger')
     if isinstance(target, GroupTest):
         return redirect(url_for('main.edit_test', test_id=target.id))
@@ -5033,6 +5100,8 @@ _ANALYSIS_SECRET_PLACEHOLDER = '••••••••••••'
 def result_analysis_config():
     if not entitlement_enabled('result_analysis'):
         abort(404)
+    from .models import PublicBotFact
+    facts = PublicBotFact.query.order_by(PublicBotFact.updated_at.desc(), PublicBotFact.id.desc()).all()
     form = ResultAnalysisSettingsForm()
     configs = {config.key: config.value for config in NotificationConfig.query.all()}
     effective = get_analysis_settings()
@@ -5052,7 +5121,7 @@ def result_analysis_config():
                 value = 0
             if not minimum <= value <= maximum:
                 flash(f'{getattr(form, name).label.text} must be between {minimum} and {maximum}.', 'danger')
-                return render_template('admin/result_analysis_config.html', form=form, environment_keys=ENV_KEYS)
+                return render_template('admin/result_analysis_config.html', form=form, facts=facts, environment_keys=ENV_KEYS)
             parsed[name] = value
 
         values = {
@@ -5075,10 +5144,10 @@ def result_analysis_config():
         active_key = os.environ.get(ENV_KEYS[active]) or values.get(f'result_analysis_{active}_api_key')
         if form.enabled.data and values.get(f'result_analysis_{active}_enabled') != 'true':
             flash('The active provider must be enabled before automatic analysis can be enabled.', 'danger')
-            return render_template('admin/result_analysis_config.html', form=form, environment_keys=ENV_KEYS)
+            return render_template('admin/result_analysis_config.html', form=form, facts=facts, environment_keys=ENV_KEYS)
         if form.enabled.data and not active_key:
             flash('The active provider needs an API key before automatic analysis can be enabled.', 'danger')
-            return render_template('admin/result_analysis_config.html', form=form, environment_keys=ENV_KEYS)
+            return render_template('admin/result_analysis_config.html', form=form, facts=facts, environment_keys=ENV_KEYS)
         _save_notification_config_values(values)
         db.session.commit()
         flash('Result Analysis settings saved.', 'success')
@@ -5102,7 +5171,161 @@ def result_analysis_config():
         environment_keys=ENV_KEYS,
         configured={provider: bool(effective['providers'][provider]['api_key']) for provider in PROVIDERS},
         diagnostic_log=read_provider_diagnostics(),
+        facts=facts,
     )
+
+
+@main_bp.route('/admin/settings/result-analysis/assistant', methods=['GET', 'POST'])
+@login_required
+@admin_required
+def assistant_console():
+    import json
+
+    from . import assistant_metrics, assistant_prompts
+    from .assistant_runtime import LIMITS, REPLY_DEBUG_SETTING, limits, usage_summary
+    from .result_chat import ask
+    from itsdangerous import URLSafeTimedSerializer, BadSignature
+    from types import SimpleNamespace
+    from time import time
+
+    if not current_user.is_active or not entitlement_enabled('result_analysis'):
+        abort(404)
+    rows = db.session.query(NotificationConfig.key, NotificationConfig.value).filter(
+        NotificationConfig.key.startswith('qa_', autoescape=True))
+    if request.method == 'POST' and request.form.get('action') == 'save_prompts':
+        rows = rows.with_for_update()
+    settings = dict(rows.all())
+    draft = {}
+    trace = {}
+    answer = None
+    checks = []
+    conversation = ''
+    exchanges = []
+    signer = URLSafeTimedSerializer(current_app.secret_key, salt=f'assistant-preview-{current_user.id}')
+    if request.method == 'POST':
+        action = request.form.get('action')
+        try:
+            draft = assistant_prompts.edits(request.form)
+        except ValueError:
+            abort(400)
+        if action == 'save_prompts':
+            before = assistant_prompts.snapshot(settings)
+            if draft.keys() != before.keys():
+                abort(400)
+            if request.form.get('revision') != (settings.get('qa_compose_revision') or ''):
+                abort(409, 'Another admin changed the prompts. Copy your edits and reload before saving.')
+            if draft != before:
+                _save_notification_config_values({
+                    **draft,
+                    'qa_compose_revision': secrets.token_hex(16),
+                    'assistant_previous_prompts': json.dumps(before, ensure_ascii=False),
+                })
+                db.session.commit()
+            flash('Compose prompts saved.', 'success')
+            return redirect(url_for('main.assistant_console'))
+        if action == 'save':
+            values = {
+                REPLY_DEBUG_SETTING: 'true' if request.form.get('debug_replies') == 'true' else 'false',
+            }
+            # Older clients submitted style guidance with the budget settings.
+            if 'qa_instructions' in draft:
+                values['qa_instructions'] = draft['qa_instructions']
+            for side in ('input', 'output'):
+                price = request.form.get('price_' + side, '').strip()
+                if price and not re.fullmatch(r'[0-9]{1,5}(?:[.][0-9]{1,6})?', price):
+                    abort(400)
+                values['qa_price_' + side] = price
+            try:
+                values.update({'qa_limit_' + k: str(int(request.form[k])) for k in LIMITS})
+                limits(values)
+            except ValueError:
+                abort(400)
+            _save_notification_config_values(values)
+            db.session.commit()
+            flash('Assistant settings saved.', 'success')
+            return redirect(url_for('main.assistant_console'))
+        question = request.form.get('question', '').strip()
+        choice = request.form.get('choice')
+        if action != 'test' or len(question) > 1200 or not (question or choice):
+            abort(400)
+        user = f'preview:{current_user.id}'
+        token = request.form.get('conversation')
+        now = time()
+        options = limits(settings)
+        if token:
+            if len(token) > 32000:
+                abort(400)
+            try:
+                exchanges = signer.loads(token, max_age=options['minutes'] * 60)
+            except BadSignature:
+                flash('Preview expired. Start a new conversation.', 'warning')
+                return redirect(url_for('main.assistant_console'))
+        exchanges = [e for e in exchanges if now - e['at'] < options['minutes'] * 60][:options['messages']//2]
+        preview = [SimpleNamespace(context=e['context'], created_at=datetime.utcfromtimestamp(e['at']),
+                                   expires_at=datetime.utcfromtimestamp(e['at']) + timedelta(minutes=options['minutes']))
+                   for e in exchanges]
+        if choice and (not preview or choice not in preview[0].context.get('allowed', {})):
+            abort(400)
+        answer = ask(user, user, question if not choice else '', choice=choice, mentioned=True,
+                     trace=trace, preview=preview, preview_settings=draft)
+        if answer:
+            if options['messages'] and answer.context:
+                exchanges.insert(0, {'at': now, 'context': {**answer.context, 'private':answer.private}})
+                exchanges = exchanges[:options['messages']//2]
+            # A temporary failure should not erase the preceding conversation.
+            if exchanges:
+                conversation = signer.dumps(exchanges)
+            for field, expected in [('include', True), ('exclude', False)]:
+                for phrase in request.form.get(field, '')[:500].splitlines():
+                    phrase = phrase.strip()
+                    if phrase:
+                        checks.append((field, phrase, (phrase.casefold() in answer.text.casefold()) == expected))
+        else:
+            flash('Enable public result conversations to test the assistant.', 'warning')
+    previous = _builtin_config_value('assistant_previous_prompts')
+    return private_response(render_template(
+        'admin/assistant_console.html', settings=settings, fields=LIMITS, values=limits(settings),
+        usage=usage_summary(), daily=assistant_metrics.daily(), cost_scale=assistant_metrics.COST_SCALE,
+        trace=trace, answer=answer, checks=checks,
+        conversation=conversation, exchanges=exchanges,
+        sections=assistant_prompts.SECTIONS, prompt_limit=assistant_prompts.MAX_LENGTH,
+        previous=json.loads(previous) if previous else None,
+        using_draft=bool(answer and any(settings.get(k) != v for k, v in draft.items())),
+    ))
+
+
+@main_bp.route('/admin/settings/result-analysis/facts', methods=['POST'])
+@login_required
+@admin_required
+def manage_bot_facts():
+    from .bot_facts import publish, remove
+    from .models import PublicBotFact
+
+    if not current_user.is_active or not entitlement_enabled('result_analysis'):
+        abort(404)
+    action = request.form.get('action')
+    if action not in ('add', 'edit', 'delete'):
+        abort(400)
+    fact = None
+    if action != 'add':
+        fact_id = request.form.get('id', type=int)
+        if not fact_id:
+            abort(400)
+        fact = PublicBotFact.query.filter_by(id=fact_id).with_for_update().first_or_404()
+        if request.form.get('version') != fact.fingerprint:
+            flash('This fact changed. Review the current text and try again.', 'warning')
+            return redirect(url_for('main.result_analysis_config', _anchor='bot-facts'))
+    if action == 'delete':
+        remove(fact)
+        db.session.commit()
+        flash('Deleted the fact from both bots.', 'success')
+    else:
+        message = publish(current_user, request.form.get('body', ''), fact)
+        if message.startswith('Published'):
+            flash('Saved the public fact for both bots.', 'success')
+        else:
+            flash(message, 'warning')
+    return redirect(url_for('main.result_analysis_config', _anchor='bot-facts'))
 
 
 @main_bp.route('/admin/settings/result-analysis/test/<provider>', methods=['POST'])
@@ -5121,6 +5344,7 @@ def test_result_analysis_provider(provider):
         flash(f'{provider.title()}: {health.message}', 'success')
     except (ValueError, RuntimeError, ProviderError) as exc:
         model = config['model'] if config else get_analysis_settings()['providers'][provider]['model']
+        log_ai_failure('connection_test', provider, exc)
         append_provider_diagnostic(provider, 'connection_test', model, 'failed', exception=exc)
         safe_message = getattr(exc, 'safe_message', str(exc))
         flash(f'{provider.title()} connection test failed: {safe_message}', 'danger')
@@ -5438,6 +5662,17 @@ def bot_commands():
 @admin_required
 def builtin_command_settings():
     form = BuiltinCommandConfigForm()
+    settings = get_analysis_settings()
+    provider = settings['provider']
+    active = settings['providers'][provider]
+    form.provider_label = f"{provider} · {active['model']}"
+    form.setup_warnings = []
+    if not entitlement_enabled('result_analysis'):
+        form.setup_warnings.append('Result Analysis is unavailable on this plan.')
+    elif not active['enabled'] or not active['api_key']:
+        form.setup_warnings.append('Enable the active provider and configure its key in Result Analysis.')
+    if not public_base_url(fallback=False):
+        form.setup_warnings.append('Configure the public service URL to include result links.')
     if form.validate_on_submit():
         testing_threads = _normalize_allowed_thread_ids(form.testing_allowed_thread_ids.data)
         allowed_threads = _normalize_allowed_thread_ids(form.publicresults_allowed_thread_ids.data)
@@ -5452,6 +5687,12 @@ def builtin_command_settings():
             flash('Allowed thread IDs must be integers separated by commas.', 'danger')
             return render_template('admin/builtin_command_settings.html', form=form)
         _save_notification_config_values({
+            'qa_enabled': 'true' if form.qa_enabled.data else 'false',
+            'qa_private': 'true' if form.qa_private.data else 'false',
+            'qa_model': (form.qa_model.data or '').strip(),
+            'qa_aliases': form.qa_aliases.data,
+            'qa_minute': str(form.qa_minute.data),
+            'qa_daily': str(form.qa_daily.data),
             'builtin_tests_enabled': 'true' if form.tests_enabled.data else 'false',
             'builtin_mytests_enabled': 'true' if form.mytests_enabled.data else 'false',
             'builtin_status_enabled': 'true' if form.status_enabled.data else 'false',
@@ -5482,6 +5723,12 @@ def builtin_command_settings():
         return redirect(url_for('main.builtin_command_settings'))
 
     if not form.is_submitted():
+        form.qa_enabled.data = _builtin_config_value('qa_enabled') == 'true'
+        form.qa_private.data = _builtin_config_value('qa_private') == 'true'
+        form.qa_model.data = _builtin_config_value('qa_model')
+        form.qa_aliases.data = _builtin_config_value('qa_aliases')
+        form.qa_minute.data = _clamp_int(_builtin_config_value('qa_minute'), 5, 1, 1000)
+        form.qa_daily.data = _clamp_int(_builtin_config_value('qa_daily'), 500, 1, 1000000)
         form.tests_enabled.data = _builtin_enabled('tests')
         form.mytests_enabled.data = _builtin_enabled('mytests')
         form.status_enabled.data = _builtin_enabled('status')
@@ -6149,11 +6396,18 @@ def tags():
     all_tags = Tag.query.order_by(Tag.name.asc()).all()
     usage = _tag_usage([tag.id for tag in all_tags])
 
+    published_ids = set(db.session.scalars(
+        db.select(public_result_tags.c.tag_id).join(PublicResult).filter_by(publication_status='published').distinct()
+    ))
+    link_config = _config_values_map()
+
     def as_row(tag):
         return {
             'tag': tag,
             'tests': usage[tag.id]['tests'],
             'results': usage[tag.id]['results'],
+            'results_url': public_url('main.tag_results', config=link_config, tag_id=tag.id)
+                           if tag.id in published_ids else None,
             'total': usage[tag.id]['tests'] + usage[tag.id]['results'],
             'merged_into': _resolve_tag(tag) if tag.merged_into_id else None,
         }

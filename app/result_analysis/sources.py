@@ -725,7 +725,7 @@ def acquire_run_source(run, provider_capabilities, analysis_settings):
                     except SourceError as exc:
                         last_error = exc
                     if last_error:
-                        logger.warning('Unable to use a linked report file: %s', last_error.safe_message)
+                        logger.warning('AI operation=linked_report_fetch reason=%s type=%s', last_error.code, type(last_error).__name__)
                 if not selected and not has_report_text:
                     if last_error is not None:
                         raise last_error

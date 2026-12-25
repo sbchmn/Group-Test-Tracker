@@ -43,6 +43,7 @@
 </form>
 
 <div class="page-actions mt-3">
+    <a class="btn btn-outline-primary btn-sm" href="{{ url_for('main.assistant_console') }}">Assistant settings, usage and testing</a>
     {% for key, title in [('openai', 'OpenAI'), ('xai', 'xAI Grok'), ('anthropic', 'Anthropic Claude')] %}
         <form method="POST" action="{{ url_for('main.test_result_analysis_provider', provider=key) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -50,6 +51,8 @@
         </form>
     {% endfor %}
 </div>
+
+{% include "admin/_bot_facts.html" %}
 
 <div class="card mt-4">
     <div class="card-header">Recent Provider Diagnostics</div>

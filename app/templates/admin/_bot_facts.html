@@ -1,0 +1,44 @@
+<section class="card mt-4" id="bot-facts" aria-labelledby="facts-heading">
+    <div class="card-body">
+        <div class="d-flex align-items-center flex-wrap gap-2 mb-2">
+            <h5 class="mb-0" id="facts-heading">Public bot facts</h5>
+            <span class="badge text-bg-secondary">{{ facts|length }} published</span>
+        </div>
+        <p class="text-muted small">Telegram and Discord can quote these facts in any enabled chat. Include the group or batch name and leave out private test information. In groups enabled for public results, either a group admin or a linked GTM admin can publish facts with /learn. Limit group access to trusted chats.</p>
+        <form method="post" action="{{ url_for('main.manage_bot_facts') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="action" value="add">
+            <label class="form-label fw-semibold" for="new-fact">New fact</label>
+            <textarea required class="form-control" name="body" id="new-fact" maxlength="600" rows="3" placeholder="Shed GB#3 included mass, purity and endotoxin testing for items that reached MOQ."></textarea>
+            <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mt-2">
+                <small class="text-muted">Up to 600 characters. Changes go live immediately.</small>
+                <button type="submit" class="btn btn-primary btn-sm">Publish fact</button>
+            </div>
+        </form>
+    </div>
+    {% if facts %}
+    <ul class="list-group list-group-flush">
+        {% for fact in facts %}
+        <li class="list-group-item py-3">
+            <div class="small text-muted mb-1">Fact #{{ fact.id }} · Updated {{ fact.updated_at.strftime('%b %d, %Y at %H:%M') }} UTC</div>
+            <p class="text-break mb-2">{{ fact.body }}</p>
+            <details>
+                <summary class="small fw-semibold">Edit or delete</summary>
+                <form method="post" action="{{ url_for('main.manage_bot_facts') }}" class="mt-2">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <input type="hidden" name="id" value="{{ fact.id }}">
+                    <input type="hidden" name="version" value="{{ fact.fingerprint }}">
+                    <textarea required class="form-control mb-2" name="body" aria-label="Edit fact {{ fact.id }}" maxlength="600" rows="3">{{ fact.body }}</textarea>
+                    <button type="submit" name="action" value="edit" class="btn btn-primary btn-sm">Save changes</button>
+                    <details class="mt-3">
+                        <summary class="small text-danger">Delete fact</summary>
+                        <p class="small mt-2 mb-2">Both bots will stop using this fact. Messages already sent will remain visible.</p>
+                        <button type="submit" name="action" value="delete" formnovalidate class="btn btn-danger btn-sm">Confirm deletion</button>
+                    </details>
+                </form>
+            </details>
+        </li>
+        {% endfor %}
+    </ul>
+    {% endif %}
+</section>

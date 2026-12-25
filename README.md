@@ -555,6 +555,42 @@ existing covers as certificates without copying stored files. Back up the
 database and report objects before a downgrade: older versions can read only
 the cover and do not retain the additional certificate records.
 
+### Tag pages and public result conversations
+
+Open a public result's tag in My Results or on its detail page to see every published
+result and its certificates, newest first. Admin → Tags → Copy results link copies
+the same page URL. These links use the existing Public Results access setting.
+
+Run `flask --app app db upgrade` and restart the app, worker and Discord bot.
+In Admin → Settings → Built-in Bot Commands, enable public result conversations
+and configure the public results chat and topic restrictions. Conversations start
+disabled. Configure the public service URL and the active Result Analysis provider
+and key. A blank conversation model uses that provider's configured model. The
+provider can request public results, certificate availability and admin notes through
+read-only tools. GTM can supply additional evidence before the final answer. Open
+**Result Analysis → Assistant settings, usage and testing** to preview answers,
+inspect public evidence, set usage limits and enter model rates for cost estimates.
+The app keeps certificate files and private test records out of the prompt and builds links locally.
+Public replies can include findings even when opening a page requires login.
+Private mode uses Telegram ephemeral group responses and Discord direct messages.
+
+- Telegram needs the configured bot username and delivery of group messages. Grant
+  admin access or disable group privacy in BotFather and re-add the bot if needed.
+- Discord needs View Channel and Send Messages, plus Send Messages in Threads where
+  applicable. Direct mentions work with the message events enabled by the bot.
+  To receive follow-ups with the reply ping turned off, enable Message Content Intent
+  in the Discord developer portal and set `DISCORD_MESSAGE_CONTENT=true` before restarting.
+- Ask `@BotName what were the results for Shed GB#3 Tirz 30?` or compare batches.
+  Select a suggested batch when prompted. Reply or mention the bot again within the configured memory window (30 minutes by default) to
+  continue. Separate M/P and Endo records for the same item appear together.
+  Configure additional aliases one per line, e.g. `tz = tirzepatide`. Defaults allow
+  five questions per user per minute and 500 total per UTC day.
+
+Use **Result Analysis Settings → Public bot facts** to publish, edit or delete shared
+notes. Group admins and linked GTM admins can each use `/learn` in groups enabled for public results. Restrict the public results allowlist to trusted groups. After upgrading, run
+`flask --app app peptide-catalog --backfill`. See the [assistant operator guide](docs/peptide-assistant.md)
+for catalog updates, testing, fact visibility and rollback.
+
 ### Configure and Review Automated Result Analysis
 
 Result analysis extracts what a laboratory report states; it does not make medical or safety judgments. Nothing is written into published result fields until an administrator reviews and applies it.
@@ -880,6 +916,16 @@ Check Admin -> Storage Config:
    `python -m flask --app app:create_app run-worker --once`. Inspect the safe
    run status shown on the edit page.
 4. Confirm object storage credentials can read uploaded reports; the web preview alone does not prove worker read access.
+
+### Find AI errors in runtime logs
+
+Search for `AI operation=` in the runtime logs of the component that handled the request. Provider tests usually run on the web service. Telegram, Discord and report analysis normally run on the worker. No debug flag is required.
+
+- A warning with `operation=public_result_parser outcome=local_fallback` indicates the assistant switched to local matching. Check `reason` for a response field, timeout or configuration error.
+- A warning with `outcome=retry_scheduled` indicates the worker will try again. Follow the same `run_id` across attempts.
+- An error with `outcome=failed` identifies a failed operation. Check `provider`, `reason`, exception type and any HTTP status. A delivery error concerns the notification and does not imply the analysis failed.
+
+These runtime entries omit message text, certificate contents, secrets and raw exception messages. The existing Recent Provider Diagnostics panel remains available.
 
 ### Result Analysis Provider Test Fails
 

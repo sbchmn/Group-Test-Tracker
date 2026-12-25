@@ -502,6 +502,31 @@ class NotificationConfig(db.Model):
     value = db.Column(db.Text, nullable=True)
 
 
+class AssistantDailyUsage(db.Model):
+    __tablename__ = 'assistant_daily_usage'
+
+    day = db.Column(db.Date, primary_key=True)
+    channel = db.Column(db.String(12), primary_key=True)
+    turns = db.Column(db.BigInteger, nullable=False)
+    lookups = db.Column(db.BigInteger, nullable=False)
+    misses = db.Column(db.BigInteger, nullable=False)
+    clarifications = db.Column(db.BigInteger, nullable=False)
+    fallbacks = db.Column(db.BigInteger, nullable=False)
+    ms = db.Column(db.BigInteger, nullable=False)
+    priced = db.Column(db.BigInteger, nullable=False)
+    cost_units = db.Column(db.BigInteger, nullable=False)
+
+
+class ResultChatState(db.Model):
+    created_at = db.Column(db.DateTime, nullable=True)
+    __tablename__ = 'result_chat_state'
+
+    key = db.Column(db.String(250), primary_key=True)
+    expires_at = db.Column(db.DateTime, nullable=False, index=True)
+    requests = db.Column(db.Integer, nullable=False, default=0)
+    context = db.Column(db.JSON)
+
+
 class BotLinkToken(db.Model):
     """Single-use token that links a chat-platform account to a User.
 
@@ -1553,3 +1578,33 @@ class AccountMergeAudit(db.Model):
 
 from .usernames import install_username_policy
 install_username_policy(User)
+
+
+class ProductIndex(db.Model):
+    """Candidate accelerator only. Access and full matching always use live records."""
+    __tablename__ = 'public_product_index'
+    result_id = db.Column(db.Integer, db.ForeignKey('public_results.id', ondelete='CASCADE'), primary_key=True)
+    version = db.Column(db.String(64), nullable=False)
+    title = db.Column(db.String(200), nullable=False)
+    name = db.Column(db.String(150), nullable=False, index=True)
+
+
+class PublicBotFact(db.Model):
+    """Explicitly published, administrator-authored notes shared by both bots."""
+    __tablename__ = 'public_bot_facts'
+    __table_args__ = {'sqlite_autoincrement': True}
+    id = db.Column(db.Integer, primary_key=True)
+    body = db.Column(db.String(600), nullable=False)
+    fingerprint = db.Column(db.String(64), nullable=False, unique=True)
+    created_by = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'))
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_by = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'))
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class BotFactTerm(db.Model):
+    """Search keys maintained transactionally with each public note."""
+    __tablename__ = 'bot_fact_terms'
+    term = db.Column(db.String(80), primary_key=True)
+    fact_id = db.Column(db.Integer, db.ForeignKey('public_bot_facts.id', ondelete='CASCADE'),
+                        primary_key=True, index=True)

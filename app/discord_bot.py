@@ -93,8 +93,10 @@ def _command_sync_inputs():
 
 def _command_scope_owned(commands_found, current_names, owned_ids):
     return all(
-        command.type == discord.AppCommandType.chat_input
-        and (command.name in current_names or str(command.id) in owned_ids)
+        (command.type == discord.AppCommandType.chat_input
+         and (command.name in current_names or str(command.id) in owned_ids))
+        or (command.type == discord.AppCommandType.message and command.name == 'Learn fact'
+            and (command.name in current_names or str(command.id) in owned_ids))
         for command in commands_found
     )
 
@@ -154,7 +156,7 @@ def _build_help_text():
         "/join <test id> - request to join a recruiting test",
     ]
     with _owning_app().app_context():
-        custom_commands = TelegramCommandTemplate.query.filter_by(is_active=True).filter(TelegramCommandTemplate.command != '/publicresults').order_by(TelegramCommandTemplate.command.asc()).all()
+        custom_commands = TelegramCommandTemplate.query.filter_by(is_active=True).filter(~TelegramCommandTemplate.command.in_(['/publicresults', '/learn'])).order_by(TelegramCommandTemplate.command.asc()).all()
         if custom_commands:
             base_lines.append("")
             base_lines.append("Custom commands:")
@@ -762,7 +764,85 @@ async def _interaction_error_response(interaction, error, message, **kwargs):
         _append_bot_log(f'discord: interaction error response failed: {type(exc).__name__}')
 
 
+def _discord_question(user, channel, guild, question, reply_id, choice, mentioned):
+    from .result_chat import ask
+
+    linked = _get_user_by_discord_id(user)
+    if linked and not linked.is_active:
+        return None
+    if not _discord_public_results_access(user, channel, guild)[0]:
+        return None
+    return ask(f'dc:{user}:{channel}', f'dc:{user}', question, reply_id, choice, mentioned)
+
+
+async def _send_result_answer(author, channel, guild_id, answer):
+    from .result_chat import remember
+
+    view = discord.ui.View(timeout=900)
+    for label, url in answer.links:
+        view.add_item(discord.ui.Button(label=label[:80], url=url))
+    for label, value in answer.choices:
+        button = discord.ui.Button(label=label[:80], style=discord.ButtonStyle.secondary)
+
+        async def select_result(interaction, selection=value):
+            if interaction.user.id != author.id:
+                await interaction.response.send_message('Please ask your own question.', ephemeral=True)
+                return
+            if not await _defer(interaction, thinking=True, ephemeral=True):
+                return
+            result = await _run_db(_discord_question, author.id, channel.id, guild_id,
+                                   '', interaction.message.id, selection, False)
+            if result:
+                await _send_result_answer(author, channel, guild_id, result)
+                await interaction.delete_original_response()
+            else:
+                await _edit_response(interaction, content='This selection is unavailable. Please ask again.')
+
+        button.callback = select_result
+        view.add_item(button)
+    target = author if answer.private else channel
+    text = discord.utils.escape_markdown(answer.text)[:2000]
+    footer = discord.utils.escape_markdown(answer.debug)
+    if footer and len(text) + len(footer) + 2 <= 2000:
+        text += '\n\n' + footer
+        footer = ''
+    try:
+        sent = await target.send(text,
+                                 view=view if view.children else None,
+                                 allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
+    except discord.Forbidden:
+        if answer.private and guild_id is not None:
+            await channel.send('I could not deliver the private reply. Check your direct message settings.')
+            return
+        raise
+    scope = f'dc:{author.id}:{channel.id}'
+    await _run_db(remember, scope, sent.id, answer)
+    if answer.private and guild_id is not None:
+        await _run_db(remember, f'dc:{author.id}:{sent.channel.id}', sent.id, answer)
+    if footer:
+        try:
+            await target.send(footer, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
+        except discord.HTTPException:
+            _append_bot_log('discord: assistant debug footer could not be delivered', debug=True)
+
+
 class DiscordBot(commands.Bot):
+    async def on_message(self, message):
+        if (message.author.bot or not self.has_gateway_lease() or not subscription_access_allowed('discord_bot')
+                or not message.content):
+            return
+        mention = re.compile(rf'<@!?{self.user.id}>')
+        mentioned = bool(mention.search(message.content))
+        reply_id = message.reference.message_id if message.reference else None
+        if not mentioned and not reply_id:
+            return
+        guild_id = message.guild.id if message.guild else None
+        question = mention.sub('', message.content).strip(' ,')
+        answer = await _run_db(_discord_question, message.author.id, message.channel.id, guild_id,
+                               question, reply_id, None, mentioned)
+        if answer:
+            await _send_result_answer(message.author, message.channel, guild_id, answer)
+
     credential_identity = ''
     has_gateway_lease = staticmethod(lambda: True)
 
@@ -784,6 +864,43 @@ class DiscordBot(commands.Bot):
         )
 
     def _register_static_commands(self):
+        async def teach(interaction, fact, *, source=False):
+            from .bot_facts import manage
+            from .saas import entitlement_enabled
+
+            guild_id = getattr(interaction, 'guild_id', None)
+            if not await _defer(interaction, ephemeral=guild_id is None, thinking=True):
+                return
+            response = None
+            if not await _run_db(entitlement_enabled, 'result_analysis'):
+                response = 'Bot facts are unavailable.'
+            elif guild_id is not None:
+                allowed, reason = await _run_db(
+                    _discord_public_results_access, interaction.user.id, interaction.channel_id, guild_id)
+                if not allowed:
+                    response = reason
+            if response is None:
+                response = await _run_db(
+                    manage, 'dc', interaction.user.id, fact, source=source,
+                    check_group_admin=(lambda: interaction.permissions.administrator) if guild_id else None,
+                )
+            edited = await _edit_response(interaction, content=discord.utils.escape_markdown(response)[:2000],
+                                          allowed_mentions=discord.AllowedMentions.none())
+            if edited and guild_id is not None:
+                status = await interaction.original_response()
+                await status.delete(delay=30)
+
+        @self.tree.command(name="learn", description="Server or GTM admins can publish public facts for both bots.")
+        @app_commands.describe(fact="Public text for both bots, list, or forget ID")
+        async def learn_command(interaction: discord.Interaction, fact: str | None = None):
+            await teach(interaction, fact)
+
+        @self.tree.context_menu(name="Learn fact")
+        async def learn_message(interaction: discord.Interaction, message: discord.Message):
+            snapshots = message.message_snapshots
+            content = snapshots[0].content if snapshots else message.content
+            await teach(interaction, content, source=True)
+
         @self.tree.command(name="help", description="Show available commands")
         async def help_command(interaction: discord.Interaction):
             if not await _defer(interaction, ephemeral=True):
@@ -893,7 +1010,7 @@ class DiscordBot(commands.Bot):
         if templates is None:
             templates = _run_db_sync(_command_definitions)
 
-        reserved_names = {"help", "start", "tests", "mytests", "status", "join", "publicresults"}
+        reserved_names = {"help", "start", "tests", "mytests", "status", "join", "publicresults", "learn"}
 
         for template in templates:
             command_name = _normalize_command_name(template.command)
@@ -1086,6 +1203,9 @@ async def _run_bot(token, stopped, webhook_url=''):
     asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=2, thread_name_prefix='discord-db'))
     intents = discord.Intents.none()
     intents.guilds = True
+    intents.messages = True
+    # Discord withholds the text of unpinged guild replies unless this privileged intent is granted.
+    intents.message_content = os.environ.get('DISCORD_MESSAGE_CONTENT', '').lower() == 'true'
     lease = await _run_db(gateway_lease)
     if lease is None:
         return

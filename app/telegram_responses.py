@@ -84,6 +84,7 @@ def _decode(payload):
 
 
 def process_next_response():
+    from .assistant_runtime import REPLY_DEBUG_SETTING
     from .notifications import _telegram_api_post
     from .routes import _config_values_map
     from .storage import StorageConfigurationError, StorageUploadError, generate_result_image_presigned_url
@@ -120,6 +121,9 @@ def process_next_response():
     if not response_is_current(continuation):
         finish(delivery, row.id, row.attempts, 'suppressed', error='interaction_changed')
         return True
+    if continuation.get('kind') == 'result_chat' and continuation.get('reply_debug'):
+        if config.get(REPLY_DEBUG_SETTING) != 'true':
+            args['text'] = continuation['text'][:4096]
     if wire['image_key']:
         try:
             field = 'photo' if method == 'sendPhoto' else 'animation'

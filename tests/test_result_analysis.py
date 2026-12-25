@@ -1287,7 +1287,11 @@ class ResultAnalysisTests(unittest.TestCase):
         build_provider.return_value.test_connection.side_effect = classify_sdk_error(FakeNotFound())
         client = self.app.test_client()
         client.post('/login', data={'username': self.user.username, 'password': 'secret-pass'})
-        response = client.post('/admin/settings/result-analysis/test/openai', follow_redirects=True)
+        with self.assertLogs(self.app.logger, level='ERROR') as logs:
+            response = client.post('/admin/settings/result-analysis/test/openai', follow_redirects=True)
+        self.assertIn('operation=connection_test provider=openai outcome=failed', logs.output[0])
+        self.assertIn('http_status=404', logs.output[0])
+        self.assertNotIn('Model is unavailable', str(logs.output))
         page = response.get_data(as_text=True)
         self.assertEqual(response.status_code, 200)
         self.assertIn('Recent Provider Diagnostics', page)
@@ -1296,6 +1300,43 @@ class ResultAnalysisTests(unittest.TestCase):
         self.assertIn('Model is unavailable.', page)
         self.assertNotIn('<script>alert(1)</script>', page)
         self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', page)
+
+    @patch('app.result_analysis.jobs.acquire_run_source')
+    @patch('app.result_analysis.jobs.build_provider')
+    def test_worker_failure_logs_retry_then_final_error_without_private_data(self, build, acquire):
+        run = enqueue_analysis(self._group_test(), 'upload', self.user.id, provider='openai')
+        run.max_attempts = 2
+        db.session.commit()
+        acquire.return_value = AnalysisDocument('image/png', b'private-certificate', 'a' * 64)
+        error = RuntimeError('private-provider-response')
+        error.status_code = 429
+        build.return_value.analyze.side_effect = classify_sdk_error(error)
+        with self.assertLogs(self.app.logger, level='WARNING') as logs:
+            self.assertEqual(process_next_run().status, 'queued')
+            run.next_attempt_at = None
+            db.session.commit()
+            self.assertEqual(process_next_run().status, 'failed')
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn('outcome=retry_scheduled', logs.output[0])
+        self.assertIn('outcome=failed', logs.output[1])
+        self.assertEqual(logs.records[1].levelname, 'ERROR')
+        for attempt, line in enumerate(logs.output, start=1):
+            self.assertIn('operation=report_analysis provider=openai', line)
+            self.assertIn('http_status=429', line)
+            self.assertIn(f'run_id={run.id} attempt={attempt}', line)
+            for secret in ('private-', 'Tirzepatide', 'report.pdf', 'test-key'):
+                self.assertNotIn(secret, line)
+
+    @patch('app.result_analysis.jobs.acquire_run_source')
+    @patch('app.result_analysis.jobs.build_provider')
+    def test_worker_source_failure_logs_only_metadata(self, build, acquire):
+        enqueue_analysis(self._group_test(), 'upload', self.user.id)
+        acquire.side_effect = SourceError('private-document-url')
+        with self.assertLogs(self.app.logger, level='ERROR') as logs:
+            self.assertEqual(process_next_run().status, 'failed')
+        self.assertIn('operation=report_source', logs.output[0])
+        self.assertIn('reason=source_error', logs.output[0])
+        self.assertNotIn('private-document-url', str(logs.output))
 
     def test_admin_can_queue_link_and_open_review_without_provider_call(self):
         result = PublicResult(

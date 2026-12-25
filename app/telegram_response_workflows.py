@@ -45,6 +45,9 @@ def response_is_current(workflow):
             return False
         if kind == 'bst_admin_notice':
             return True
+    if kind == 'result_chat':
+        from .telegram_result_chat import current
+        return current(workflow)
     if kind == 'interaction_edit':
         interaction = db.session.get(TelegramInteraction, workflow['id'])
         return bool(interaction and interaction.closed_at is None and interaction.expires_at > datetime.utcnow())
@@ -114,6 +117,11 @@ def track_interaction(workflow, chat, message_id):
 
 def complete_response(workflow, args, message_id, result):
     kind = workflow['kind']
+    if kind == 'result_chat':
+        from .result_chat import Answer, remember
+        remember(workflow['scope'], message_id, Answer(workflow['text'], context=workflow['context'], private=workflow['private'],
+                memory_minutes=workflow.get('memory_minutes', 15)), commit=False)
+        return
     if kind in {'personal', 'plain', 'interaction_edit', 'bst_private_reminder', 'bst_admin_notice'}:
         return
     if kind == 'bst_pin':

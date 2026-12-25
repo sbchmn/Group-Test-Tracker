@@ -5,6 +5,9 @@ from datetime import datetime, timezone
 
 from flask import current_app
 
+from .settings import PROVIDERS, ProviderConfigurationError
+from .providers.base import ProviderError
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - production runs on Linux
@@ -120,6 +123,36 @@ def _append_bounded_line(path, line, max_bytes):
             handle.flush()
         finally:
             _unlock(handle)
+
+
+def log_ai_failure(operation, provider, exc, *, outcome='failed', reason=None, run_id=None, attempt=None):
+    """Runtime metadata only. Never forward exception messages, bodies or traceback arguments."""
+    provider = provider if provider in PROVIDERS else 'unknown'
+    status = getattr(exc, 'status_code', None)
+    if isinstance(exc, ProviderError):
+        status = exc.diagnostic.get('status_code', status)
+        reason = reason or exc.code
+    if isinstance(exc, ProviderConfigurationError):
+        reason = exc.reason
+    if type(status) is not int or not 100 <= status <= 599:
+        status = None
+    if not reason:
+        if isinstance(exc, TimeoutError) or 'timeout' in type(exc).__name__.lower():
+            reason = 'timeout'
+        else:
+            reason = {401: 'authentication', 403: 'permission_denied', 429: 'rate_limited'}.get(
+                status, 'provider_error'
+            )
+    fields = [
+        f'operation={operation}', f'provider={provider}', f'outcome={outcome}',
+        f'reason={reason}', f'type={type(exc).__name__}',
+    ]
+    for key, value in (('http_status', status), ('run_id', run_id), ('attempt', attempt)):
+        if type(value) is int:
+            fields.append(f'{key}={value}')
+    emit = current_app.logger.error if outcome == 'failed' else current_app.logger.warning
+    emit('AI %s', ' '.join(fields))
+    return reason
 
 
 def append_provider_diagnostic(

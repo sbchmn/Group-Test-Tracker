@@ -85,7 +85,7 @@ window.addEventListener('DOMContentLoaded', function() {
 {% endblock scripts %}
 
 {% block content %}
-<div class="page-header mb-3">
+<div class="page-header result-content mb-3">
     <div>
         <h3 class="mb-1">My Results</h3>
         <p class="text-muted mb-0">Results from your approved tests plus admin-posted public results.</p>
@@ -142,7 +142,7 @@ window.addEventListener('DOMContentLoaded', function() {
     </div>
 </div>
 
-<div class="card">
+<div class="card result-content">
     <div class="card-header d-flex justify-content-between align-items-center">
         <span>Results</span>
         <span class="text-muted small">{{ results|length }} item{% if results|length != 1 %}s{% endif %}</span>
@@ -164,7 +164,11 @@ window.addEventListener('DOMContentLoaded', function() {
                                             <strong>{{ result.title }}</strong>
                                             <span class="badge bg-light text-dark border">{{ result.source_label }}</span>
                                             {% for tag in result.tags %}
+                                                {% if result.tag_ids %}
+                                                <a class="badge rounded-pill text-bg-light border text-dark" href="{{ url_for('main.tag_results', tag_id=result.tag_ids[tag]) }}">{{ tag }}</a>
+                                                {% else %}
                                                 <span class="badge rounded-pill text-bg-light border text-dark">{{ tag }}</span>
+                                                {% endif %}
                                             {% endfor %}
                                         </div>
                                         <div class="small text-muted mb-1">Posted {{ result.posted_at }}</div>

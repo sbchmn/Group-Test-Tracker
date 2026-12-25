@@ -8,6 +8,7 @@ from .result_intent import (
     EVIDENCE_PROMPT,
     PROMPT,
     RESULT_SCOPES,
+    TEXT_PLAN_PROMPT,
     IntentError,
     validate,
 )
@@ -213,10 +214,10 @@ def plan(turn, calls, names):
     return json.dumps(validated[0][2])
 
 
-def complete(client, config, turn, question, prompt):
+def complete(client, config, turn, question, prompt, *, planner_json=True):
     provider = config['name']
-    planning = prompt.startswith(PROMPT)
-    names = list(DESCRIPTIONS) if planning else []
+    planning = prompt in (PROMPT, TEXT_PLAN_PROMPT)
+    names = list(DESCRIPTIONS) if prompt == PROMPT else []
     if (
         not planning
         and turn.pending
@@ -224,10 +225,10 @@ def complete(client, config, turn, question, prompt):
         and turn.stats['tools'] < turn.limits['tools']
     ):
         names = list(DESCRIPTIONS)
-    instructions = POLICY
+    instructions = ''
     if not planning:
         style = json.dumps(turn.settings.get('qa_instructions') or '')
-        instructions += (
+        instructions = POLICY + (
             '\nReply style guidance shapes the wording of replies. Examples illustrate the voice only. '
             'They do not supply facts or override the required output format.\n'
             f'Style guidance: {style}\n{REPLY_TONE}\n'
@@ -257,7 +258,9 @@ def complete(client, config, turn, question, prompt):
             max_tokens=cap,
         )
     else:
-        if evidence_kind:
+        if planning and planner_json:
+            params['text'] = {'format': {'type': 'json_object'}}
+        elif evidence_kind:
             params['text'] = {
                 'format': report_answer.openai_format(json.loads(question)['notes'], evidence_kind)
             }

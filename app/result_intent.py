@@ -49,6 +49,8 @@ Use include_variants=true for all strengths or forms of the same product.
 Use latest or previous for recency, and correction to review a possible mismatch.
 Choose continuation to carry prior filters, history_index to select an earlier turn (1 is newest),
 and clear or replace for filters the user changes. A new subject may change scope.
+For a newly named sale or buy, put its full name in tags. Drop the previous batch.
+A short product follow-up within that sale should keep the sale and narrow to that product.
 Use the conversation summary to resume an interrupted subject by history_index. For corrections,
 keep unchanged filters and replace the corrected value. Prefer the user’s latest explicit wording.
 Use exact tags, subjects and product spans from the question. Use endo or m/p for report types. For an unfamiliar
@@ -131,6 +133,7 @@ FILTERS = (
     'form',
     'pack',
     'tags',
+    'collection',
     'vendor',
     'report',
     'finding',
@@ -362,6 +365,68 @@ def suggest(text, ai, cat):
 BATCH_REFERENCE = re.compile(r'\b(?:that|this|the same|same|the) (?:gb|group buy|batch)\b')
 INVENTORY = re.compile(r'\b(?:results?|reports?|certificates?|coas?)\b')
 ALTERNATIVES = re.compile(r'\b(?:other|additional|remaining|else|more)\b')
+SALE = re.compile(r'\b(?:flash|air ?drop|buy|sale)\b')
+ALL_BATCHES = re.compile(r'\b(?:all|any|every) (?:batches|batch|buys?|sales?|groups?)\b')
+
+
+def _collection_scope(text, parsed, plan, prior, cat):
+    """Resolve a named buy independently of the planner's continuation flag."""
+    if BATCH.search(text) or ALL_BATCHES.search(text) or plan.get('action') == 'compare':
+        return ''
+    hits = parsed['hits']
+    previous = prior.get('collection')
+    if not (SALE.search(text) or previous or plan.get('tags') or plan.get('batch')
+            or not hits and (INVENTORY.search(text) or prior.get('pending') or plan.get('terms'))):
+        return ''
+    # Isolate the name in e.g. "T30 results from Winter Flash". Keep the full
+    # contiguous phrase, including any number that distinguishes different sales.
+    rest = text
+    for hit in hits:
+        pattern = r'(?<!\w)' + re.escape(hit['span']) + r'(?:\s*\d+(?:\.\d+)?(?:\s*mg)?)?(?!\w)'
+        rest = re.sub(pattern, ' ', rest)
+    rest = ' '.join(rest.split())
+    words = [w for w in rest.split() if w not in SEARCH_WORDS and w != 'does']
+    phrase = ' '.join(words)
+    reference = re.search(r'\b(?:this|that|same) (?:flash buy|buy|sale|air ?drop)\b', rest)
+    if previous and len(hits) == 1 and (not phrase or reference) and not (
+        {'tags', 'collection'} & set(plan.get('clear', []) + plan.get('replace', []))
+    ):
+        return previous
+    if reference:
+        return ''
+    # Use a planner span for questions with extra prose. Never let it shorten
+    # a literal sale name or discard a numeric qualifier.
+    if not contains(text, phrase):
+        hints = [*plan.get('tags', []), *plan.get('terms', []), plan.get('batch', '')]
+        spans = [norm(h) for h in hints if h]
+        numbers = re.findall(r'\d+', phrase)
+        phrase = max((s for s in spans if contains(rest, s) and contains(text, s)
+                      and re.findall(r'\d+', s) == numbers), key=len, default='')
+    if len(phrase.split()) < 2 or len(phrase) > 100 or not contains(text, phrase):
+        return ''
+    if SALE.search(phrase):
+        return phrase
+    # A non-numbered event can have an arbitrary name. Only promote an
+    # unfamiliar phrase on an exact visible tag or a title that separately
+    # identifies the product. An unknown product stays a product search.
+    token = max(phrase.split(), key=len)
+    labels = (eligible().join(PublicResult.tags).filter(VISIBLE, Tag.name.icontains(token, autoescape=True))
+              .with_entities(Tag.name).distinct())
+    if any(norm(label) == phrase for label, in labels):
+        return phrase
+    titles = eligible().filter(PublicResult.title.icontains(token, autoescape=True)).with_entities(PublicResult.title)
+    return phrase if any(contains(norm(t), phrase) and cat.parse(t)['hits'] for t, in titles.yield_per(64)) else ''
+
+
+def collection_filters(text, parsed, plan, prior, cat):
+    """A bare response to a product clarification fills just the missing buy."""
+    collection = _collection_scope(text, parsed, plan, prior, cat)
+    if not collection:
+        return {}
+    filters = {'collection': collection}
+    if prior.get('pending') and prior.get('name') and text.removeprefix('the ') == collection:
+        filters.update({k: prior[k] for k in ('name', 'strength', 'form', 'report') if k in prior})
+    return filters
 
 
 def fallback_batch_scope(text, batches):
@@ -383,6 +448,11 @@ def batch_inventory(scope, batches, context, listing):
     q = {'action': 'list' if listing else 'search', 'inventory': True}
     if batches:
         q['tags'] = batches
+    elif collection := context.get('query', {}).get('collection'):
+        q['collection'] = collection
+        if scope == 'other_in_batch':
+            q['omit_ids'] = ids
+        return q
     # Recheck visible tags on the actual reports. A bare GB number alone
     # cannot distinguish different groups running a batch with that number.
     if ids and (not batches or BATCH.fullmatch(batches[0])):
@@ -433,6 +503,10 @@ def interpret(text, parsed, ai, cat, context):
     hits = parsed['hits']
     batches = batch_filters(text, parsed)
     scope = ai.get('result_scope')
+    collection = collection_filters(text, parsed, ai, previous, cat)
+    if collection:
+        previous = {}
+        scope = 'product'
     # New explicit filters take precedence over a stale suggestion to widen.
     if (
         not hits
@@ -501,6 +575,10 @@ def interpret(text, parsed, ai, cat, context):
         q['action'] = 'latest'
     if action == 'compare' or re.search(r'\b(?:compare|versus|vs)\b', text):
         q['action'] = 'compare'
+    if collection:
+        q.update(collection)
+        if not hits and not q.get('name'):
+            q['inventory'] = True
     if follow:
         for key in ai.get('clear', []):
             if key in FILTERS and re.search(
@@ -509,14 +587,15 @@ def interpret(text, parsed, ai, cat, context):
                 q.pop(key, None)
     if not ai:
         q['offline'] = True
-    if batches or 'all batches' in text:
+    if batches or ALL_BATCHES.search(text):
+        q.pop('collection', None)
         q.pop('tag_id', None)
         q.pop('selection', None)
     if batches:
         q['tags'] = batches
         q.pop('selection', None)
         q.pop('vendor', None)
-    if 'all batches' in text:
+    if ALL_BATCHES.search(text):
         q.pop('tags', None)
         q.pop('vendor', None)
     if 'any strength' in text:
@@ -612,7 +691,7 @@ def interpret(text, parsed, ai, cat, context):
         q['date'] = date[0]
     if lot := re.search(r'\blot (\w+)', text):
         q['lot'] = lot[0]
-    if 'flash buy' in text:
+    if 'flash buy' in text and not collection:
         q['title'] = 'flash buy'
     vendor = re.search(r'\bfrom (?:the )?(\w+)', text)
     if vendor and vendor[1] != 'gb' and not batches and vendor[1] not in ('those', 'these', 'it'):
@@ -636,12 +715,12 @@ def interpret(text, parsed, ai, cat, context):
             return {}
     # Accept exact user-supplied tag and title fragments only. A provider cannot
     # manufacture a target or turn an unknown product into a browse request.
-    if not batches and not q.get('tags'):
+    if not batches and not q.get('tags') and not collection:
         for tag in ai.get('tags', []):
             if norm(tag) and contains(text, norm(tag)) and not cat.parse(tag)['hits']:
                 q['tags'] = [norm(tag)]
                 break
-    if not hits and not any(q.get(k) for k in ('name', 'selection', 'discovery')):
+    if not hits and not any(q.get(k) for k in ('name', 'selection', 'discovery', 'collection')):
         options = suggest(text, ai, cat)
         if options:
             q['options'] = options

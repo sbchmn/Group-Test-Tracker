@@ -1095,3 +1095,163 @@ def test_missing_guarantee_rejects_uncited_claim(app):
         result = ask('s', 'u', 'Did T30 from Shed GB3 meet the guarantees?', mentioned=True)
         assert 'exceeded' not in result.text
         assert 'couldn’t verify' in result.text and '99.1%' in result.text
+
+
+@pytest.mark.parametrize('placement,scope', [('title', 'product'), ('tag', 'batch'), ('both', 'product')])
+@pytest.mark.parametrize('indexed', [False, True])
+def test_named_buy_replaces_policy_batch_and_scopes_product_followup(app, placement, scope, indexed):
+    from app.product_index import inventory
+    from app.peptides import catalog
+    from app.routes import apply_tags_to_record
+
+    publish(User.query.one(), 'GB#6 guaranteed 98% purity and 90% fill.')
+    sale = 'Shed Flashy Flash'
+    rows = []
+    for product in ('T30', 'R30'):
+        title = product + (' - Shed Flashy Flash 10/2026' if placement != 'tag' else ' 10/2026')
+        row = PublicResult(title=title, created_by=1)
+        db.session.add(row)
+        apply_tags_to_record(row, sale if placement != 'title' else 'Flash Buy')
+        rows.append(row)
+    db.session.commit()
+    if indexed:
+        inventory(catalog(), write=True)
+        db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', 'admin_facts', dict(action='fact')),
+            response('openai', text=json.dumps(dict(
+                answer='{supported_statements}', sources=[1], support={'1': [1]}, background='',
+            ))),
+            search(terms=[sale], continuation=True, result_scope=scope, tags=['GB #6']),
+            compose('Here are the readings.'),
+            search(interpret_results=False),
+            search(interpret_results=False, continuation=True, tags=['Shed GB3']),
+            search(interpret_results=False, continuation=True),
+        ]
+        first = ask('s', 'u', 'What were the vendor guarantees for GB#6?', mentioned=True)
+        assert first.context['query']['tags'] == ['gb 6']
+        remember('s', 1, first)
+        second = ask('s', 'u', 'How do the results look for the Shed Flashy Flash?', mentioned=True)
+        assert set(second.context.get('ids', [])) == {r.id for r in rows}, second.text
+        assert not second.context['query'].get('tags')
+        remember('s', 2, second)
+        third = ask('s', 'u', 'T30 Results?', mentioned=True)
+        assert third.context['ids'] == [rows[0].id], third.text
+        remember('s', 3, third)
+        fourth = ask('s', 'u', 'T30 for Shed GB3?', mentioned=True)
+        assert set(fourth.context['ids']) == {1, 2}
+        remember('s', 4, fourth)
+        assert ask('s', 'u', 'What about R30?', reply=2).context['ids'] == [rows[1].id]
+
+
+@pytest.mark.parametrize('native', [True, False])
+def test_named_buy_in_title_and_tag_do_not_inherit_old_product_or_report(app, native):
+    from app.routes import apply_tags_to_record
+
+    sale = 'North Star AirDrop'
+    row = PublicResult(title='R30 - October', created_by=1)
+    db.session.add(row)
+    apply_tags_to_record(row, sale)
+    db.session.add(PublicResult(title='R30 - North Star AirDrops', created_by=1))
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        plan = dict(action='search', continuation=True, tags=[sale], interpret_results=False)
+        call.side_effect = [
+            search(report='endo', interpret_results=False),
+            search(**plan) if native else response('openai', text=json.dumps(plan)),
+            search(continuation=True, interpret_results=False),
+        ]
+        first = ask('s', 'u', 'T30 Endo from Shed GB3?', mentioned=True)
+        assert first.context['ids'] == [2]
+        remember('s', 1, first)
+        second = ask('s', 'u', 'Results for North Star AirDrop?', mentioned=True)
+        assert second.context.get('ids') == [row.id], second.text
+        remember('s', 2, second)
+        third = ask('s', 'u', 'T30 results across all batches?', mentioned=True)
+        assert set(third.context['ids']) == {1, 2, 4}
+
+
+@pytest.mark.parametrize('tag_only', [True, False])
+def test_unmarked_event_uses_visible_labels_and_keeps_qualifiers(app, tag_only):
+    from app.models import Tag
+    from app.result_chat import _answer
+    from app.routes import apply_tags_to_record
+
+    event = 'Winter Weekend 3'
+    row = PublicResult(title='T30' if tag_only else 'T30 - Winter Weekend 3', created_by=1)
+    db.session.add(row)
+    if tag_only:
+        apply_tags_to_record(row, event)
+    hidden = PublicResult(title='R30 - Winter Weekend 3', created_by=1)
+    db.session.add(hidden)
+    apply_tags_to_record(hidden, 'Hidden GB#3')
+    db.session.add(PublicResult(title='R30 - Winter Weekend 30', created_by=1))
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            search(interpret_results=False),
+            search(terms=['Winter Weekend'], continuation=True, interpret_results=False),
+        ]
+        first = ask('s', 'u', 'Shed GB3 T30 results?', mentioned=True)
+        remember('s', 1, first)
+        second = ask('s', 'u', 'How did the Winter Weekend 3 results look?', mentioned=True)
+        assert second.context.get('ids') == [row.id], second.text
+        if tag_only:
+            Tag.query.filter_by(name=event).one().hidden_from_bots = True
+        else:
+            row.publication_status = 'pending'
+        db.session.commit()
+        assert not _answer(second.lookup['query'], {}).context.get('ids')
+
+
+def test_named_buy_followups_narrow_then_reopen_same_buy(app):
+    from app.routes import apply_tags_to_record
+
+    rows = []
+    for product in ('T30', 'R30'):
+        row = PublicResult(title=product + ' - Autumn Flash', created_by=1)
+        db.session.add(row)
+        apply_tags_to_record(row, 'Flash Buy')
+        rows.append(row)
+    db.session.add(PublicResult(title='T30 - Summer Flash Buy', created_by=1))
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            search(result_scope='batch', tags=['Autumn Flash'], interpret_results=False),
+            search(continuation=True, interpret_results=False),
+            search(result_scope='other_in_batch', interpret_results=False),
+        ]
+        first = ask('s', 'u', 'What results came back for Autumn Flash?', mentioned=True)
+        assert set(first.context.get('ids', [])) == {r.id for r in rows}
+        remember('s', 1, first)
+        second = ask('s', 'u', 'T30 from the same flash buy?', mentioned=True)
+        assert second.context.get('ids') == [rows[0].id], second.text
+        remember('s', 2, second)
+        third = ask('s', 'u', 'What else was in that buy?', mentioned=True)
+        assert third.context.get('ids') == [rows[1].id], third.text
+
+
+@pytest.mark.parametrize('product_first', [True, False])
+def test_clarify_product_and_named_buy_in_either_order(app, product_first):
+    row = PublicResult(title='T30 - Winter Flash', created_by=1)
+    db.session.add_all([row, PublicResult(title='R30 - Winter Flash', created_by=1)])
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        if not product_first:
+            call.return_value = search(interpret_results=False)
+            remember('s', 1, ask('s', 'u', 'Tirz 300 from Shed GB3', mentioned=True))
+        call.side_effect = [
+            clarify('Which buy?' if product_first else 'Which product?'),
+            search(continuation=True, terms=['Winter Flash']),
+            compose('Here are the readings.'),
+        ]
+        prompt = ask('s', 'u', 'T30 results?' if product_first else 'Winter Flash results?', mentioned=True)
+        remember('s', 2, prompt)
+        answer = ask('s', 'u', 'Winter Flash' if product_first else 'T30', reply=2)
+        assert answer.context.get('ids') == [row.id], answer.text

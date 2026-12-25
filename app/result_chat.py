@@ -41,6 +41,7 @@ from .result_intent import (
     REPORTS,
     TEXT_PLAN_PROMPT,
     IntentError,
+    collection_filters,
     interpret,
     product_words,
     select,
@@ -413,7 +414,7 @@ def _fact_answer(question, query, notes, prior, config, *, optional=False):
 def _description(q):
     parts = [
         q.get(k)
-        for k in ('brand', 'name', 'form', 'strength', 'vendor', 'title', 'discovery', 'lot', 'date', 'report')
+        for k in ('brand', 'name', 'form', 'strength', 'vendor', 'title', 'discovery', 'collection', 'lot', 'date', 'report')
     ]
     parts.extend(q.get('tags', []))
     if q.get('pack'):
@@ -466,10 +467,11 @@ def _lookup(q, cat):
     if q.get('omit_ids'):
         rows = rows.filter(~PublicResult.id.in_(q['omit_ids']))
     phrase = q.get('discovery')
-    if phrase:
+    collection = q.get('collection')
+    if phrase or collection:
         # A bound literal narrows the public query. Recheck whole tokens in
         # Python to keep punctuation and boundaries consistent across dialects.
-        token = max(phrase.split(), key=len)
+        token = max((phrase or collection).split(), key=len)
         rows = rows.filter(
             db.or_(
                 PublicResult.title.ilike(f'%{token}%'),
@@ -479,6 +481,9 @@ def _lookup(q, cat):
     results = []
     for row in rows:
         labels = tags(row)
+        if collection and not (contains(norm(row.title), collection)
+                               or any(norm(label) == collection for label in labels.values())):
+            continue
         product = cat.record(row.title, list(labels.values()), row.id)
         if phrase:
             title = product_words(row.title)
@@ -666,6 +671,7 @@ def _search(q, config, cat):
             'options',
             'title',
             'discovery',
+            'collection',
             'selection',
             'subjects',
         )
@@ -1111,7 +1117,7 @@ def _ask(scope, user, question, reply, choice, mentioned, preview_settings):
             'explicit': parsed,
             'prior': {
                 k: prior[k] for k in (
-                    'name', 'strength', 'form', 'report', 'action', 'topics', 'tags', 'pending', 'goal',
+                    'name', 'strength', 'form', 'report', 'action', 'topics', 'tags', 'collection', 'pending', 'goal',
                 ) if k in prior
             },
         }
@@ -1173,7 +1179,8 @@ def _ask(scope, user, question, reply, choice, mentioned, preview_settings):
         if not answer.context and (
             answer.status == 'clarify' or turn.requests or ai.get('action') == 'clarify'
         ):
-            pending = {k: prior[k] for k in ('name', 'strength', 'tags', 'report') if k in prior}
+            collection = collection_filters(text, parsed, ai, prior, cat)
+            pending = collection or {k: prior[k] for k in ('name', 'strength', 'tags', 'report') if k in prior}
             if len(parsed['hits']) == 1 and len(parsed['hits'][0]['names']) == 1:
                 item = parsed['hits'][0]
                 pending['name'] = item['names'][0]
@@ -1181,7 +1188,7 @@ def _ask(scope, user, question, reply, choice, mentioned, preview_settings):
                 if item.get('strength'):
                     pending['strength'] = item['strength']
             labels = assistant_plan.tags_for(text, ai, prior)
-            if labels:
+            if labels and not collection:
                 pending['tags'] = labels
             pending.update(action='search', pending=True)
             if ai.get('interpret_results') or wants_findings(text) or ASSESS.search(text):
@@ -1266,7 +1273,7 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config, *, re
         query.get('action') == 'list'
         and not query.get('all')
         and not any(
-            query.get(k) for k in ('name', 'tags', 'title', 'discovery', 'options', 'components', 'selection')
+            query.get(k) for k in ('name', 'tags', 'title', 'discovery', 'collection', 'options', 'components', 'selection')
         )
     ):
         query = {}
@@ -1511,6 +1518,7 @@ def _guard_searches(turn, queries, answer):
                 'displayed',
                 'omit_ids',
                 'discovery',
+                'collection',
                 'form',
                 'pack',
                 'brand',
@@ -1552,7 +1560,7 @@ def _recheck(answer, config):
 def _unconfirmed_product_query(query):
     return bool(query.get('discovery')) and not any(query.get(key) for key in (
         'name', 'tags', 'tag_id', 'strength', 'report', 'finding', 'displayed',
-        'selection', 'vendor', 'date', 'lot', 'all',
+        'selection', 'vendor', 'date', 'lot', 'collection', 'all',
     ))
 
 

@@ -801,8 +801,13 @@ async def _send_result_answer(author, channel, guild_id, answer):
         button.callback = select_result
         view.add_item(button)
     target = author if answer.private else channel
+    text = discord.utils.escape_markdown(answer.text)[:2000]
+    footer = discord.utils.escape_markdown(answer.debug)
+    if footer and len(text) + len(footer) + 2 <= 2000:
+        text += '\n\n' + footer
+        footer = ''
     try:
-        sent = await target.send(discord.utils.escape_markdown(answer.text)[:2000],
+        sent = await target.send(text,
                                  view=view if view.children else None,
                                  allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
     except discord.Forbidden:
@@ -814,6 +819,11 @@ async def _send_result_answer(author, channel, guild_id, answer):
     await _run_db(remember, scope, sent.id, answer)
     if answer.private and guild_id is not None:
         await _run_db(remember, f'dc:{author.id}:{sent.channel.id}', sent.id, answer)
+    if footer:
+        try:
+            await target.send(footer, allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True)
+        except discord.HTTPException:
+            _append_bot_log('discord: assistant debug footer could not be delivered', debug=True)
 
 
 class DiscordBot(commands.Bot):

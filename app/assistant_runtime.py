@@ -11,6 +11,30 @@ from flask import current_app
 from .result_analysis.diagnostics import _append_bounded_line, _lock, _unlock
 
 active = ContextVar('assistant_turn', default=None)
+REPLY_DEBUG_SETTING = 'qa_debug_replies'
+_LOOKUPS = {
+    'admin_facts': 'public notes',
+    'public_results': 'published reports',
+    'public_certificates': 'public certificates',
+}
+_FALLBACK_REASONS = {
+    'authentication': 'provider authentication failed',
+    'call_budget': 'model call or time budget exhausted',
+    'invalid_fact_json': 'invalid note response format',
+    'invalid_fact_sources': 'note citations failed validation',
+    'invalid_general_answer': 'general guidance failed validation',
+    'invalid_measurement_reference': 'a report reference failed validation',
+    'invalid_note_support': 'note references failed validation',
+    'invalid_report_json': 'invalid report response format',
+    'rate_limited': 'provider rate limit',
+    'report_token_limit': 'model output limit',
+    'time_budget': 'model time budget exhausted',
+    'timeout': 'provider timeout',
+    'tools_unsupported': 'model rejected native tools',
+    'unbound_report_number': 'a proposed number had no report reference',
+    'unsupported_fact_number': 'a proposed number was missing from the cited notes',
+    'unsupported_report_number': 'a proposed number was missing from the report',
+}
 # label, default, minimum, maximum
 LIMITS = {
     'calls': ('Model calls', 3, 1, 3),
@@ -34,6 +58,39 @@ def limits(settings):
     return values
 
 
+def _record_ids(ids):
+    return ', '.join(f'#{key}' for key in ids if type(key) is int) or 'none'
+
+
+def _reply_event(step, data):
+    """Project diagnostics onto an allowlist of facts safe to show in chat."""
+    if step == 'Plan':
+        return 'GTM asked the model to plan the turn.'
+    if step == 'Compose':
+        return 'GTM asked the model to compose the reply.'
+    if step == 'Validated intent':
+        from .result_intent import ACTIONS
+
+        action = data['plan'].get('action')
+        return f'Intent: {action}.' if action in ACTIONS else 'Intent used local routing.'
+    if step == 'Tool' and (label := _LOOKUPS.get(data['name'])):
+        return f'Model requested {label}.'
+    if step == 'Public vocabulary check':
+        return f"Vocabulary check: {data['candidates']} note matches."
+    if step in ('Retrieved public notes', 'Retrieved published reports'):
+        evidence = data['evidence']
+        prefix = f"Reports selected: {len(evidence['reports'])}. " if 'reports' in evidence else ''
+        return f"{prefix}Notes selected: {_record_ids(evidence['notes'])}."
+    if step == 'Lookup refinement':
+        return 'GTM checked whether the lookup needed clarification or refinement.'
+    if step == 'Refinement declined':
+        return 'GTM kept the original search filters.'
+    if step == 'Fallback':
+        reason = _FALLBACK_REASONS.get(data['public_reason'], 'model or validation error')
+        return f'Fallback: {reason}.'
+    return None
+
+
 class Turn:
     def __init__(self, trace=None):
         self.trace = trace
@@ -49,10 +106,25 @@ class Turn:
         self.retry_filters = []
         self.initial_answer = None
         self.settings = {}
+        self.reply_events = []
 
     def event(self, step, **data):
         if self.trace is not None:
             self.trace.setdefault('steps', []).append(dict(step=step, **data))
+        if self.preview is None and self.settings.get(REPLY_DEBUG_SETTING) == 'true':
+            if message := _reply_event(step, data):
+                self.reply_events.append(message)
+
+    def reply_debug(self, answer):
+        if self.preview is not None or self.settings.get(REPLY_DEBUG_SETTING) != 'true':
+            return ''
+        notes = answer.context.get('report_sources') or answer.context.get('query', {}).get('cited', [])
+        reports = _record_ids(answer.context.get('ids', []))
+        return '\n'.join([
+            'GTM debug', *self.reply_events,
+            f'Reply: {answer.reply_source}. Reports shown: {reports}. Notes used: {_record_ids(notes)}.',
+            f"Model calls: {self.stats['calls']}. Tool requests: {self.stats['tools']}.",
+        ])
 
     def remaining(self):
         return self.limits['seconds'] - (time.monotonic() - self.started)

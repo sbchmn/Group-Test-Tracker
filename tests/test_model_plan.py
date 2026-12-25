@@ -302,6 +302,43 @@ def test_retry_and_scope_guard(app):
         assert call.call_count == 2
 
 
+@pytest.mark.parametrize('native', [True, False])
+def test_unconfirmed_product_guess_can_return_to_conversation(app, native):
+    db.session.add(NotificationConfig(key='qa_instructions', value='Use one dry joke for harmless banter.'))
+    db.session.commit()
+    plan = search(terms=['moonwalk']) if native else response(
+        'openai', text='{"action":"search","terms":["moonwalk"]}',
+    )
+    text = 'Only if you lead. My feet are in the cloud.'
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [plan, response('openai', text=json.dumps({
+            'action': 'general', 'answer': text, 'topic': 'dancing',
+        }))]
+        answer = ask('s', 'u', 'Can I moonwalk with you?', mentioned=True)
+
+    assert answer.text == text
+    assert answer.context['query'] == {'action': 'general', 'topics': ['dancing']}
+    assert 'can_answer_generally' in str(call.call_args.kwargs['input'])
+    assert 'Use one dry joke' in call.call_args.kwargs['instructions']
+
+
+@pytest.mark.parametrize('question, plan_terms, action', [
+    ('Are there published results for Moonwalk?', ['moonwalk'], 'empty'),
+    ('Are there R30 results for Shed GB#3?', [], 'general'),
+])
+def test_actual_report_requests_keep_the_verified_no_match(app, question, plan_terms, action):
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [search(terms=plan_terms), response('openai', text=json.dumps({
+            'action': action, 'answer': 'A conversational guess.',
+        }))]
+        answer = ask('s', 'u', question, mentioned=True)
+
+    assert 'no published results' in answer.text
+    assert 'A conversational guess.' not in answer.text
+
+
 def test_fact_refinement_preserves_evidence(app):
     publish(User.query.one(), 'Parcels travel by courier.')
     with patch('app.result_chat.build_provider') as build:
@@ -318,6 +355,8 @@ def test_fact_refinement_preserves_evidence(app):
 
 
 def test_numeric_fact_binds_original_clause(app):
+    db.session.add(NotificationConfig(key='qa_debug_replies', value='true'))
+    db.session.commit()
     publish(
         User.query.one(), 'Shed GB#3 tested qualifying products. Minimum purity was 98% and fill was 90%.'
     )
@@ -332,6 +371,7 @@ def test_numeric_fact_binds_original_clause(app):
         ]
         result = ask('s', 'u', 'What were the limits for Shed GB3?', mentioned=True)
         assert result.text == 'Minimum purity was 98% and fill was 90%.'
+        assert 'Reply: GTM inserted model-selected note wording.' in result.debug
 
 
 def test_model_report_references():

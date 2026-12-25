@@ -355,7 +355,11 @@ ambiguous group or product on the user's behalf. If input is needed, return only
 {"action":"clarify","question":"..."} in the user's language. Ask one concise, specific question.
 GTM displays the verified buttons. Do not repeat the menu or request private information, credentials,
 files or external actions. No findings, links, commands, mentions or markup. For a definitive empty
-search return {"action":"empty"} to display the verified absence of matches."""
+search return {"action":"empty"} to display the verified absence of matches. If can_answer_generally
+is true, reconsider whether the user was asking for a report at all. If the failed lookup came from
+a mistaken interpretation of conversational language, reply with {"action":"general","answer":"...",
+"topic":"..."}. Use the assistant's reply style for the answer. Keep genuine report requests grounded
+in the lookup outcome."""
 
 
 def clarification(data, question, choices=()):

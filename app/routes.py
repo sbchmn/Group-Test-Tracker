@@ -5179,7 +5179,7 @@ def result_analysis_config():
 @login_required
 @admin_required
 def assistant_console():
-    from .assistant_runtime import LIMITS, limits, usage_summary
+    from .assistant_runtime import LIMITS, REPLY_DEBUG_SETTING, limits, usage_summary
     from .result_chat import ask
     from itsdangerous import URLSafeTimedSerializer, BadSignature
     from types import SimpleNamespace
@@ -5201,7 +5201,10 @@ def assistant_console():
             guidance = request.form.get('guidance', '').strip()
             if len(guidance) > 1200:
                 abort(400)
-            values = {'qa_instructions': guidance}
+            values = {
+                'qa_instructions': guidance,
+                REPLY_DEBUG_SETTING: 'true' if request.form.get('debug_replies') == 'true' else 'false',
+            }
             for side in ('input', 'output'):
                 price = request.form.get('price_' + side, '').strip()
                 if price and not re.fullmatch(r'[0-9]{1,5}(?:[.][0-9]{1,6})?', price):

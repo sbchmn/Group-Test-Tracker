@@ -63,8 +63,38 @@ def test_native_round_trip(app, provider):
         assert '99.1%' in str(call.call_args_list[1].kwargs)
         assert 'Friday' in str(call.call_args.kwargs)
         assert 'id1' in str(call.call_args.kwargs)
+        assert 'Read the whole message for tone and stakes' not in str(call.call_args_list[0].kwargs)
+        assert 'Read the whole message for tone and stakes' in str(call.call_args.kwargs)
         assert not any(word in str(call.call_args_list) for word in ['secret', 'Other value', 'Hidden'])
         assert active.get() is None
+
+
+@pytest.mark.parametrize(('question', 'reply'), [
+    (
+        'My lab sample wants my cat to be its taste tester. Is that a problem?',
+        'Your cat is a terrible lab instrument. Taste tells you nothing reliable about the sample, and if the cat '
+        'actually ate any, the vet gets the next word.',
+    ),
+    ('I swallowed a lab sample and feel dizzy.', 'Seek urgent medical help and tell them what you swallowed.'),
+])
+def test_conversation_gets_proportionate_tone_and_operator_style(app, question, reply):
+    guidance = 'Use dry humor for clear banter and a direct tone for credible harm.'
+    db.session.add(NotificationConfig(key='qa_instructions', value=guidance))
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', text='{"action":"general"}'),
+            response('openai', text=json.dumps({'answer': reply})),
+        ]
+        answer = ask('s', 'tg:1', question, mentioned=True)
+
+    planning = call.call_args_list[0].kwargs['instructions']
+    composing = call.call_args.kwargs['instructions']
+    assert 'joke, hypothetical or personal anecdote' in planning
+    assert guidance in composing and 'carry that voice through the reply' in composing
+    assert 'facts themselves' in composing and 'proportionate to the facts given' in composing
+    assert answer.text == reply
 
 
 def test_semantic_lookup_and_no_persisted_prompt(app, tmp_path):

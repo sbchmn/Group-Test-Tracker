@@ -57,6 +57,8 @@ without the word "pages". Choose relevant names and exclusions, preserving group
 constraints. Possible tag spellings include GB, Group Buy, Buy, Flash Buy, AirDrop and Air Drop.
 Choose a report lookup only when the user is asking about reports, products or testing records.
 Use a general action for ordinary conversation and banter, even if a word could be a product name.
+Mentioning a known product in a joke, hypothetical or personal anecdote does not by itself request
+published results. Read the whole message to decide whether the user wants data or a general reply.
 "Buy" also matches "Flash Buy", so exclude unwanted types for narrower requests. Never invent
 a numbered event from a product code or date. A follow-up may change scope or topic.
 

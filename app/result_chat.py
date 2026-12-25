@@ -344,6 +344,7 @@ def _ai_fallback(config, operation, exc):
             operation=operation,
             reason=str(exc) if isinstance(exc, IntentError) else type(exc).__name__,
             public_reason=reason,
+            **(exc.details if isinstance(exc, IntentError) else {}),
         )
     append_provider_diagnostic(provider, operation, None, reason)
 
@@ -1055,11 +1056,15 @@ def _ask(scope, user, question, reply, choice, mentioned):
         if context.get('ids'):
             hints['public_reports_in_context'] = len(context['ids'])
             hints['reply_to_report_message'] = bool(reply)
+        recover_notes = False
         try:
             ai = _parse(question, config.get('qa_model'), hints=hints, settings=config)
         except Exception as exc:
             _ai_fallback(config, 'public_result_parser', exc)
             ai = {}
+            recover_notes = isinstance(exc, json.JSONDecodeError) or (
+                isinstance(exc, IntentError) and (str(exc).startswith('invalid_') or str(exc) == 'empty_response')
+            )
         index = ai.get('history_index', 1)
         turn.history = history
         if not (turn.requests or ai.get('result_scope')) and 1 < index <= len(history):
@@ -1095,7 +1100,8 @@ def _ask(scope, user, question, reply, choice, mentioned):
             answer = Answer('Which product, report or batch do you mean?')
         else:
             # Compatibility with action-only text providers and offline catalog searches.
-            answer = _local_answer(question, text, parsed, ai, cat, context, prior, config)
+            answer = _local_answer(question, text, parsed, ai, cat, context, prior, config,
+                                   recover_notes=recover_notes)
         if not answer.context and (
             answer.status == 'clarify' or turn.requests or ai.get('action') == 'clarify'
         ):
@@ -1119,7 +1125,7 @@ def _ask(scope, user, question, reply, choice, mentioned):
     return answer
 
 
-def _local_answer(question, text, parsed, ai, cat, context, prior, config):
+def _local_answer(question, text, parsed, ai, cat, context, prior, config, *, recover_notes=False):
     blocked = re.search(r'\b(?:dose|dosing|inject|buy online|dosage)\b', text)
     follow_up = context.get('ids') and re.search(
         r'\b(?:what does (?:that|this|it) mean|what do (?:these|those|they) mean|is that (?:normal|high|low))\b',
@@ -1147,7 +1153,9 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config):
         }
     match = None if reports else bot_facts.lookup(text, cat, context, ai)
     general = not blocked and ai.get('action') == 'general' and not BATCH.search(text)
-    if match and match[1] and ai:
+    turn = active.get()
+    recovery_available = recover_notes and turn.stats['calls'] < turn.limits['calls'] and turn.remaining() > 0
+    if match and match[1] and (ai or recovery_available):
         answer = _fact_answer(question, *match, prior, config, optional=general)
         if answer is not None:
             return answer

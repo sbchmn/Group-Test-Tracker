@@ -157,7 +157,8 @@ suggestion. Preview context travels in a signed form field bound to the administ
 The preview does not write chat history to SQL or Redis. The trace is returned only on this admin request.
 It shows the instructions, tool requests, validated filters, evidence used for
 generation, fallback reasons and reply. The trace excludes provider credentials
-and hidden model reasoning.
+and hidden model reasoning. For a JSON parsing failure, the trace shows the response shape, parser
+offset, and any recognized provider stop reason. It omits the raw invalid response.
 
 Try a published product with multiple certificates and a batch with a public policy.
 Enter one phrase per line under **Must include** and **Must exclude**. Check for
@@ -176,8 +177,8 @@ Discord replies. It shows lookup types, public note IDs, fallback details, and
 whether GTM or the model rendered the reply. The summary has the same audience
 as the reply. The conversation tester still has the more detailed admin trace.
 
-**Style and terminology** sets the voice for model-written replies on both platforms. Keep
-it public and free of secrets. Use the facts editor for knowledge. The planner
+**Style and terminology** sets the voice for model-written replies on both platforms. Reply examples
+are sent to the composer. Keep them public and free of secrets. Use the facts editor for knowledge. The planner
 can suggest related terms for indexed note retrieval. Literal words, topic,
 batch, product, prior context and synonyms contribute to selection. GTM checks
 explicit product and batch filters locally. This deployment does not need an

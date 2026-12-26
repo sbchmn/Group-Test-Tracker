@@ -83,13 +83,17 @@ def _matches_product(text, report):
 
 def _policies(report, notes):
     batches = {norm(t) for t in report.get('batches', []) if BATCH.search(norm(t))}
-    if len(batches) != 1:
+    collection = report.get('collection')
+    if not collection and len(batches) != 1:
         return {}
-    batch = next(iter(batches))
+    batch = collection or next(iter(batches))
     policies = {}
     for key, sentences in bot_facts.sentences(notes).items():
         body = norm(notes[key])
-        if not contains(body, batch) or len(BATCH.findall(body)) != 1:
+        if collection:
+            if not bot_facts.collection_note(notes[key], collection):
+                continue
+        elif not contains(body, batch) or len(BATCH.findall(body)) != 1:
             continue
         # A separate sentence can qualify an otherwise valid-looking guarantee.
         if EXCEPTION.search(body):
@@ -106,7 +110,11 @@ def _policies(report, notes):
                 if not sep:
                     return {}
                 prefix_raw = head
-            prefix = norm(prefix_raw).removeprefix(batch).strip()
+            prefix = norm(prefix_raw)
+            if collection:
+                prefix = prefix.removeprefix('for ').removeprefix('the ')
+                prefix = prefix.removeprefix(collection + ' buy')
+            prefix = prefix.removeprefix(batch).strip()
             prefix = re.sub(r'\b(?:the|a|vendor|included|had|has|is|was)\b', ' ', prefix).strip()
             if prefix and not _matches_product(prefix, report):
                 continue
@@ -213,7 +221,7 @@ def evaluate(data):
     partial = any(r.get('page', {}).get('total', 0) > len(reports) for r in reports)
     groups = {}
     for r in reports:
-        scope = (r.get('product'), r.get('label'), tuple(r.get('batches', [])))
+        scope = (r.get('product'), r.get('label'), r.get('collection') or tuple(r.get('batches', [])))
         if partial or not all(scope):
             scope += (r.get('reference'),)
         groups.setdefault(scope, []).append(r)

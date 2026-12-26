@@ -10,7 +10,7 @@ from . import db
 from .assistant_runtime import active
 from .models import BotFactTerm, PublicBotFact, User
 from .peptides import BATCH, norm
-from .result_intent import IntentError
+from .result_intent import GUARANTEE, IntentError
 
 HELP = (
     'Use /learn followed by a fact safe to publish in every enabled chat on both platforms. '
@@ -103,7 +103,6 @@ def _publish_authorized(admin, body, row=None):
     return confirmation + (f' To withdraw it, use /learn forget {fact.id}.' if admin else '')
 
 
-GUARANTEE = re.compile(r'\b(?:guarantees?|guaranteed|promised|thresholds?)\b', re.I)
 SOURCE_LABEL = re.compile(r'\b(?:admin\s+)?(?:notes?|sources?|facts?)\s*#\s*\d+', re.I)
 MPE = re.compile(r'\bm\s*/?\s*p\s*/?\s*e\b')
 MPE_DEFINITION = 'M/P/E means mass, purity and endotoxin testing.'
@@ -120,6 +119,19 @@ STOP = set(
 LAB = re.compile(
     r'\b(?:purity|mass|value|reading|measured|results?|certificates?|coas?|net content|turn out|links?)\b'
 )
+
+
+def collection_note(body, collection):
+    """Require the event heading, not a shared tag or incidental mention."""
+    if not collection or BATCH.search(norm(body)):
+        return False
+    heading = re.split(r'(?<=[.!?])\s+', body, maxsplit=1)[0]
+    marker = GUARANTEE.search(heading)
+    subject = norm(heading[:marker.start()] if marker else heading)
+    subject = subject.removeprefix('for ').removeprefix('the ')
+    if marker:
+        subject = re.sub(r'\s+(?:the )?(?:vendor|had|has|included)$', '', subject)
+    return subject in (collection, collection + ' buy')
 
 
 def guarantee_only_question(text, topics):

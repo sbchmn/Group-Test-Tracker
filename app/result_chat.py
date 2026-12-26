@@ -43,6 +43,7 @@ from .result_intent import (
     TEXT_PLAN_PROMPT,
     IntentError,
     collection_filters,
+    compares_guarantee,
     interpret,
     product_words,
     select,
@@ -797,6 +798,7 @@ def _search(q, config, cat):
                     'measurements': report_answer.measurements(row, report, q),
                     'reference': f'report_{len(evidence) + 1}',
                     'batches': batch,
+                    **({'collection': q['collection']} if q.get('collection') else {}),
                     'product': product['name'],
                     'label': product['strength'],
                     'multi_unit': bool(product.get('components') or product.get('pack')),
@@ -916,7 +918,7 @@ def _report_answer(question, answer, config, *, use_model=True):
     if active.get():
         active.get().event('Retrieved published reports', evidence=data)
     compare = (answer.context['query'].get('goal') == assistant_plan.GUARANTEE_GOAL
-               or assistant_plan.compares_guarantee(norm(question)))
+               or compares_guarantee(norm(question)))
     checks = guarantees.evaluate(data) if compare else None
     if compare and active.get():
         active.get().event('Verified comparisons', checks=checks)
@@ -1192,7 +1194,7 @@ def _ask(scope, user, question, reply, choice, mentioned, preview_settings):
             pending.update(action='search', pending=True)
             if ai.get('interpret_results') or wants_findings(text) or ASSESS.search(text):
                 pending['interpret_results'] = True
-            if assistant_plan.compares_guarantee(text):
+            if compares_guarantee(text):
                 pending.update(goal=assistant_plan.GUARANTEE_GOAL, interpret_results=True)
             elif ai.get('topic'):
                 pending['goal'] = ai['topic']
@@ -1367,7 +1369,7 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
         if plan.get('topic'):
             q['goal'] = plan['topic']
         if (source == 'public_results' and len(searches) == 1 and fact_calls
-                and (q.get('name') or q.get('tags')) and assistant_plan.compares_guarantee(text)):
+                and any(q.get(k) for k in ('name', 'tags', 'collection')) and compares_guarantee(text)):
             q['goal'] = assistant_plan.GUARANTEE_GOAL
             if q.get('action') == 'compare' and not q.get('subjects') and len(q.get('tags', [])) <= 1:
                 q['action'] = 'search'
@@ -1431,6 +1433,11 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
     ):
         # Do not mix guarantees across groups. Fetch the selected batch's notes on selection.
         return _resolve(question, answer, queries, config, turn)
+    collection = None
+    if len(queries) == 1 and queries[0].get('goal') == assistant_plan.GUARANTEE_GOAL:
+        collection = queries[0].get('collection')
+    elif not searches and fact_calls and bot_facts.GUARANTEE.search(text):
+        collection = collection_filters(text, parsed, fact_calls[0][2], prior, cat).get('collection')
     fact_results = []
     for _, ident, plan in fact_calls:
         reference = assistant_plan.reference(plan, context, turn.history)
@@ -1438,7 +1445,9 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
             return _resolve(
                 question, Answer('Which earlier topic do you mean?', status='clarify'), queries, config, turn
             )
-        facts, subset = assistant_plan.facts(text, plan, cat, reference, labels, turn.limits['facts'])
+        facts, subset = assistant_plan.facts(
+            text, plan, cat, reference, labels, turn.limits['facts'], collection=collection
+        )
         fact_results.append((ident, facts, subset))
     # Take each lookup's strongest match before spending the budget on lower-ranked matches.
     notes = {}
@@ -1470,7 +1479,7 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
             if plan['action'] == 'general'
         ), None)
     empty_report_lookup = bool(answer and answer.status == 'empty' and answer.lookup)
-    if empty_report_lookup and assistant_plan.compares_guarantee(text):
+    if empty_report_lookup and compares_guarantee(text):
         return answer
     if fact_results and (not answer or (notes and unresolved_report_plan) or empty_report_lookup):
         facts = {
@@ -1479,6 +1488,8 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
             'topics': sorted({topic for _, scope, _ in fact_results for topic in scope['topics']}),
             'facts': list(notes),
         }
+        if collection:
+            facts['collection'] = collection
         goal = next((plan['topic'] for _, _, plan in fact_calls if plan.get('topic')), '')
         if goal:
             facts['goal'] = goal

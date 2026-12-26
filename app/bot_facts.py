@@ -122,6 +122,16 @@ LAB = re.compile(
 )
 
 
+def guarantee_only_question(text, topics):
+    return bool(
+        GUARANTEE.search(text)
+        and not topics
+        and not re.search(
+            r'\b(?:qualif\w*|eligible|which items|what testing|meet|met|exceed\w*|pass\w*)\b', text
+        )
+    )
+
+
 def tokens(text):
     return {word for word in re.findall(r'[a-z0-9]+', text) if len(word) > 2 and word not in STOP}
 
@@ -213,13 +223,7 @@ def lookup(text, cat, context, ai):
         action = 'fact'
     topics = {key for key, pattern in TOPICS.items() if re.search(pattern, text)}
     policy = re.search(r'\b(?:guarantees?|guaranteed|thresholds?|policy|policies|promised)\b', text)
-    guarantee_only = bool(
-        GUARANTEE.search(text)
-        and not topics
-        and not re.search(
-            r'\b(?:qualif\w*|eligible|which items|what testing|meet|met|exceed\w*|pass\w*)\b', text
-        )
-    )
+    guarantee_only = guarantee_only_question(text, topics)
     if guarantee_only:
         action = 'fact'
     # A guarantee or testing policy is never evidence of a measured result.

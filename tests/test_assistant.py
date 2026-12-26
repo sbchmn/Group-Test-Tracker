@@ -497,7 +497,7 @@ def test_report_format_failures_keep_local_results(app, reason, caplog):
         call = build.return_value.client.with_options.return_value.responses.create
         call.side_effect = [
             response('openai', 'public_results', {'action': 'search', 'interpret_results': True}),
-            result,
+            result, result,
         ]
         answer = ask('a', 'u', 'How do the T30 results from Shed GB3 look?', mentioned=True)
         assert '99.1%' in answer.text and '0.1 EU/mL' in answer.text and answer.links
@@ -567,6 +567,7 @@ def test_openai_fact_support_and_sanitized_fallback(app, caplog):
             data = {'answer': text, 'sources': cited, 'support': {'1': [1] if cited else [], '2': []}}
             call.side_effect = [
                 response('openai', 'admin_facts', {'action': 'fact'}),
+                response('openai', text=json.dumps(data)),
                 response('openai', text=json.dumps(data)),
             ]
             answer = ask('s', 'tg:1', 'When did registration close for Shed GB3?', mentioned=True)

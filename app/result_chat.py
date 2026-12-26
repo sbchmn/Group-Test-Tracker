@@ -10,6 +10,7 @@ from sqlalchemy import case
 from sqlalchemy.dialects import mysql, postgresql, sqlite
 
 from . import (
+    answer_validation,
     assistant_memory,
     assistant_plan,
     assistant_prompts,
@@ -41,6 +42,7 @@ from .result_intent import (
     REPORTS,
     TEXT_PLAN_PROMPT,
     IntentError,
+    collection_filters,
     interpret,
     product_words,
     select,
@@ -208,16 +210,15 @@ Return JSON with "answer" for claims supported by the supplied notes, "sources",
 needs a supporting note. If no note applies, leave "answer" and "sources" empty. A partial
 or empty lookup can still be followed by useful "background". Use empty strings for unused text
 fields and put each statement in just one field. The fields form one reply, so avoid repetition.
-For numerical policies, write a brief conversational introduction without numbers and put
-{supported_statements} on its own line. GTM will insert just the sentences selected in support.
-Names and identifiers with embedded digits are allowed in prose as written in the source.
+Write the complete reply in your own words in the configured voice. No templates or placeholders.
+For numerical policies put each metric beside its exact threshold and preserve the direction and units.
+For focus=guarantee include just the guarantees and their conditions. Omit unrelated testing or MOQ details.
 Use at most 1,100 characters. Avoid links, commands, mentions and angle brackets.
 """
     + BACKGROUND_GUIDANCE
 )
 
 FACT_NUMBER = re.compile(r'\d+(?:[.,]\d+)?%?')
-FACT_IDENTIFIER = re.compile(r'\b[^\W\d_]\w*\d\w*\b(?!%)')
 BACKGROUND_FORMAT = re.compile(
     r'https?://|www\.|@|[<>{}%]|^/|\b\d|\b(?:dosage|dosing|inject|our|we)\b', re.IGNORECASE
 )
@@ -230,6 +231,20 @@ def _validate_background(text):
     if len(text) > 650 or BACKGROUND_FORMAT.search(text) or bot_facts.SOURCE_LABEL.search(text):
         raise IntentError('invalid_general_answer')
     return text
+
+
+def _compose_checked(data, prompt, config, validate_reply):
+    """Regenerate once on validation errors using the same public evidence and turn budget."""
+    turn = active.get()
+    for attempt in range(2):
+        raw = _complete(json.dumps(data, ensure_ascii=False), config.get('qa_model'), prompt, config)
+        try:
+            return validate_reply(raw)
+        except IntentError as exc:
+            if attempt or not turn or turn.stats['calls'] >= turn.limits['calls'] or turn.remaining() <= 0:
+                raise
+            turn.event('Correction requested', reason=str(exc))
+            data = {**data, 'correction': str(exc)}
 
 
 def _compose_fact(question, query, notes, prior, config):
@@ -245,12 +260,11 @@ def _compose_fact(question, query, notes, prior, config):
     }
     if active.get():
         active.get().event('Retrieved public notes', evidence=data)
-    raw = _complete(
-        json.dumps(data, ensure_ascii=False),
-        config.get('qa_model'),
-        FACT_PROMPT,
-        config,
-    )
+    return _compose_checked(data, FACT_PROMPT, config,
+                            lambda raw: _validate_fact(raw, question, query, notes, config))
+
+
+def _validate_fact(raw, question, query, notes, config):
     try:
         result = json.loads(raw)
     except (TypeError, ValueError):
@@ -266,21 +280,6 @@ def _compose_fact(question, query, notes, prior, config):
     ):
         raise IntentError('invalid_fact_sources')
     cited = bot_facts.supported_text(result, notes)
-    source = 'model synthesis'
-    if active.get() and active.get().requests and sources and (FACT_NUMBER.search(answer) or '{' in answer):
-        # Keep numerical policies with their original metric, operator and condition.
-        # Only extract sentences after validating all note and sentence references.
-        prose = answer.replace('{supported_statements}', '').strip()
-        if '{' in prose or '}' in prose:
-            raise IntentError('invalid_note_support')
-        known_identifiers = set(FACT_IDENTIFIER.findall(cited))
-        quantities = FACT_IDENTIFIER.sub(lambda match: '' if match[0] in known_identifiers else match[0], prose)
-        if FACT_NUMBER.search(quantities):
-            answer = cited
-            source = 'GTM inserted model-selected note wording'
-        elif '{supported_statements}' in answer:
-            answer = answer.replace('{supported_statements}', cited)
-            source = 'GTM inserted model-selected note wording'
     answer = ' '.join(answer.split())
     try:
         background = _validate_background(result.get('background', ''))
@@ -298,7 +297,7 @@ def _compose_fact(question, query, notes, prior, config):
             or re.search(r'\b(?:microbial|potency)\b', answer, re.IGNORECASE)
         )
     ):
-        return bot_facts.MPE_DEFINITION, [], 'GTM terminology'
+        raise IntentError('invalid_fact_terminology')
     if not answer and not sources:
         return background or None, [], 'model guidance'
     if not answer:
@@ -307,10 +306,11 @@ def _compose_fact(question, query, notes, prior, config):
         raise IntentError('missing_fact_sources')
     if len(answer) > 1100:
         raise IntentError('fact_answer_too_long')
-    if re.search(r'https?://|www\.|@|[<>]|^/', answer, re.IGNORECASE):
+    if re.search(r'https?://|www\.|@|[<>{}]|^/', answer, re.IGNORECASE):
         raise IntentError('disallowed_fact_format')
     if bot_facts.SOURCE_LABEL.search(answer):
         raise IntentError('visible_fact_source')
+    focused = ''
     if query.get('focus') == 'guarantee':
         if not bot_facts.GUARANTEE.search(cited) and '%' not in cited:
             raise IntentError('unrelated_fact_detail')
@@ -320,22 +320,14 @@ def _compose_fact(question, query, notes, prior, config):
             re.search(condition, answer, re.IGNORECASE)
         ):
             raise IntentError('incorrect_guarantee_condition')
-        for threshold, metric in re.findall(
-            r'(\d+(?:\.\d+)?%) (?:or greater |or higher )?([a-z]+)\b', cited, re.IGNORECASE
-        ):
-            if metric.casefold() in {'and', 'or', 'of', 'for', 'to'}:
-                continue
-            if not re.search(
-                rf'(?<![.\d]){re.escape(threshold)} (?:or greater |or higher )?{metric}\b'
-                rf'|\b{metric}\b[^.?!%\d]{{0,40}}{re.escape(threshold)}',
-                answer,
-                re.IGNORECASE,
-            ):
-                raise IntentError('incorrect_guarantee_metric')
+        focused = ' '.join(applicable.values())
+        if re.search(r'\btesting\b', answer, re.I) and not re.search(r'\btesting\b', focused, re.I):
+            raise IntentError('unrelated_fact_detail')
         cited += ' ' + ' '.join(query['tags'])
+    answer_validation.policy(answer, cited, focused)
     if set(FACT_NUMBER.findall(answer)) - set(FACT_NUMBER.findall(cited)):
         raise IntentError('unsupported_fact_number')
-    return '\n\n'.join(filter(None, (answer, background))), list(dict.fromkeys(sources)), source
+    return '\n\n'.join(filter(None, (answer, background))), list(dict.fromkeys(sources)), 'model synthesis'
 
 
 def _ai_fallback(config, operation, exc, *, retry=None):
@@ -380,6 +372,8 @@ def _ai_fallback(config, operation, exc, *, retry=None):
 
 
 def _fact_answer(question, query, notes, prior, config, *, optional=False):
+    if bot_facts.guarantee_only_question(norm(question), query['topics']):
+        query = {**query, 'focus': 'guarantee'}
     try:
         text, cited, source = _compose_fact(question, query, notes, prior, config)
         if text is None:
@@ -413,7 +407,7 @@ def _fact_answer(question, query, notes, prior, config, *, optional=False):
 def _description(q):
     parts = [
         q.get(k)
-        for k in ('brand', 'name', 'form', 'strength', 'vendor', 'title', 'discovery', 'lot', 'date', 'report')
+        for k in ('brand', 'name', 'form', 'strength', 'vendor', 'title', 'discovery', 'collection', 'lot', 'date', 'report')
     ]
     parts.extend(q.get('tags', []))
     if q.get('pack'):
@@ -466,10 +460,11 @@ def _lookup(q, cat):
     if q.get('omit_ids'):
         rows = rows.filter(~PublicResult.id.in_(q['omit_ids']))
     phrase = q.get('discovery')
-    if phrase:
+    collection = q.get('collection')
+    if phrase or collection:
         # A bound literal narrows the public query. Recheck whole tokens in
         # Python to keep punctuation and boundaries consistent across dialects.
-        token = max(phrase.split(), key=len)
+        token = max((phrase or collection).split(), key=len)
         rows = rows.filter(
             db.or_(
                 PublicResult.title.ilike(f'%{token}%'),
@@ -479,6 +474,9 @@ def _lookup(q, cat):
     results = []
     for row in rows:
         labels = tags(row)
+        if collection and not (contains(norm(row.title), collection)
+                               or any(norm(label) == collection for label in labels.values())):
+            continue
         product = cat.record(row.title, list(labels.values()), row.id)
         if phrase:
             title = product_words(row.title)
@@ -666,6 +664,7 @@ def _search(q, config, cat):
             'options',
             'title',
             'discovery',
+            'collection',
             'selection',
             'subjects',
         )
@@ -881,12 +880,18 @@ GENERAL_PROMPT = (
 
 def _general_answer(question, ai, prior, config):
     data = {'question': question, 'prior_topics': prior.get('topics', []), 'prior_goal': prior.get('goal', '')}
-    try:
-        raw = _complete(json.dumps(data), config.get('qa_model'), GENERAL_PROMPT, config)
-        result = json.loads(raw)
-        text = _validate_background(result['answer'])
-        if not text:
+
+    def validate_reply(raw):
+        try:
+            result = json.loads(raw)
+        except (TypeError, ValueError):
+            raise IntentError('invalid_general_answer') from None
+        if not isinstance(result, dict) or not (text := _validate_background(result.get('answer'))):
             raise IntentError('invalid_general_answer')
+        return text, result
+
+    try:
+        text, result = _compose_checked(data, GENERAL_PROMPT, config, validate_reply)
     except assistant_tools.MoreEvidence:
         raise
     except Exception as exc:
@@ -918,34 +923,30 @@ def _report_answer(question, answer, config, *, use_model=True):
     summary, cited = '', []
     if use_model:
         try:
-            raw = _complete(
-                json.dumps(
-                    {'question': question, **data, 'notes': bot_facts.sentences(data['notes']),
-                     **({'verified_comparisons': checks} if compare else {})}, ensure_ascii=False
-                ),
-                config.get('qa_model'),
-                report_answer.PROMPT,
-                config,
-            )
+            payload = {'question': question, **data, 'notes': bot_facts.sentences(data['notes'])}
             if compare:
-                # The model may choose presentation, never a verdict or numeric result.
-                summary = json.loads(raw).get('answer', '')
-            else:
-                summary, cited = report_answer.interpret(raw, data)
+                payload['verified_comparisons'] = checks
+            summary, cited = _compose_checked(
+                payload, report_answer.PROMPT, config,
+                lambda raw: report_answer.interpret(raw, data, checks=checks),
+            )
         except assistant_tools.MoreEvidence:
             raise
         except Exception as exc:
             _ai_fallback(config, 'public_report_answer', exc)
-    source = 'model synthesis with published readings' if summary else 'GTM report fallback'
-    if compare:
-        summary, cited = guarantees.render(checks, playful=summary == 'playful')
-        source = 'GTM verified comparison' if checks else 'GTM criteria unavailable'
-    elif not summary:
-        summary = report_answer.fallback_explanation(data['reports'])
-    return _with_report_summary(answer, data, summary, cited, config, reply_source=source)
+    source = 'model synthesis'
+    standalone = bool(summary and (checks or report_answer.complete_readings(summary, data['reports'])))
+    if not summary:
+        if compare:
+            summary, cited = guarantees.render(checks)
+            source = 'GTM verified comparison' if checks else 'GTM criteria unavailable'
+        else:
+            summary = report_answer.fallback_explanation(data['reports'])
+            source = 'GTM report fallback'
+    return _with_report_summary(answer, data, summary, cited, config, reply_source=source, standalone=standalone)
 
 
-def _with_report_summary(answer, data, summary, cited, config, *, reply_source):
+def _with_report_summary(answer, data, summary, cited, config, *, reply_source, standalone=False):
     fresh = _answer(config=config, **answer.lookup)
     if (
         fresh.text != answer.text
@@ -954,11 +955,15 @@ def _with_report_summary(answer, data, summary, cited, config, *, reply_source):
         or report_answer.evidence(fresh) != data
     ):
         return Answer('The published information changed while I was answering. Please ask again.')
-    if summary and len(summary) + len(answer.text) <= 1998:
+    if summary and (standalone or len(summary) + len(answer.text) <= 1998):
         if cited:
             answer.context['report_sources'] = cited
         answer.lookup['report_digest'] = report_answer.digest(data)
-        answer.text = summary + '\n\n' + answer.text
+        if standalone:
+            answer.lookup['composed_digest'] = report_answer.digest(summary)
+            answer.text = summary
+        else:
+            answer.text = summary + '\n\n' + answer.text
         answer.reply_source = reply_source
     return answer
 
@@ -1111,7 +1116,7 @@ def _ask(scope, user, question, reply, choice, mentioned, preview_settings):
             'explicit': parsed,
             'prior': {
                 k: prior[k] for k in (
-                    'name', 'strength', 'form', 'report', 'action', 'topics', 'tags', 'pending', 'goal',
+                    'name', 'strength', 'form', 'report', 'action', 'topics', 'tags', 'collection', 'pending', 'goal',
                 ) if k in prior
             },
         }
@@ -1173,7 +1178,8 @@ def _ask(scope, user, question, reply, choice, mentioned, preview_settings):
         if not answer.context and (
             answer.status == 'clarify' or turn.requests or ai.get('action') == 'clarify'
         ):
-            pending = {k: prior[k] for k in ('name', 'strength', 'tags', 'report') if k in prior}
+            collection = collection_filters(text, parsed, ai, prior, cat)
+            pending = collection or {k: prior[k] for k in ('name', 'strength', 'tags', 'report') if k in prior}
             if len(parsed['hits']) == 1 and len(parsed['hits'][0]['names']) == 1:
                 item = parsed['hits'][0]
                 pending['name'] = item['names'][0]
@@ -1181,7 +1187,7 @@ def _ask(scope, user, question, reply, choice, mentioned, preview_settings):
                 if item.get('strength'):
                     pending['strength'] = item['strength']
             labels = assistant_plan.tags_for(text, ai, prior)
-            if labels:
+            if labels and not collection:
                 pending['tags'] = labels
             pending.update(action='search', pending=True)
             if ai.get('interpret_results') or wants_findings(text) or ASSESS.search(text):
@@ -1266,7 +1272,7 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config, *, re
         query.get('action') == 'list'
         and not query.get('all')
         and not any(
-            query.get(k) for k in ('name', 'tags', 'title', 'discovery', 'options', 'components', 'selection')
+            query.get(k) for k in ('name', 'tags', 'title', 'discovery', 'collection', 'options', 'components', 'selection')
         )
     ):
         query = {}
@@ -1361,7 +1367,7 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
         if plan.get('topic'):
             q['goal'] = plan['topic']
         if (source == 'public_results' and len(searches) == 1 and fact_calls
-                and q.get('name') and assistant_plan.compares_guarantee(text)):
+                and (q.get('name') or q.get('tags')) and assistant_plan.compares_guarantee(text)):
             q['goal'] = assistant_plan.GUARANTEE_GOAL
             if q.get('action') == 'compare' and not q.get('subjects') and len(q.get('tags', [])) <= 1:
                 q['action'] = 'search'
@@ -1511,6 +1517,7 @@ def _guard_searches(turn, queries, answer):
                 'displayed',
                 'omit_ids',
                 'discovery',
+                'collection',
                 'form',
                 'pack',
                 'brand',
@@ -1552,7 +1559,7 @@ def _recheck(answer, config):
 def _unconfirmed_product_query(query):
     return bool(query.get('discovery')) and not any(query.get(key) for key in (
         'name', 'tags', 'tag_id', 'strength', 'report', 'finding', 'displayed',
-        'selection', 'vendor', 'date', 'lot', 'all',
+        'selection', 'vendor', 'date', 'lot', 'collection', 'all',
     ))
 
 

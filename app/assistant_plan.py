@@ -7,7 +7,9 @@ from .assistant_runtime import active
 from .models import PublicResult, Tag
 from .peptides import AMOUNT, BATCH, amount, contains, norm
 from .product_index import VISIBLE, eligible
-from .result_intent import FILTERS, REPORTS, batch_inventory, product_words, select
+from .result_intent import (
+    ALL_BATCHES, FILTERS, REPORTS, batch_inventory, collection_filters, product_words, select,
+)
 
 
 GUARANTEE_GOAL = 'Compare the published readings with the applicable guarantees'
@@ -37,7 +39,9 @@ def resume_subject(text, parsed, plan, history, turn):
                           or hit['strength'] and hit['strength'] != previous.get('strength')):
             continue
         matches.append((index, previous))
-    if not matches or returning and len({tuple(s.get('tags', [])) for _, s in matches}) != 1:
+    if not matches or returning and len({
+        (tuple(s.get('tags', [])), s.get('collection')) for _, s in matches
+    }) != 1:
         return plan
     if len(turn.requests) > 1 or plan.get('action') not in ('search', 'correction', 'latest', 'list'):
         return plan
@@ -57,8 +61,18 @@ def resume_lookup(text, parsed, plan, context, turn):
     if plan.get('history_index', 1) != 1 or plan.get('action') == 'unrelated':
         return plan
     hits = parsed['hits']
-    comparison = len(hits) == 1 and compares_guarantee(text) and (
-        len(BATCH.findall(text)) == 1 or not BATCH.search(text) and prior.get('tags')
+    batches = BATCH.findall(text)
+    policy_followup = (
+        not batches and prior.get('focus') == 'guarantee' and prior.get('tags')
+        and not any(plan.get(k) for k in ('terms', 'batch', 'tags', 'vendor', 'date'))
+        and re.search(r'\b(?:these|those|that|they|it)\b', text)
+    )
+    batch_comparison = (
+        not hits and (len(batches) == 1 or policy_followup)
+        and plan.get('result_scope') in ('batch', 'product', 'tag_pages', None)
+    )
+    comparison = compares_guarantee(text) and (
+        batch_comparison or len(hits) == 1 and (len(batches) == 1 or not batches and prior.get('tags'))
     )
     follow = False
     if not hits and prior.get('name') and (prior.get('pending') or prior.get('interpret_results')):
@@ -90,8 +104,9 @@ def resume_lookup(text, parsed, plan, context, turn):
         sources.append('admin_facts')
     # Discard incompatible native calls rather than send a report as the output
     # of a request for directory links. The composer receives the verified evidence.
+    scope = 'batch' if comparison and batch_comparison else 'product'
     corrected = {
-        'action': 'search', 'result_scope': 'displayed' if displayed else 'product', 'lookups': sources,
+        'action': 'search', 'result_scope': 'displayed' if displayed else scope, 'lookups': sources,
         'continuation': follow, 'interpret_results': True, 'topic': goal,
     }
     if comparison:
@@ -199,6 +214,9 @@ def compile_query(text, parsed, plan, cat, context, source):
         return {'ask': 'Which product, report or batch do you mean?'}
     if scope == 'tag_pages':
         return _page_query(text, plan, prior)
+    collection = collection_filters(text, parsed, plan, prior, cat)
+    if collection:
+        scope = 'product'
     tags = tags_for(text, plan, prior)
     if scope == 'catalog':
         if parsed['hits'] or tags or plan.get('terms') or plan.get('alias') or AMOUNT.search(text):
@@ -209,6 +227,9 @@ def compile_query(text, parsed, plan, cat, context, source):
             return {'ask': 'Which batch should I use?'}
         if len(tags) > 1 and action != 'compare':
             return {'ask': 'Which batch should I use?'}
+        if (not tags and plan.get('continuation') and prior.get('focus') == 'guarantee'
+                and compares_guarantee(text) and not collection):
+            tags = prior.get('tags', [])
         q = batch_inventory(scope, tags, context, listing)
         if 'ask' in q:
             return q
@@ -217,6 +238,8 @@ def compile_query(text, parsed, plan, cat, context, source):
         if not ids:
             return {'ask': 'Which published report should I use?'}
         q = {'displayed': ids, 'inventory': True}
+        if prior.get('collection'):
+            q['collection'] = prior['collection']
     else:
         follow = (
             plan.get('continuation')
@@ -232,9 +255,17 @@ def compile_query(text, parsed, plan, cat, context, source):
         for key in plan.get('clear', []) + plan.get('replace', []):
             if key in FILTERS:
                 q.pop(key, None)
-        if tags:
+        if collection:
+            q = collection
+        elif tags:
+            q.pop('collection', None)
             q['tags'] = tags
             q.pop('selection', None)
+        elif ALL_BATCHES.search(text):
+            for key in ('collection', 'tags', 'selection', 'vendor'):
+                q.pop(key, None)
+        elif 'tags' in plan.get('clear', []) + plan.get('replace', []):
+            q.pop('collection', None)
         hits = parsed['hits']
         subjects = [norm(t) for t in plan.get('subjects', [])]
         spans = [norm(item['span']) for item in plan.get('compounds', [])]
@@ -295,6 +326,9 @@ def compile_query(text, parsed, plan, cat, context, source):
             else:
                 q.update(products[0])
             q.update({k: parsed[k] for k in ('form', 'pack') if parsed[k]})
+        elif collection:
+            if not q.get('name'):
+                q['inventory'] = True
         elif plan.get('terms') or plan.get('alias'):
             # Accept an exact, bounded product span. Do not parse surrounding language.
             terms = [norm(t) for t in [plan.get('alias', ''), *plan.get('terms', [])]]
@@ -321,7 +355,7 @@ def compile_query(text, parsed, plan, cat, context, source):
                 and re.findall(r'\d+', expansion) == re.findall(r'\d+', span)
             ):
                 q['proposal'] = expansion
-        elif not q.get('name') and not q.get('discovery') and not q.get('selection'):
+        elif not any(q.get(k) for k in ('name', 'discovery', 'collection', 'selection')):
             return {'ask': 'Which product should I look up?'}
         strength = norm(plan.get('strength', ''))
         if strength and not AMOUNT.fullmatch(strength):

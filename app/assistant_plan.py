@@ -8,17 +8,12 @@ from .models import PublicResult, Tag
 from .peptides import AMOUNT, BATCH, amount, contains, norm
 from .product_index import VISIBLE, eligible
 from .result_intent import (
-    ALL_BATCHES, FILTERS, REPORTS, batch_inventory, collection_filters, product_words, select,
+    ALL_BATCHES, FILTERS, REPORTS, SALE, batch_inventory, collection_filters, compares_guarantee,
+    product_words, select,
 )
 
 
 GUARANTEE_GOAL = 'Compare the published readings with the applicable guarantees'
-
-
-def compares_guarantee(text):
-    return bool(bot_facts.GUARANTEE.search(text) and re.search(
-        r'\b(?:compar\w*|against|versus|vs|meet|met|exceed\w*|pass\w*|fail\w*|stack up|measure up)\b', text
-    ))
 
 
 def resume_subject(text, parsed, plan, history, turn):
@@ -71,8 +66,10 @@ def resume_lookup(text, parsed, plan, context, turn):
         not hits and (len(batches) == 1 or policy_followup)
         and plan.get('result_scope') in ('batch', 'product', 'tag_pages', None)
     )
+    named_sale = not batches and len(hits) <= 1 and (SALE.search(text) or prior.get('collection'))
     comparison = compares_guarantee(text) and (
-        batch_comparison or len(hits) == 1 and (len(batches) == 1 or not batches and prior.get('tags'))
+        named_sale or batch_comparison
+        or len(hits) == 1 and (len(batches) == 1 or not batches and prior.get('tags'))
     )
     follow = False
     if not hits and prior.get('name') and (prior.get('pending') or prior.get('interpret_results')):
@@ -93,7 +90,7 @@ def resume_lookup(text, parsed, plan, context, turn):
         if (
             len(requested) > 1 or 'public_certificates' in requested
             or re.search(r'\b(?:links?|pages?)\b', text)
-            or (plan.get('action') == 'search' and not requested and not plan.get('result_scope'))
+            or (not named_sale and plan.get('action') == 'search' and not requested and not plan.get('result_scope'))
         ):
             return plan
     if comparison and not BATCH.search(text):
@@ -110,6 +107,8 @@ def resume_lookup(text, parsed, plan, context, turn):
         'continuation': follow, 'interpret_results': True, 'topic': goal,
     }
     if comparison:
+        if named_sale:
+            corrected['terms'] = plan.get('terms', []) + plan.get('tags', [])
         for key in ('vendor', 'date', 'report'):
             if plan.get(key):
                 corrected[key] = plan[key]
@@ -409,12 +408,12 @@ def compile_query(text, parsed, plan, cat, context, source):
     return q
 
 
-def facts(text, plan, cat, context, labels, limit):
+def facts(text, plan, cat, context, labels, limit, *, collection=None):
     """Rank indexed notes for both fact-only and mixed lookups, regardless of sentence order."""
     prior = context.get('query', {})
     general = plan.get('fact_scope') == 'general'
     tags = []
-    if not general:
+    if not general and not collection:
         tags = tags_for(text, plan, prior)
         if labels and (not tags or all(BATCH.fullmatch(t) for t in tags)):
             tags = sorted({norm(t) for t in labels})
@@ -423,7 +422,9 @@ def facts(text, plan, cat, context, labels, limit):
 
     hints = {norm(t) for t in plan.get('terms', []) if contains(text, norm(t))}
     subject = ' '.join(sorted(hints)) if general and hints else text
-    if plan.get('topic') == GUARANTEE_GOAL:
+    if collection:
+        subject = collection
+    elif plan.get('topic') == GUARANTEE_GOAL:
         subject += ' guarantee guaranteed guarantees'
     terms, variants = bot_facts.search_terms(subject)
     semantic = {
@@ -447,6 +448,8 @@ def facts(text, plan, cat, context, labels, limit):
             if row.id in seen:
                 continue
             body = norm(row.body)
+            if collection and not bot_facts.collection_note(row.body, collection):
+                continue
             if general and BATCH.search(body):
                 continue
             if batch and batch not in BATCH.findall(body):
@@ -458,6 +461,8 @@ def facts(text, plan, cat, context, labels, limit):
             score = len(terms & words) + len(semantic & words) + 2 * sum(contains(body, t) for t in hints)
             score += 0.75 * len(variants & words)
             score += 2 * exact + (row.id in previous)
+            if collection and bot_facts.GUARANTEE.search(body):
+                score += 2
             if topics and not batch:
                 normalized = bot_facts.MPE.sub('m/p/e', body)
                 score += any(re.search(bot_facts.TOPICS[t], normalized) for t in topics)
@@ -467,7 +472,7 @@ def facts(text, plan, cat, context, labels, limit):
                 ranked.sort(reverse=True)
                 del ranked[limit:]
     notes = {key: body for _, key, body in ranked}
-    if not notes and previous and not batches:
+    if not notes and previous and not batches and not collection:
         notes = bot_facts.notes_for(sorted(previous)[:limit])
     return {
         'action': 'fact',

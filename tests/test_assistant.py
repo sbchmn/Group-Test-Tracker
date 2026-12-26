@@ -516,6 +516,8 @@ def test_strict_report_support_and_fences():
     data = {'notes': {7: 'Registration ended Friday.', 8: 'Another note.'}, 'reports': []}
     fmt = openai_format(data['notes'])
     assert fmt['schema']['properties']['support']['required'] == ['7', '8']
+    assert fmt['schema']['properties']['sources']['items']['enum'] == [7, 8]
+    assert fmt['schema']['properties']['support']['properties']['7']['items'] == {'type': 'integer'}
     payload = {'answer': 'Registration ended Friday.', 'sources': [7], 'support': {'7': [1], '8': []}}
     raw = json.dumps(payload)
     assert interpret('```json\n' + raw + '\n```', data) == (payload['answer'], [7])

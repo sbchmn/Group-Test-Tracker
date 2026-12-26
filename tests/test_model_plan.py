@@ -1403,3 +1403,213 @@ def test_named_sale_policy_followup_ignores_similar_notes_and_stale_batch(app):
         assert 'Purity missed (97.2% vs ≥99%)' in follow.text
         assert 'Fill met (97.00% vs ≥95%)' in follow.text
         assert follow.context['report_sources'] == [1]
+
+
+@pytest.fixture
+def sale_policies(app):
+    admin = User.query.one()
+    for body in (
+        'Unrelated public note.',
+        '$65 and under group buy. Vendor guarantees are >98% Purity and >90% Fill. '
+        'Opened 12/24/2026 and Closes 01/01/2027. Testing included in cost is M/P/E with LCMS, '
+        'and a M/P Variance Vial.',
+        'Shed Group Buy #6 (GB#6). Vendor YuanTai(YT), guarantees >/= 98% Purity and >/= 90% Fill. '
+        'Testing included in cost is M/P at Nexora Labs (with LCMS and 2 variance vials) '
+        'and Endos at BT Labs. Closed 12/12/2026.',
+        'Shed Flashy Flash buy. Vendor guarantees >/= 98% purity and >/= 90% fill. '
+        'Testing included: R20 M/P/E, T30 M/P/E with a M/P Variance Vial. Closed 10/21/2026.',
+    ):
+        publish(admin, body)
+
+
+@pytest.mark.parametrize('path', ['offline', 'action_only', 'general', 'native', 'mixed'])
+def test_telegram_sale_policy_isolated_on_fallback(sale_policies, path):
+    from app.telegram_result_chat import handle
+
+    mention = '@shed_admin_bot'
+    message = {
+        'chat': {'id': -100, 'type': 'supergroup'},
+        'text': mention + ' what are the guarantees for Shed Flashy Flash?',
+        'entities': [{'type': 'mention', 'offset': 0, 'length': len(mention)}],
+    }
+    config = {'qa_enabled': 'true', 'telegram_bot_username': 'shed_admin_bot',
+              'builtin_publicresults_allow_non_private': 'true'}
+    plan = response('openai', 'admin_facts', {'action': 'fact', 'terms': ['guarantees']})
+    if path == 'mixed':
+        plan = together(search(result_scope='batch'), plan)
+    elif path == 'offline':
+        plan = TimeoutError()
+    elif path == 'action_only':
+        plan = response('openai', text='{"action":"fact"}')
+    elif path == 'general':
+        plan = response('openai', text='{"action":"general","topic":"guarantees"}')
+    with (
+        patch('app.result_chat.build_provider') as build,
+        patch('app.telegram_result_chat.send_telegram_interactive_message', return_value=7) as send,
+    ):
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [plan, TimeoutError()]
+        assert handle(message, {'id': 1}, config, None)
+        assert send.call_args.args[1] == 'Vendor guarantees >/= 98% purity and >/= 90% fill.'
+        query = send.call_args.kwargs['continuation']['context']['query']
+        assert query['facts'] == query['cited'] == [4]
+        assert query['collection'] == 'shed flashy flash'
+        if path != 'offline':
+            supplied = str(call.call_args.kwargs['input'])
+            assert 'Shed Flashy Flash buy' in supplied
+            assert 'YuanTai' not in supplied and 'under group buy' not in supplied
+
+
+@pytest.mark.parametrize('offline', [False, True])
+def test_guarantee_fallback_replaces_prior_sale_and_never_borrows_other_limits(sale_policies, offline):
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+
+        def ask_policy(question, reply=None):
+            if offline:
+                call.side_effect = [TimeoutError()]
+            else:
+                call.side_effect = [
+                    response('openai', 'admin_facts', dict(action='fact', continuation=True, tags=['GB#6'])),
+                    TimeoutError(),
+                ]
+            return ask('s', 'u', question, reply=reply, mentioned=True)
+
+        numbered = ask_policy('What are the guarantees for Shed GB6?')
+        assert numbered.context['query']['cited'] == [3]
+        remember('s', 1, numbered)
+        sale = ask_policy('What are the guarantees for Shed Flashy Flash?', 1)
+        assert sale.context['query']['cited'] == [4] and 'YuanTai' not in sale.text
+        remember('s', 2, sale)
+        other = ask_policy('What are the guarantees for the $65 and under group buy?', 2)
+        assert other.context['query']['cited'] == [2]
+        assert other.text == 'Vendor guarantees are >98% Purity and >90% Fill.'
+        remember('s', 3, other)
+        missing = ask_policy('What are the guarantees for Summer Flash?', 3)
+        assert '%' not in missing.text and not missing.context['query']['facts']
+        assert ask_policy('What were the guarantees for that buy?', 2).context['query']['cited'] == [4]
+
+
+def test_named_sale_policy_rejects_other_buy_citation_and_retries_with_same_note(sale_policies):
+    answer = 'Shed Flashy Flash guaranteed at least 98% purity and at least 90% fill.'
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', text='{"action":"fact"}'),
+            response('openai', text=json.dumps(dict(
+                answer='YuanTai guaranteed 98% purity and 90% fill.', sources=[3], support={'3': [2]},
+            ))),
+            response('openai', text=json.dumps(dict(answer=answer, sources=[4], support={'4': [2]}))),
+        ]
+        result = ask('s', 'u', 'What are the guarantees for Shed Flashy Flash?', mentioned=True)
+        assert result.text == answer
+        assert result.context['query']['cited'] == [4]
+        payload = json.loads(call.call_args.kwargs['input'])
+        assert payload['correction'] == 'invalid_fact_sources'
+        assert payload['collection'] == 'shed flashy flash'
+        assert list(payload['notes']) == ['4']
+        remember('s', 1, result)
+        call.side_effect = [TimeoutError()]
+        followup = ask('s', 'u', 'What were their guarantees?', reply=1)
+        assert followup.context['query']['cited'] == [4]
+
+
+@pytest.mark.parametrize('question,parallel', [
+    ('What about retatrutide?', True),
+    ('And R20?', False),
+    ('How did the Reta look?', True),
+    ('What about the retatrutide results from that buy?', True),
+])
+def test_product_switch_keeps_verified_sale_comparison(sale_policies, question, parallel):
+    from app.assistant_plan import GUARANTEE_GOAL
+
+    tirz = PublicResult(title='T30 - Shed Flashy Flash', created_by=1, item_results=[
+        {'name': 'Purity', 'result': '99.84%'}, {'name': 'Net Content', 'result': '31.27 mg'},
+    ])
+    reta = PublicResult(title='Reta 20mg - Shed Flashy Flash', created_by=1, item_results=[
+        {'name': 'Purity', 'result': '99.8 %'}, {'name': 'Net Content', 'result': '20.8 mg (103.9 %)'},
+    ])
+    db.session.add_all([tirz, reta, PublicResult(title='Reta 20mg - Black Friday Flash', created_by=1)])
+    db.session.commit()
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [search(), TimeoutError()]
+        first = ask('s', 'u', 'Did the T30 from Shed Flashy Flash meet the guarantees?', mentioned=True)
+        assert first.context['report_sources'] == [4]
+        remember('s', 1, first)
+        plan = search(interpret_results=True)
+        if parallel:
+            plan = together(
+                search(interpret_results=True, terms=['retatrutide'], tags=['shed flashy flash'],
+                       topic='compare retatrutide readings with applicable guarantees for the named Flash sale'),
+                response('openai', 'admin_facts', dict(
+                    action='fact', result_scope='tag_pages', terms=['shed flashy flash'],
+                    semantic_terms=['guarantee', 'criteria'], topic='guarantees for the named Flash sale',
+                )),
+            )
+        draft = 'Purity passed at 99.8% vs ≥98%. Fill cleared the bar at 103.90% vs ≥90%.'
+        call.side_effect = [plan, response('openai', text=json.dumps(dict(
+            answer=draft, sources=[4], support={'4': [2]},
+        ))) if parallel else TimeoutError()]
+        result = ask('s', 'u', question, mentioned=True)
+        assert result.context['ids'] == [reta.id]
+        query = result.context['query']
+        assert query['goal'] == GUARANTEE_GOAL
+        assert query['note_ids'] == result.context['report_sources'] == [4]
+        assert query['collection'] == 'shed flashy flash' and query.get('strength') != '30 mg'
+        if parallel:
+            assert result.text == draft
+            assert result.reply_source == 'model synthesis'
+        else:
+            assert 'Fill met (103.90% vs ≥90%)' in result.text
+        evidence = str(call.call_args.kwargs['input'])
+        assert 'verified_comparisons' in evidence and 'YuanTai' not in evidence
+        assert 'Black Friday' not in evidence and '31.27' not in evidence
+        remember('s', 2, result)
+        call.side_effect = [search(interpret_results=False)]
+        raw = ask('s', 'u', 'Just the raw T30 results?', mentioned=True)
+        assert raw.context['query'].get('goal') != GUARANTEE_GOAL
+        assert 'report_sources' not in raw.context
+
+
+@pytest.mark.parametrize('retry', [False, True])
+def test_plain_findings_exclude_incidental_policy_lookup(sale_policies, retry):
+    from app.routes import apply_tags_to_record
+
+    row = PublicResult(title='T30 - Shed Flashy Flash 10/2026', created_by=1, item_results=[
+        {'name': 'Identity', 'result': 'Tirzepatide'},
+        {'name': 'Net Content', 'result': '31.27 mg'},
+        {'name': 'Purity', 'result': '99.84%'},
+        {'name': 'Endotoxin', 'result': '<0.05 EU/ml'},
+    ])
+    db.session.add(row)
+    apply_tags_to_record(row, 'Tirz, Flash, M/P')
+    db.session.commit()
+    plan = together(
+        search(compounds=[dict(name='tirzepatide', span='30 mg')], include_variants=True,
+               interpret_results=True, strength='30 mg', tags=['Flashy Flash'], terms=['Flashy Flash'],
+               topic='Find T30 results for Flashy Flash'),
+        response('openai', 'admin_facts', dict(
+            action='general', result_scope='product', terms=['Flashy Flash', 'T30'],
+            semantic_terms=['T30', 'result code', 'test label'], topic='Interpret T30 meaning for Flashy Flash lookup',
+        )),
+    )
+    draft = ('Tirzepatide brought a little extra. Net content was 31.27 mg. '
+             'Purity was 99.84%. Endotoxin was less than 0.05 EU/mL.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        invalid = response('openai', text=json.dumps(dict(answer=draft, sources=[58], support={})))
+        call.side_effect = [plan, *([invalid] if retry else []), compose(draft)]
+        trace = {}
+        result = ask('s', 'u', 'What were the T30 results for Flashy Flash?', mentioned=True, trace=trace)
+        assert result.context['ids'] == [row.id]
+        assert result.context['query']['note_ids'] == []
+        assert result.reply_source == 'model synthesis' and result.text == draft
+        assert result.links and trace['usage']['fallbacks'] == 0
+        assert call.call_count == 2 + int(retry)
+        for request in call.call_args_list[1:]:
+            data = request.kwargs
+            assert 'Vendor guarantees' not in str(data['input'])
+            assert data['text']['format']['schema']['properties']['sources']['maxItems'] == 0
+        if retry:
+            assert json.loads(call.call_args.kwargs['input'])['correction'] == 'invalid_report_sources'

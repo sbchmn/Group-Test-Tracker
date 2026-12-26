@@ -24,6 +24,8 @@ in a joke, hypothetical or personal anecdote does not by itself request a report
 
 Choose tools by the user's intent:
 - public_results for published readings, report availability, or interpreting a specific report.
+  For results alone use just public_results. GTM resolves product codes and sale names during lookup.
+  Add admin_facts only when the user also needs local information or a guarantee comparison.
 - public_certificates for certificate availability or links. Do not request file contents.
 - admin_facts for local terms, policies, history, events or facts about the assistant. Treat
   matches_public_note_vocabulary as a lead. Put exact subject phrases in terms and related concepts
@@ -81,9 +83,8 @@ Proximity is not evidence of a relationship. Do not infer that separate statemen
 If evidence is missing or conflicts, say what cannot be determined. Never invent a result or a source.
 Use plain conversational language. Never display IDs, citations or source labels in the answer.
 Include internal JSON fields "sources" (integer note IDs used) and "support" (map each cited ID to
-the 1-based sentence numbers supporting your claims, including conditions). For example, if only
-sentence 2 of note 8 is relevant, return "sources":[8],"support":{"8":[2]}. If no notes are used,
-return "sources":[],"support":{}. Use only actual GTM evidence, not the example.
+the 1-based sentence numbers supporting your claims, including conditions). Never cite reports,
+measurements or tool calls as notes. If no notes are supplied, return "sources":[],"support":{}.
 """
 
 
@@ -379,6 +380,25 @@ def compares_guarantee(text):
     return bool(GUARANTEE.search(text) and COMPARISON.search(text))
 
 
+def _without_products(text, hits):
+    rest = text
+    for hit in hits:
+        pattern = r'(?<!\w)' + re.escape(hit['span']) + r'(?:\s*\d+(?:\.\d+)?(?:\s*mg)?)?(?!\w)'
+        rest = re.sub(pattern, ' ', rest)
+    return ' '.join(rest.split())
+
+
+def findings_only(text, parsed, query):
+    """Only suppress notes when the resolved subjects account for the entire request."""
+    if not wants_findings(text) or GUARANTEE.search(text):
+        return False
+    rest = _without_products(text, parsed['hits'])
+    for subject in [query.get('collection'), *query.get('tags', [])]:
+        if subject:
+            rest = re.sub(r'(?<!\w)' + re.escape(subject) + r'(?!\w)', ' ', rest)
+    return set(rest.split()) <= SEARCH_WORDS
+
+
 def _collection_scope(text, parsed, plan, prior, cat):
     """Resolve a named buy independently of the planner's continuation flag."""
     if BATCH.search(text) or ALL_BATCHES.search(text):
@@ -392,21 +412,23 @@ def _collection_scope(text, parsed, plan, prior, cat):
         return ''
     # Isolate the name in e.g. "T30 results from Winter Flash". Keep the full
     # contiguous phrase, including any number that distinguishes different sales.
-    rest = text
-    for hit in hits:
-        pattern = r'(?<!\w)' + re.escape(hit['span']) + r'(?:\s*\d+(?:\.\d+)?(?:\s*mg)?)?(?!\w)'
-        rest = re.sub(pattern, ' ', rest)
-    rest = ' '.join(rest.split())
-    if GUARANTEE.search(rest):
+    rest = _without_products(text, hits)
+    guarantee = GUARANTEE.search(rest)
+    if guarantee:
         # Remove question framing before validating the remaining contiguous
         # sale name. A broad tag proposed by the planner must not replace it.
         rest = COMPARISON.sub(' ', GUARANTEE.sub(' ', rest))
         rest = re.sub(r'\b(?:to|with|their|vendor|fill)\b', ' ', rest)
         rest = ' '.join(rest.split())
-    words = [w for w in rest.split() if w not in SEARCH_WORDS and w != 'does']
-    phrase = ' '.join(words)
+    words = rest.split()
+    significant = [i for i, w in enumerate(words) if w not in SEARCH_WORDS and w != 'does']
+    phrase = ' '.join(words[i] for i in significant)
+    if guarantee and significant and SALE.search(rest) and not contains(text, phrase):
+        # Keep internal words in names such as "65 and under group buy".
+        phrase = ' '.join(words[significant[0]:significant[-1] + 1])
     reference = re.search(r'\b(?:this|that|same) (?:flash buy|buy|sale|air ?drop)\b', rest)
-    if previous and len(hits) == 1 and (not phrase or reference) and not (
+    can_resume = len(hits) == 1 or (not hits and guarantee)
+    if previous and can_resume and (not phrase or reference) and not (
         {'tags', 'collection'} & set(plan.get('clear', []) + plan.get('replace', []))
     ):
         return previous
@@ -445,6 +467,16 @@ def collection_filters(text, parsed, plan, prior, cat):
     if prior.get('pending') and prior.get('name') and text.removeprefix('the ') == collection:
         filters.update({k: prior[k] for k in ('name', 'strength', 'form', 'report') if k in prior})
     return filters
+
+
+def policy_collection(text, parsed, plan, prior, cat):
+    """Resolve a policy request before choosing a provider or local lookup path."""
+    if (
+        plan.get('action') == 'unrelated' or not GUARANTEE.search(text) or compares_guarantee(text)
+        or INVENTORY.search(text) or re.search(r'\b(?:measured|readings?|findings|links?)\b', text)
+    ):
+        return None
+    return _collection_scope(text, parsed, {**plan, 'action': 'fact'}, prior, cat) or None
 
 
 def fallback_batch_scope(text, batches):

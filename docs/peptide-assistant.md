@@ -91,12 +91,18 @@ The model receives complete matching notes split into sentences. GTM validates t
 
 ### Verifying guarantees
 
-Write one policy per visible batch tag in **Public bot facts**. Include the full group name.
+Write one policy per numbered batch or named sale in **Public bot facts**. Include the full group name.
 These examples use synthetic criteria.
 
 - `Shed GB3 guarantees: purity ≥98% and fill ≥90%.`
 - `Shed GB3 R30 guaranteed at least 90% fill.`
 - `Shed GB3 guaranteed endotoxin ≤0.5 EU/mg.`
+
+For a named sale, start the note with its full name, optionally followed by “buy”.
+For example, a report titled **T30 - Winter Flash 10/2026** can use the note
+`Winter Flash buy. Vendor guarantees >/= 98% purity and >/= 90% fill.`
+The name can appear in the public title or as a visible tag. A shared **Flash** tag
+alone cannot identify the sale. Ask about the sale by name to select its reports.
 
 Purity and fill percentages without an operator are minimums. For other metrics include
 an explicit operator. Use a separate sentence for testing plans. A condition such as

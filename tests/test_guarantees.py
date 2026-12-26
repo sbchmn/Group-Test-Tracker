@@ -184,3 +184,18 @@ def test_report_prose_can_use_explicit_units_from_the_column():
     data['reports'][0]['measurements'][0]['metric'] = 'Actual'
     with pytest.raises(IntentError):
         interpret(json.dumps(dict(answer=draft)), data)
+
+
+@pytest.mark.parametrize('note', [
+    'Other Winter Flash buy. Vendor guarantees 98% purity.',
+    'Winter Flash 2 buy. Vendor guarantees 98% purity.',
+    'Flash buy. Vendor guarantees 98% purity.',
+    'Shed GB#3 guaranteed 98% purity. See Winter Flash.',
+    'Winter Flash buy. Vendor guarantees 98% purity. Except R30.',
+    'Winter Flash buy. T30 guaranteed 98% purity.',
+])
+def test_named_sale_does_not_borrow_a_guarantee(note):
+    data = evidence('98% purity', '99%', 'Purity', collection='winter flash')
+    data['reports'][0]['batches'] = []
+    data['notes'][1] = note
+    assert not evaluate(data)

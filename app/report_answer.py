@@ -163,9 +163,11 @@ def evidence(answer):
         }
     labels = [tag for report in answer.reports for tag in report['batches']]
     notes = {}
-    if labels and 'admin_facts' in query.get('lookups', ['admin_facts']):
+    collection = query.get('collection')
+    if (labels or collection) and 'admin_facts' in query.get('lookups', ['admin_facts']):
         _, notes = assistant_plan.facts(
-            '', {'topic': query.get('goal')}, catalog(), {}, labels, query.get('fact_limit', 3)
+            '', {'topic': query.get('goal')}, catalog(), {}, labels, query.get('fact_limit', 3),
+            collection=collection,
         )
     return {'reports': answer.reports, 'notes': notes}
 

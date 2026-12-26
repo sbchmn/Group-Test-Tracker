@@ -31,8 +31,10 @@ Choose tools by the user's intent:
   For a mixed question, call it separately for a general definition and a batch policy.
 For a comparison to a guarantee or requirement, use public_results with action=search,
 result_scope=product and interpret_results=true, plus admin_facts for the applicable criteria.
-Use compare only for multiple reports, products or batches. Try a supplied product and numbered
-buy before asking for a vendor. GTM can disambiguate matching groups after searching.
+For a named sale, include its complete name in terms even when it appears only in a report title.
+A shared Flash tag alone does not identify a sale. Use compare only for multiple reports, products
+or batches. Try a supplied product and numbered buy before asking for a vendor. GTM can disambiguate
+matching groups after searching.
 
 Specify result_scope for report tools:
 - displayed for the referenced reply or the reports just shown. Use reply_to_report_message and
@@ -365,13 +367,23 @@ def suggest(text, ai, cat):
 BATCH_REFERENCE = re.compile(r'\b(?:that|this|the same|same|the) (?:gb|group buy|batch)\b')
 INVENTORY = re.compile(r'\b(?:results?|reports?|certificates?|coas?)\b')
 ALTERNATIVES = re.compile(r'\b(?:other|additional|remaining|else|more)\b')
+GUARANTEE = re.compile(r'\b(?:guarantees?|guaranteed|promised|thresholds?)\b', re.I)
+COMPARISON = re.compile(
+    r'\b(?:compar\w*|against|versus|vs|meet|met|exceed\w*|pass\w*|fail\w*|stack up|measure up)\b'
+)
 SALE = re.compile(r'\b(?:flash|air ?drop|buy|sale)\b')
 ALL_BATCHES = re.compile(r'\b(?:all|any|every) (?:batches|batch|buys?|sales?|groups?)\b')
 
 
+def compares_guarantee(text):
+    return bool(GUARANTEE.search(text) and COMPARISON.search(text))
+
+
 def _collection_scope(text, parsed, plan, prior, cat):
     """Resolve a named buy independently of the planner's continuation flag."""
-    if BATCH.search(text) or ALL_BATCHES.search(text) or plan.get('action') == 'compare':
+    if BATCH.search(text) or ALL_BATCHES.search(text):
+        return ''
+    if plan.get('action') == 'compare' and not compares_guarantee(text):
         return ''
     hits = parsed['hits']
     previous = prior.get('collection')
@@ -385,6 +397,12 @@ def _collection_scope(text, parsed, plan, prior, cat):
         pattern = r'(?<!\w)' + re.escape(hit['span']) + r'(?:\s*\d+(?:\.\d+)?(?:\s*mg)?)?(?!\w)'
         rest = re.sub(pattern, ' ', rest)
     rest = ' '.join(rest.split())
+    if GUARANTEE.search(rest):
+        # Remove question framing before validating the remaining contiguous
+        # sale name. A broad tag proposed by the planner must not replace it.
+        rest = COMPARISON.sub(' ', GUARANTEE.sub(' ', rest))
+        rest = re.sub(r'\b(?:to|with|their|vendor|fill)\b', ' ', rest)
+        rest = ' '.join(rest.split())
     words = [w for w in rest.split() if w not in SEARCH_WORDS and w != 'does']
     phrase = ' '.join(words)
     reference = re.search(r'\b(?:this|that|same) (?:flash buy|buy|sale|air ?drop)\b', rest)
@@ -577,6 +595,8 @@ def interpret(text, parsed, ai, cat, context):
         q['action'] = 'compare'
     if collection:
         q.update(collection)
+        if len(hits) <= 1 and compares_guarantee(text):
+            q['action'] = 'search'
         if not hits and not q.get('name'):
             q['inventory'] = True
     if follow:

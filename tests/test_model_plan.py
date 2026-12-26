@@ -1295,3 +1295,111 @@ def test_standalone_measured_reply_keeps_links_after_correction(app):
         assert result.context['ids'] == [1] and len(result.links) == 2
         assert call.call_count == 3
         assert json.loads(call.call_args.kwargs['input'])['correction'] == 'unsupported_report_number'
+
+
+@pytest.mark.parametrize('plan_kind', ['parallel', 'compare', 'results_only', 'legacy'])
+@pytest.mark.parametrize('indexed', [False, True])
+def test_named_sale_guarantees_from_title_without_batch_tag(app, plan_kind, indexed):
+    from app.peptides import catalog
+    from app.product_index import inventory
+    from app.routes import apply_tags_to_record
+    from app.telegram_result_chat import current
+
+    admin = User.query.one()
+    note = (
+        'Shed Flashy Flash buy. Vendor guarantees >/= 98% purity and >/= 90% fill. '
+        'Testing included: R20 M/P/E, T30 M/P/E with a M/P Variance Vial. Closed 10/21/2026.'
+    )
+    publish(admin, note)
+    publish(admin, 'Black Friday Flash guarantees 99% purity and 95% fill.')
+    publish(admin, 'Shed GB#6 guaranteed 97% purity and 85% fill.')
+    publish(admin, 'Shed Flashy Flash 2 buy. Vendor guarantees 96% purity and 88% fill.')
+    db.session.add(NotificationConfig(key='qa_limit_facts', value='1'))
+    for title, mass, purity in (
+        ('T30 - Shed Flashy Flash 10/2026', '31.27 mg', '99.84%'),
+        ('Tirz 30 - Black Friday Flash (2026)', '36.3 mg (121.1 %)', '99.8 %'),
+        ('T20 - Shed Flashy Flash 10/2026', '20 mg', '99.6%'),
+    ):
+        row = PublicResult(title=title, created_by=admin.id, item_results=[
+            {'name': 'Identity', 'result': 'Tirzepatide'},
+            {'name': 'Net Content', 'result': mass},
+            {'name': 'Purity', 'result': purity},
+            {'name': 'Endotoxin', 'result': '<0.05 EU/ml'},
+        ])
+        db.session.add(row)
+        apply_tags_to_record(row, 'Tirz, Flash, M/P')
+        if title.startswith('T30'):
+            target = row
+    db.session.commit()
+    if indexed:
+        inventory(catalog(), write=True)
+        db.session.commit()
+    question = 'how do the T30 results for Shed Flashy Flash look compared to the guarantees?'
+    draft = 'Purity passed at 99.84% vs ≥98%. Fill cleared the bar at ≈104.23% vs ≥90%.'
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        plan = search(action='compare' if plan_kind == 'compare' else 'search', tags=['Flash'])
+        if plan_kind in ('parallel', 'compare'):
+            plan = together(plan, response('openai', 'admin_facts', dict(action='fact', terms=['guarantees'])))
+        if plan_kind == 'legacy':
+            plan = response('openai', text=json.dumps(dict(action='compare', lookups=['public_results', 'admin_facts'])))
+        call.side_effect = [
+            plan, response('openai', text=json.dumps(dict(answer=draft, sources=[1], support={'1': [2]}))),
+        ]
+        answer = ask('s', 'tg:1', question, mentioned=True)
+        assert answer.context.get('ids') == [target.id], answer.text
+        assert answer.context['query']['collection'] == 'shed flashy flash'
+        assert answer.context['report_sources'] == [1]
+        assert answer.text == draft
+        assert list(dict(answer.links)) == [target.title]
+        assert call.call_count == 2
+        evidence = str(call.call_args.kwargs['input'])
+        assert 'Black Friday' not in evidence and 'GB#6' not in evidence
+        assert 'verified_comparisons' in evidence and '104.23%' in evidence
+        remember('s', 1, answer)
+        call.side_effect = [search(interpret_results=False)]
+        assert ask('s', 'tg:1', 'T20 results?', reply=1).context['ids'] == [row.id]
+    workflow = dict(chat='-100', chat_type='group', thread=None, user='1', private=False,
+                    lookup=answer.lookup, text=answer.text, context=answer.context,
+                    links=[list(link) for link in answer.links])
+    assert current(workflow)
+    target.title = 'T30 - Other Flash'
+    db.session.commit()
+    assert not current(workflow)
+
+
+def test_named_sale_policy_followup_ignores_similar_notes_and_stale_batch(app):
+    from app.routes import apply_tags_to_record
+
+    admin = User.query.one()
+    buy = PublicResult(title='R30 - North Star AirDrop 09/2026', created_by=admin.id, item_results=[
+        {'name': 'Purity', 'result': '97.2%'}, {'name': 'Actual (mg)', 'result': '29.1'},
+    ])
+    db.session.add(buy)
+    apply_tags_to_record(buy, 'AirDrop, Reta')
+    db.session.add(NotificationConfig(key='qa_limit_facts', value='1'))
+    publish(admin, 'North Star AirDrop guarantees 99% purity and 95% fill.')
+    publish(admin, 'Other North Star AirDrop guarantees 90% purity and 90% fill.')
+    publish(admin, 'North Star AirDrop 2 guarantees 91% purity and 92% fill.')
+    publish(admin, 'Shed GB3 guaranteed 89% purity and 85% fill.')
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            search(interpret_results=False),
+            response('openai', 'admin_facts', dict(action='fact', continuation=True)),
+            response('openai', text=json.dumps(dict(
+                answer='The minimums were 99% purity and 95% fill.', sources=[1], support={'1': [1]},
+            ))),
+            search(continuation=True), TimeoutError(),
+        ]
+        remember('s', 1, ask('s', 'u', 'T30 results in Shed GB3?', mentioned=True))
+        policy = ask('s', 'u', 'What are the guarantees for North Star AirDrop?', reply=1)
+        assert policy.context['query']['cited'] == [1]
+        assert policy.context['query']['collection'] == 'north star airdrop'
+        assert not policy.context['query']['tags']
+        remember('s', 2, policy)
+        follow = ask('s', 'u', 'Did R30 meet those guarantees?', reply=2)
+        assert follow.context['ids'] == [buy.id]
+        assert 'Purity missed (97.2% vs ≥99%)' in follow.text
+        assert 'Fill met (97.00% vs ≥95%)' in follow.text
+        assert follow.context['report_sources'] == [1]

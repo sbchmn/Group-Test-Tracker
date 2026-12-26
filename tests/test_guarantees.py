@@ -199,3 +199,24 @@ def test_named_sale_does_not_borrow_a_guarantee(note):
     data['reports'][0]['batches'] = []
     data['notes'][1] = note
     assert not evaluate(data)
+
+
+@pytest.mark.parametrize('value,expected', [
+    ('20.8 mg (103.9 %)', '103.90% vs ≥90%'),
+    ('20.80mg (104%)', '104.00% vs ≥90%'),
+    ('20.8 mg (83.2%)', None),
+    ('20.8 mg (103.9% purity)', None),
+    ('20.8 mg (≥103.9%)', None),
+    ('<20.8 mg (103.9%)', None),
+    ('20.8 mg/mL (103.9%)', None),
+])
+def test_reported_fill_percent_must_be_consistent_with_printed_mass(value, expected):
+    data = evidence('90% fill', value, 'Net Content', label='20 mg')
+    data['reports'][0]['measurements'] *= 2
+    check, = evaluate(data)
+    if expected:
+        assert check['passed'] and check['detail'] == expected
+    else:
+        assert check['passed'] is None
+    data['reports'][0]['multi_unit'] = True
+    assert evaluate(data)[0]['passed'] is None

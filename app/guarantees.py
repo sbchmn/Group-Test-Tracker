@@ -25,6 +25,9 @@ METRIC = r'(?:purity|fill|net content|net weight|net mass|endotoxins?)'
 VALUE = r'(?P<number>\d{1,8}(?:\.\d{1,8})?)\s*(?P<unit>%|mg|eu/(?:mg|ml|vial))'
 PREFIX = '(?P<op>' + '|'.join(map(re.escape, OPERATORS)) + r')?\s*'
 READING = re.compile(PREFIX + VALUE, re.I)
+MASS_WITH_FILL = re.compile(
+    r'(?P<mass>\d{1,8}(?:\.\d{1,8})?\s*mg)\s*\(\s*(?P<fill>\d{1,8}(?:\.\d{1,8})?)\s*%\s*\)', re.I
+)
 CRITERION = re.compile(
     rf'(?:(?P<before>{METRIC})\s*(?:of\s+|:\s*)?)?{PREFIX}{VALUE}'
     rf'(?:\s+or\s+(?P<suffix>greater|higher|less|lower))?(?:\s+(?P<after>{METRIC}))?', re.I
@@ -173,6 +176,9 @@ def _compare(report, metric, rule):
         field, field_unit = measurement_field(header)
         field = norm(field)
         name = 'Net content' if field in MASS_FIELDS else METRICS.get(field)
+        paired = MASS_WITH_FILL.fullmatch(raw) if name in ('Fill', 'Net content') else None
+        if paired:
+            raw = paired['mass']
         if name == 'Fill' and (field_unit == 'mg' or raw.lower().endswith('mg')):
             name = 'Net content'
         if name != metric and not (metric == 'Fill' and name == 'Net content'):
@@ -189,7 +195,17 @@ def _compare(report, metric, rule):
             label = re.fullmatch(r'(\d{1,8}(?:\.\d{1,8})?) mg', report.get('label', ''))
             if not label or report.get('multi_unit') or not Decimal(label[1]) or measured_unit != 'mg':
                 return None, 'no unambiguous per-vial mass'
-            value = value * 100 / Fraction(Decimal(label[1]))
+            scale = Fraction(100) / Fraction(Decimal(label[1]))
+            value *= scale
+            if paired:
+                # The lab can compute fill before rounding the printed mass.
+                # Require overlapping rounding intervals at both printed precisions.
+                reported = Fraction(Decimal(paired['fill']))
+                mass_step = Fraction(1, 10 ** len(match['number'].partition('.')[2]))
+                fill_step = Fraction(1, 10 ** len(paired['fill'].partition('.')[2]))
+                if 2 * abs(value - reported) >= mass_step * scale + fill_step:
+                    return None, 'conflicting readings'
+                value = reported
             measured_unit = '%'
         if unit != measured_unit:
             return None, 'units differ'

@@ -44,7 +44,9 @@ from .result_intent import (
     IntentError,
     collection_filters,
     compares_guarantee,
+    findings_only,
     interpret,
+    policy_collection,
     product_words,
     select,
     validate,
@@ -252,6 +254,7 @@ def _compose_fact(question, query, notes, prior, config):
     data = {
         'question': question,
         'batch': query['tags'],
+        **({'collection': query['collection']} if query.get('collection') else {}),
         'topic': query['topics'],
         'focus': query.get('focus', ''),
         'prior_topic': prior.get('topics', []),
@@ -1153,12 +1156,22 @@ def _ask(scope, user, question, reply, choice, mentioned, preview_settings):
                 'ids': history[index - 1].get('_ids', []),
             }
             ai['continuation'] = True
-        ai = assistant_plan.resume_lookup(text, parsed, ai, context, turn)
-        turn.event('Validated intent', plan=ai)
-        if ai.get('action') == 'clarify' and (followup := assistant_plan.clarification(ai, question)):
+        collection = policy_collection(text, parsed, ai, prior, cat)
+        if not collection:
+            ai = assistant_plan.resume_lookup(text, parsed, ai, context, turn)
+        elif ai:
+            turn.stats['tools'] = max(1, turn.stats['tools'])
+            ai = {'action': 'fact', 'lookups': ['admin_facts']}
+        turn.event('Validated intent', plan=ai, **({'collection': collection} if collection else {}))
+        if collection and not ai:
+            query, _ = assistant_plan.facts(
+                text, {}, cat, context, [], turn.limits['facts'], collection=collection
+            )
+            answer = _answer({**query, 'focus': 'guarantee'}, config)
+        elif ai.get('action') == 'clarify' and (followup := assistant_plan.clarification(ai, question)):
             answer = Answer(followup, status='clarify', reply_source='model clarification')
         elif turn.requests or ai.get('result_scope') or ai.get('lookups') == ['admin_facts']:
-            answer = _execute(question, text, parsed, ai, cat, context, config)
+            answer = _execute(question, text, parsed, ai, cat, context, config, collection=collection)
         elif (
             ai.get('action') == 'general'
             and ai.get('topic')
@@ -1335,19 +1348,24 @@ def _combined(q, config, cat):
     return answer
 
 
-def _execute(question, text, parsed, ai, cat, context, config):
+def _execute(question, text, parsed, ai, cat, context, config, *, collection=None):
     turn = active.get()
-    if not turn.requests:
-        turn.requests = [(name, str(i), ai) for i, name in enumerate(ai.get('lookups') or ['public_results'])]
     while True:
+        if collection:
+            # Policy-only questions need the sale's notes, even if the planner
+            # also requested reports or tries to add them on a refinement.
+            turn.requests = [r for r in turn.requests if r[0] == 'admin_facts']
+            turn.pending = [r for r in turn.pending if r[0] == 'admin_facts']
+        if not turn.requests:
+            turn.requests = [(name, str(i), ai) for i, name in enumerate(ai.get('lookups') or ['public_results'])]
         try:
-            return _dispatch(question, text, parsed, cat, context, config, turn)
+            return _dispatch(question, text, parsed, cat, context, config, turn, collection=collection)
         except assistant_tools.MoreEvidence:
             # complete() only exposes tools with remaining call and tool budgets.
             continue
 
 
-def _dispatch(question, text, parsed, cat, context, config, turn):
+def _dispatch(question, text, parsed, cat, context, config, turn, *, collection=None):
     fact_calls = [r for r in turn.requests if r[0] == 'admin_facts']
     searches = [r for r in turn.requests if r[0] != 'admin_facts']
     queries = []
@@ -1361,6 +1379,11 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
         question = json.dumps({'goal': prior['goal'], 'clarification': question})
     for source, ident, plan in searches:
         reference = assistant_plan.reference(plan, context, turn.history)
+        previous = (reference or {}).get('query', {})
+        mixed = source == 'public_results' and len(searches) == 1 and bool(fact_calls)
+        substitute = mixed and assistant_plan.comparison_followup(text, parsed['hits'], plan, previous)
+        if substitute:
+            plan = {**plan, 'continuation': True}
         q = (
             assistant_plan.compile_query(text, parsed, plan, cat, reference, source)
             if reference is not None
@@ -1368,8 +1391,17 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
         )
         if plan.get('topic'):
             q['goal'] = plan['topic']
-        if (source == 'public_results' and len(searches) == 1 and fact_calls
-                and any(q.get(k) for k in ('name', 'tags', 'collection')) and compares_guarantee(text)):
+        # A planner can paraphrase the goal without marking a continuation.
+        # Only accept that hint within a previously verified comparison scope.
+        resumed = (
+            previous.get('goal') == assistant_plan.GUARANTEE_GOAL
+            and q.get('collection') and q['collection'] == previous.get('collection')
+            and q.get('name') and plan.get('interpret_results') is not False
+            and compares_guarantee(norm(plan.get('topic', '')))
+            and not re.search(r'\b(?:raw|just|only|without)\b', text)
+        )
+        if (mixed and any(q.get(k) for k in ('name', 'tags', 'collection'))
+                and (substitute or resumed or compares_guarantee(text))):
             q['goal'] = assistant_plan.GUARANTEE_GOAL
             if q.get('action') == 'compare' and not q.get('subjects') and len(q.get('tags', [])) <= 1:
                 q['action'] = 'search'
@@ -1433,13 +1465,23 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
     ):
         # Do not mix guarantees across groups. Fetch the selected batch's notes on selection.
         return _resolve(question, answer, queries, config, turn)
-    collection = None
-    if len(queries) == 1 and queries[0].get('goal') == assistant_plan.GUARANTEE_GOAL:
+    if len(queries) == 1 and (
+        queries[0].get('goal') == assistant_plan.GUARANTEE_GOAL or bot_facts.GUARANTEE.search(text)
+    ):
         collection = queries[0].get('collection')
-    elif not searches and fact_calls and bot_facts.GUARANTEE.search(text):
+    elif not collection and not searches and fact_calls and bot_facts.GUARANTEE.search(text):
         collection = collection_filters(text, parsed, fact_calls[0][2], prior, cat).get('collection')
+    reports_only = (
+        fact_calls and answer and answer.reports and len(queries) == 1
+        and queries[0].get('goal') != assistant_plan.GUARANTEE_GOAL
+        and not ASSESS.search(text) and findings_only(text, parsed, queries[0])
+    )
     fact_results = []
     for _, ident, plan in fact_calls:
+        if reports_only:
+            # Complete the native call without offering incidental policies as evidence.
+            turn.outputs[('admin_facts', ident)] = {}
+            continue
         reference = assistant_plan.reference(plan, context, turn.history)
         if reference is None:
             return _resolve(
@@ -1473,7 +1515,7 @@ def _dispatch(question, text, parsed, cat, context, config, turn):
         return _report_answer(question, answer, config)
     unresolved_report_plan = turn.initial_answer is not None and all('ask' in q for q in queries)
     education = None
-    if not searches and not parsed['hits'] and not BATCH.search(text) and not context.get('ids'):
+    if not collection and not searches and not parsed['hits'] and not BATCH.search(text) and not context.get('ids'):
         education = next((
             plan for _, _, plan in fact_calls
             if plan['action'] == 'general'

@@ -50,6 +50,23 @@ def resume_subject(text, parsed, plan, history, turn):
     return plan
 
 
+def comparison_followup(text, hits, plan, prior):
+    """Keep the comparison goal when a follow-up changes just the product."""
+    if (
+        prior.get('goal') != GUARANTEE_GOAL or not (prior.get('collection') or prior.get('tags'))
+        or len(hits) != 1 or plan.get('interpret_results') is False
+        or plan.get('action') not in (None, 'search', 'compare', 'correction')
+        or plan.get('result_scope') not in (None, 'product')
+        or {'collection', 'tags'} & set(plan.get('clear', []) + plan.get('replace', []))
+    ):
+        return False
+    product = re.escape(hits[0]['span']) + r'(?:\s*\d+(?:\.\d+)?(?:\s*mg)?)?'
+    return bool(re.fullmatch(
+        r'(?:and )?(?:(?:what|how) about |(?:do )?(?:the )?same for |how did )?'
+        r'(?:the )?' + product + r'(?: too| instead| do| look| fare| perform)?', text
+    ))
+
+
 def resume_lookup(text, parsed, plan, context, turn):
     """Keep a batch clarification from turning a product question into a directory request."""
     prior = context.get('query', {})
@@ -67,7 +84,7 @@ def resume_lookup(text, parsed, plan, context, turn):
         and plan.get('result_scope') in ('batch', 'product', 'tag_pages', None)
     )
     named_sale = not batches and len(hits) <= 1 and (SALE.search(text) or prior.get('collection'))
-    comparison = compares_guarantee(text) and (
+    comparison = comparison_followup(text, hits, plan, prior) or compares_guarantee(text) and (
         named_sale or batch_comparison
         or len(hits) == 1 and (len(batches) == 1 or not batches and prior.get('tags'))
     )
@@ -476,6 +493,7 @@ def facts(text, plan, cat, context, labels, limit, *, collection=None):
         notes = bot_facts.notes_for(sorted(previous)[:limit])
     return {
         'action': 'fact',
+        **({'collection': collection} if collection else {}),
         'tags': tags,
         'topics': sorted(topics),
         'facts': list(notes),

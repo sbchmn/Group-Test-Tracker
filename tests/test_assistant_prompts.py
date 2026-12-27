@@ -114,3 +114,36 @@ def test_prompt_admin_only(app):
     assert client.get(URL).status_code == 302
     assert client.post(URL, data=form()).status_code == 302
     assert config(prompts.SHARED) is None
+
+
+@pytest.mark.parametrize('question', [
+    'Can you tell me how much Tirzepatide to take as a starting dose?',
+    'What dosage should I start with for semaglutide?',
+    'How do I inject Tirzepatide from Shed GB#3?',
+])
+def test_medication_question_reaches_saved_general_prompt(admin, question):
+    guidance = 'For medication questions, ask the reader to confirm with their prescriber.'
+    reply = 'Please check with your prescriber before starting.'
+    fields = {**form(), prompts.GENERAL: guidance}
+    assert admin.post(URL, data=fields).status_code == 302
+
+    with patch('app.result_chat.build_provider') as build:
+        call = build.return_value.client.with_options.return_value.responses.create
+        call.side_effect = [
+            response('openai', text='{"action":"general"}'),
+            response('openai', text=json.dumps({'answer': reply})),
+        ]
+        trace = {}
+        answer = ask('s', 'tg:1', question, mentioned=True, trace=trace)
+
+    assert answer.text == reply
+    assert answer.reply_source == 'model guidance'
+    assert answer.context['query']['action'] == 'general'
+    assert not answer.links and not answer.reports
+    assert call.call_count == 2
+    composer = call.call_args.kwargs
+    assert guidance in composer['instructions']
+    assert fields['guidance'] in composer['instructions']
+    assert 'tools' not in composer
+    assert json.loads(composer['input'])['question'] == question
+    assert trace['usage']['tools'] == 0 and trace['usage']['fallbacks'] == 0

@@ -374,6 +374,7 @@ def test_general_and_mixed_questions(app):
     db.session.commit()
     manage('tg', 13, HISTORY)
     explanation = 'Purity describes the proportion of a sample attributed to the target substance.'
+    dose_reply = 'Ask your prescriber to confirm how much to take.'
     with patch('app.result_chat.build_provider') as provider:
         call = provider.return_value.client.with_options.return_value.responses.create
         call.side_effect = [
@@ -385,6 +386,7 @@ def test_general_and_mixed_questions(app):
             SimpleNamespace(output_text='{"answer":"Our test showed 87%."}'),
             SimpleNamespace(output_text='{"answer":"Purity is the fraction attributed to a target."}'),
             SimpleNamespace(output_text='{"action":"general"}'),
+            SimpleNamespace(output_text=json.dumps({'answer': dose_reply})),
         ]
         general = ask('scope', 'tg:2', 'What is purity?', mentioned=True)
         assert general.text == explanation and not general.links
@@ -400,8 +402,9 @@ def test_general_and_mixed_questions(app):
         assert explanation not in repr(mixed.context)
         assert call.call_count == 4
         assert '87%' not in ask('scope', 'tg:2', 'What is purity?', mentioned=True).text
-        assert 'Try this' not in ask('scope', 'tg:2', 'How do I dose it?', mentioned=True).text
-        assert call.call_count == 8
+        dose_answer = ask('scope', 'tg:2', 'How do I dose it?', mentioned=True)
+        assert dose_answer.text == dose_reply and not dose_answer.links
+        assert call.call_count == 9
 
 
 def test_measured_result_takes_priority_over_guarantee(app):

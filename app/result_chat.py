@@ -1219,7 +1219,9 @@ def _ask(scope, user, question, reply, choice, mentioned, preview_settings):
 
 
 def _local_answer(question, text, parsed, ai, cat, context, prior, config, *, recover_plan=False):
-    blocked = re.search(r'\b(?:dose|dosing|inject|buy online|dosage)\b', text)
+    purchase_request = re.search(r'\bbuy online\b', text)
+    medication_request = re.search(r'\b(?:dose|dosing|inject|dosage)\b', text)
+    blocked = purchase_request or medication_request
     follow_up = context.get('ids') and re.search(
         r'\b(?:what does (?:that|this|it) mean|what do (?:these|those|they) mean|is that (?:normal|high|low))\b',
         text,
@@ -1245,7 +1247,12 @@ def _local_answer(question, text, parsed, ai, cat, context, prior, config, *, re
             'continuation': bool(context.get('ids')),
         }
     match = None if reports else bot_facts.lookup(text, cat, context, ai)
-    general = not blocked and ai.get('action') == 'general' and not BATCH.search(text)
+    # Dosing language blocks report assessment. A general plan can still use
+    # the configured composer to respond to the question.
+    general = (
+        ai.get('action') == 'general' and not purchase_request
+        and (medication_request or not BATCH.search(text))
+    )
     turn = active.get()
     recovery_available = recover_plan and turn.stats['calls'] < turn.limits['calls'] and turn.remaining() > 0
     if match and match[1] and (ai or recovery_available):

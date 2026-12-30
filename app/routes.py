@@ -1714,7 +1714,8 @@ def complete_password_reset():
                 db.session.rollback()
         flash('This password reset link is invalid or expired. Request a new link.', 'danger')
     return render_template('password_reset_complete.html', form=form), {
-        'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+        # Flask-WTF checks the HTTPS form's referrer. Keep it private to this origin.
+        'Cache-Control': 'no-store', 'Referrer-Policy': 'same-origin',
     }
 
 

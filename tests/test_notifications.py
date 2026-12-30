@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -76,9 +77,16 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(mock_send.call_args.args[1], "email")
         link = mock_send.call_args.args[3].splitlines()[-1]
         self.assertTrue(link.startswith("https://example.test/password-reset/complete#"))
-        data = {"token": link.split("#", 1)[1], "password": "new-password", "confirm_password": "new-password"}
-        self.assertEqual(self.client.post("/password-reset/complete", data=data).status_code, 302)
-        replay = self.client.post("/password-reset/complete", data={
+        self.app.config["WTF_CSRF_ENABLED"] = True
+        reset_url, token = link.split("#", 1)
+        page = self.client.get(reset_url)
+        self.assertEqual(page.headers["Referrer-Policy"], "same-origin")
+        self.assertEqual(page.headers["Cache-Control"], "no-store")
+        csrf_token = re.search(r'name="csrf_token" value="([^"]+)"', page.get_data(as_text=True)).group(1)
+        data = {"token": token, "csrf_token": csrf_token, "password": "new-password", "confirm_password": "new-password"}
+        headers = {"Referer": reset_url}
+        self.assertEqual(self.client.post(reset_url, data=data, headers=headers).status_code, 302)
+        replay = self.client.post(reset_url, headers=headers, data={
             **data, "password": "other-password", "confirm_password": "other-password",
         })
         self.assertIn(b"invalid or expired", replay.data)
